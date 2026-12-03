@@ -1,0 +1,49 @@
+use std::sync::Arc;
+
+use flint_protocol::{ItemId, LauncherItem, Query};
+
+/// A source of launcher items.
+///
+/// Built-in providers implement this today; WASM and sidecar plugins will
+/// implement the same trait through an adapter, so the engine never learns
+/// where an item came from.
+pub trait Provider: Send + Sync {
+    fn id(&self) -> &'static str;
+
+    /// Produce candidates. Implementations must be cheap: this is called on
+    /// every keystroke and must not do IO that can be done at startup.
+    fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem>;
+}
+
+#[derive(Default)]
+pub struct ProviderRegistry {
+    providers: Vec<Arc<dyn Provider>>,
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, provider: Arc<dyn Provider>) {
+        self.providers.push(provider);
+    }
+
+    pub fn providers(&self) -> &[Arc<dyn Provider>] {
+        &self.providers
+    }
+
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Give each provider its own id-scoped numeric range so item ids from
+    /// different providers can never collide when merged.
+    pub fn id_base(&self, provider_index: usize) -> ItemId {
+        (provider_index as u64) << 32
+    }
+}

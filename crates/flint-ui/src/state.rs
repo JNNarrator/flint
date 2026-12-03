@@ -1,0 +1,208 @@
+//! Framework-agnostic view state for the launcher window.
+//!
+//! The shell should contain layout and drawing only: selection, filtering,
+//! keyboard handling and "what is visible in the list" all live here, so the
+//! behaviour survives a change of UI toolkit and can be unit-tested headlessly.
+
+use flint_protocol::{ActionKind, LauncherItem, Query, QueryResult};
+
+use crate::theme::{Appearance, Theme};
+
+/// How many rows fit on screen at once. The list renders this many regardless
+/// of how many results the engine returned.
+pub const WINDOW_ROWS: usize = 9;
+
+#[derive(Debug)]
+pub struct LauncherState {
+    pub input: String,
+    pub results: Vec<LauncherItem>,
+    pub selected: usize,
+    /// Scroll offset in rows, kept in sync with `selected`.
+    pub scroll: usize,
+    pub appearance: Appearance,
+    pub took_us: u64,
+    /// True while the input method is composing (pinyin). Search must not run
+    /// on composing text, or every keystroke reorders the list under the user.
+    pub composing: bool,
+}
+
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            appearance: Appearance::Dark,
+            took_us: 0,
+            composing: false,
+        }
+    }
+}
+
+impl LauncherState {
+    pub fn theme(&self) -> Theme {
+        Theme::for_appearance(self.appearance)
+    }
+
+    pub fn toggle_appearance(&mut self) {
+        self.appearance = match self.appearance {
+            Appearance::Light => Appearance::Dark,
+            Appearance::Dark => Appearance::Light,
+        };
+    }
+
+    /// The query to run, or `None` when the engine must not be bothered.
+    pub fn query(&self) -> Option<Query> {
+        if self.composing || self.input.trim().is_empty() {
+            None
+        } else {
+            Some(Query::new(self.input.clone()))
+        }
+    }
+
+    pub fn apply(&mut self, result: QueryResult) {
+        self.took_us = result.took_us;
+        self.results = result.items;
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub fn push_char(&mut self, ch: char) {
+        self.input.push(ch);
+    }
+
+    pub fn backspace(&mut self) {
+        self.input.pop();
+    }
+
+    /// Clear the query. A second clear (already empty) means "dismiss".
+    pub fn escape(&mut self) -> bool {
+        if self.input.is_empty() {
+            return true;
+        }
+        self.input.clear();
+        self.results.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        false
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.results.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let last = self.results.len() - 1;
+        let next = self.selected as i32 + delta;
+        self.selected = next.clamp(0, last as i32) as usize;
+        self.ensure_visible();
+    }
+
+    fn ensure_visible(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + WINDOW_ROWS {
+            self.scroll = self.selected + 1 - WINDOW_ROWS;
+        }
+    }
+
+    /// Rows to draw, already sliced to the viewport.
+    pub fn visible(&self) -> &[LauncherItem] {
+        let start = self.scroll.min(self.results.len());
+        let end = (start + WINDOW_ROWS).min(self.results.len());
+        &self.results[start..end]
+    }
+
+    pub fn selected_item(&self) -> Option<&LauncherItem> {
+        self.results.get(self.selected)
+    }
+
+    /// The action Enter would run right now.
+    pub fn primary_action(&self) -> Option<ActionKind> {
+        self.selected_item()
+            .and_then(|item| item.primary_action())
+            .map(|action| action.kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flint_protocol::Action;
+
+    fn items(n: usize) -> Vec<LauncherItem> {
+        (0..n)
+            .map(|i| LauncherItem::new(i as u64, format!("item {i}")))
+            .collect()
+    }
+
+    fn state_with(n: usize) -> LauncherState {
+        let mut s = LauncherState::default();
+        s.apply(QueryResult {
+            items: items(n),
+            took_us: 12,
+            truncated: false,
+        });
+        s
+    }
+
+    #[test]
+    fn selection_clamps_at_both_ends() {
+        let mut s = state_with(3);
+        s.move_selection(-1);
+        assert_eq!(s.selected, 0);
+        s.move_selection(10);
+        assert_eq!(s.selected, 2);
+    }
+
+    #[test]
+    fn scroll_follows_selection_past_the_viewport() {
+        let mut s = state_with(WINDOW_ROWS * 2);
+        s.move_selection(WINDOW_ROWS as i32 + 1);
+        assert_eq!(s.selected, WINDOW_ROWS + 1);
+        assert_eq!(s.scroll, 2);
+        assert_eq!(s.visible().len(), WINDOW_ROWS);
+    }
+
+    #[test]
+    fn composing_text_does_not_query() {
+        let mut s = LauncherState::default();
+        s.push_char('n');
+        s.composing = true;
+        assert!(s.query().is_none());
+        s.composing = false;
+        assert!(s.query().is_some());
+    }
+
+    #[test]
+    fn escape_clears_then_dismisses() {
+        let mut s = state_with(3);
+        s.push_char('a');
+        assert!(!s.escape(), "first escape clears the query");
+        assert!(s.input.is_empty() && s.results.is_empty());
+        assert!(s.escape(), "second escape asks the shell to hide");
+    }
+
+    #[test]
+    fn appearance_toggles_between_the_two_themes() {
+        let mut s = LauncherState::default();
+        assert_eq!(s.theme().appearance, Appearance::Dark);
+        s.toggle_appearance();
+        assert_eq!(s.theme().appearance, Appearance::Light);
+    }
+
+    #[test]
+    fn primary_action_follows_selection() {
+        let mut s = LauncherState::default();
+        let mut item = LauncherItem::new(1, "x");
+        item.actions
+            .push(Action::primary("open", "Open", ActionKind::Open));
+        s.apply(QueryResult {
+            items: vec![item],
+            took_us: 0,
+            truncated: false,
+        });
+        assert_eq!(s.primary_action(), Some(ActionKind::Open));
+    }
+}

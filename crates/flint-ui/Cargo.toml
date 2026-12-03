@@ -1,0 +1,9 @@
+[package]
+name = "flint-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flint-protocol.workspace = true
+flint-core.workspace = true

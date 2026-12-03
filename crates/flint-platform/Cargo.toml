@@ -1,0 +1,15 @@
+[package]
+name = "flint-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dirs = "6"
+
+[target.'cfg(not(windows))'.dependencies]
+dirs = "6"
+
+[dependencies]
+flint-core.workspace = true
+tracing.workspace = true

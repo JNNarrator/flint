@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/flint-protocol",
+    "crates/flint-core",
+    "crates/flint-platform",
+    "crates/flint-host",
+    "crates/flint-ui",
+    "crates/flint-app",
+    "plugins/flint-plugin-files",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/jiangnan/flint"
+
+[workspace.dependencies]
+flint-protocol = { path = "crates/flint-protocol" }
+flint-core = { path = "crates/flint-core" }
+flint-platform = { path = "crates/flint-platform" }
+flint-host = { path = "crates/flint-host" }
+flint-ui = { path = "crates/flint-ui" }
+flint-plugin-files = { path = "plugins/flint-plugin-files" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustc-hash = "2"
+memchr = "2"
+clap = { version = "4", features = ["derive"] }
+
+# Faster indexing in debug builds; the walker is the hot path.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

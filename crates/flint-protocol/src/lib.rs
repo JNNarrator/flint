@@ -1,0 +1,13 @@
+//! Spark Protocol data model.
+//!
+//! Everything that crosses a boundary — host <-> plugin, core <-> UI — is
+//! described here. No logic, no platform code, no UI types. This crate is the
+//! contract that keeps the shell replaceable.
+
+pub mod capability;
+pub mod item;
+pub mod query;
+
+pub use capability::{Capability, Risk};
+pub use item::{Action, ActionKind, Icon, ItemId, LauncherItem};
+pub use query::{Query, QueryResult};
