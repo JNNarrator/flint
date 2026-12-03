@@ -1,0 +1,18 @@
+//! Placeholder for platforms without a native hide implementation yet.
+//!
+//! Windows will need `ShowWindow(SW_HIDE)` / `SW_SHOW`; until there is a machine
+//! to test on, these are honest no-ops rather than untested FFI.
+
+use gpui::Window;
+
+pub fn hide(_window: &Window) -> bool {
+    false
+}
+
+pub fn show(_window: &Window) -> bool {
+    false
+}
+
+pub fn is_visible(_window: &Window) -> bool {
+    true
+}

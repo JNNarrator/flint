@@ -68,6 +68,17 @@ impl LauncherState {
         self.scroll = 0;
     }
 
+    /// Clear everything. Called when the window hides, so the next invocation
+    /// starts from a blank query instead of whatever was typed last time.
+    pub fn reset(&mut self) {
+        self.input.clear();
+        self.results.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.took_us = 0;
+        self.composing = false;
+    }
+
     pub fn push_char(&mut self, ch: char) {
         self.input.push(ch);
     }
@@ -163,6 +174,20 @@ mod tests {
         assert_eq!(s.selected, WINDOW_ROWS + 1);
         assert_eq!(s.scroll, 2);
         assert_eq!(s.visible().len(), WINDOW_ROWS);
+    }
+
+    #[test]
+    fn reset_clears_everything() {
+        let mut s = state_with(5);
+        s.push_char('x');
+        s.move_selection(3);
+        s.reset();
+        assert!(s.input.is_empty());
+        assert!(s.results.is_empty());
+        assert_eq!(s.selected, 0);
+        assert_eq!(s.scroll, 0);
+        assert_eq!(s.took_us, 0);
+        assert!(!s.composing);
     }
 
     #[test]

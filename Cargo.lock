@@ -1869,6 +1869,8 @@ dependencies = [
  "flint-protocol",
  "global-hotkey",
  "gpui",
+ "objc2",
+ "raw-window-handle",
  "tracing",
 ]
 

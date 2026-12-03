@@ -1,0 +1,69 @@
+//! Native window show/hide.
+//!
+//! GPUI 0.2.2 has no `hide()`: `Window` exposes `minimize_window()` (which
+//! miniaturises into the Dock) but a launcher needs the window to disappear
+//! entirely. That is `orderOut:` on the NSWindow, and there is no way around
+//! reaching for objc here.
+//!
+//! This is the one place where platform code leaks into the UI crate. It is
+//! kept to a single module with a narrow interface so that swapping the shell
+//! means rewriting this file and nothing else.
+
+use gpui::Window;
+use objc2::msg_send;
+use objc2::runtime::AnyObject;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// The NSWindow backing a GPUI window.
+///
+/// GPUI hands out the AppKit *view*; the window is one message away. Returns
+/// null when the handle is not AppKit (another platform) or the view has no
+/// window yet.
+fn ns_window(window: &Window) -> *mut AnyObject {
+    // GPUI's inherent `Window::window_handle` returns its own handle type, so
+    // the trait method has to be named explicitly.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return std::ptr::null_mut();
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return std::ptr::null_mut();
+    };
+    let view = appkit.ns_view.as_ptr() as *mut AnyObject;
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        ns_window
+    }
+}
+
+/// Hide the window without closing or minimising it.
+pub fn hide(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe {
+        let _: () = msg_send![native, orderOut: std::ptr::null_mut::<AnyObject>()];
+    }
+    true
+}
+
+/// Bring the window back and make it key.
+pub fn show(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe {
+        let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+    }
+    true
+}
+
+/// Whether the window is currently ordered in (visible on screen).
+pub fn is_visible(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe { msg_send![native, isVisible] }
+}

@@ -18,7 +18,8 @@
 | 内置文件搜索插件（L4 参考实现） | ✅ |
 | GPUI 窗口：无边框、实时搜索、键盘导航、明暗主题 | ✅ |
 | 全局热键 Cmd+Shift+Space（无需辅助功能权限） | ✅ 已验证 |
-| 失焦隐藏 / 托盘 | ⬜ GPUI 0.2.2 无 hide API，需自己调 objc |
+| 失焦隐藏 / Esc 隐藏 / 热键唤回 | ✅ 已验证（objc `orderOut`） |
+| 托盘图标 | ⬜ 未开始 |
 | Windows 端 | ⬜ 未验证 |
 | sidecar 插件运行时（JSON-RPC over stdio） | ⬜ 下一步 |
 

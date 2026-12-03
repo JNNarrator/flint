@@ -36,6 +36,10 @@ pub struct LauncherView {
     state: LauncherState,
     engine: Arc<Engine>,
     focus_handle: FocusHandle,
+    /// The window is hidden until it has been active at least once. Without
+    /// this, the activation observer fires during startup (the window is not
+    /// yet active) and the launcher hides itself before the user sees it.
+    has_been_active: bool,
 }
 
 impl LauncherView {
@@ -48,6 +52,7 @@ impl LauncherView {
             state: LauncherState::default(),
             engine,
             focus_handle: cx.focus_handle(),
+            has_been_active: false,
         }
     }
 
@@ -173,8 +178,8 @@ impl Render for LauncherView {
             .id("launcher")
             .track_focus(&self.focus_handle)
             .on_key_down(
-                cx.listener(|view: &mut Self, event: &KeyDownEvent, _window, cx| {
-                    view.on_key(&event.keystroke, cx);
+                cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                    view.on_key(&event.keystroke, window, cx);
                 }),
             )
             .flex()
@@ -195,7 +200,7 @@ impl Render for LauncherView {
 }
 
 impl LauncherView {
-    fn on_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+    fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         match keystroke.key.as_str() {
             "up" => self.state.move_selection(-1),
             "down" => self.state.move_selection(1),
@@ -205,10 +210,9 @@ impl LauncherView {
                 return;
             }
             "escape" => {
+                // First Escape clears the query, second one dismisses.
                 if self.state.escape() {
-                    // Dismissing is the shell's job; until there is a hotkey
-                    // manager, quitting is the honest stand-in.
-                    cx.quit();
+                    crate::mac_window::hide(window);
                     return;
                 }
             }
@@ -370,6 +374,21 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
                         let _ = appearance;
                         LauncherView::new(index, cx)
                     });
+
+                    // Hide when the window loses focus: click anywhere else and
+                    // the launcher is gone. Registered here rather than in
+                    // `new` because the observer needs the window handle.
+                    view.update(cx, |_view, cx| {
+                        cx.observe_window_activation(window, |view, window, _cx| {
+                            if window.is_window_active() {
+                                view.has_been_active = true;
+                            } else if view.has_been_active {
+                                view.state.reset();
+                                crate::mac_window::hide(window);
+                            }
+                        })
+                        .detach();
+                    });
                     // The launcher must be typeable the instant it appears: no
                     // "click the box first" step. This is the single most common
                     // way launchers feel slow.
@@ -405,6 +424,9 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
                         // *within* the app, `cx.activate` brings the app itself
                         // forward. A launcher that does only the first stays
                         // behind whatever the user was looking at.
+                        // After a hide the window is ordered out, so it has to
+                        // be ordered back in before activation means anything.
+                        crate::mac_window::show(window);
                         window.activate_window();
                         cx.activate(true);
                         window.refresh();

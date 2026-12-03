@@ -11,6 +11,14 @@ pub mod gpui_window;
 #[cfg(feature = "gui")]
 pub mod hotkey;
 
+/// Native show/hide. GPUI 0.2.2 lacks a hide API, so this is the one file that
+/// reaches past it. Kept separate so a future GPUI release makes it deletable.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+pub mod mac_window;
+#[cfg(all(feature = "gui", not(target_os = "macos")))]
+#[path = "platform_window.rs"]
+pub mod mac_window;
+
 pub use state::{LauncherState, WINDOW_ROWS};
 pub use theme::{Appearance, Theme, rgba};
 

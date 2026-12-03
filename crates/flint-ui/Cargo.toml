@@ -15,6 +15,10 @@ tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 global-hotkey = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
 [features]
 default = []
-gui = ["dep:gpui", "dep:global-hotkey"]
+gui = ["dep:gpui", "dep:global-hotkey", "dep:objc2", "dep:raw-window-handle"]
