@@ -12,4 +12,5 @@ dirs = "6"
 
 [dependencies]
 flint-core.workspace = true
+rustc-hash.workspace = true
 tracing.workspace = true

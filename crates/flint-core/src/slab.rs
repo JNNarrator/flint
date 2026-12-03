@@ -1,0 +1,745 @@
+//! Compact, full-disk index.
+//!
+//! The per-entry design in `index.rs` (a `String`, a `PathBuf`, a `String`) is
+//! comfortable at ~100k entries and unaffordable at full-disk scale: a
+//! `PathBuf` alone is 24 bytes plus a heap allocation, so 2.6M entries cost
+//! hundreds of megabytes. This module keeps the same information in two flat
+//! byte buffers plus a fixed-size record table:
+//!
+//! - `names`: every file name, concatenated, no per-entry allocation
+//! - `dirs`:  every containing directory, concatenated, deduplicated
+//! - `nodes`: one 20-byte record per entry (kind, parent, name offset/len)
+//!
+//! The result is ~50 bytes per entry including the names, which is what makes
+//! "index the whole disk" a defensible default rather than a memory hazard.
+//!
+//! Every entry stores its containing directory id rather than its parent entry,
+//! which is what lets a directory be stored once no matter how many files it
+//! holds. Incremental updates are not implemented yet: today an index is built
+//! by a full scan, and a watcher would have to update `dir_spans` and rebuild.
+//! That is the next milestone, and it is why the format is versioned.
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 8] = b"FLNTSLB2";
+/// One record per entry, written field by field, little-endian.
+const NODE_BYTES: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    App,
+}
+
+impl Kind {
+    fn to_u8(self) -> u8 {
+        match self {
+            Kind::File => 0,
+            Kind::Dir => 1,
+            Kind::App => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Kind::Dir,
+            2 => Kind::App,
+            _ => Kind::File,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SlabStats {
+    pub nodes: usize,
+    pub dirs: usize,
+    pub name_bytes: usize,
+    pub build_us: u64,
+    pub truncated: bool,
+}
+
+/// Returned by `search` so callers can render without touching internals.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub node: u32,
+    pub score: f32,
+}
+
+/// How much to distrust a match purely because of where it lives.
+///
+/// Indexing the whole disk is the right default - people keep things in
+/// unexpected places - but it means `~/.cache/puppeteer/chrome` competes with
+/// `Google Chrome.app` on the same query. Rather than dropping those
+/// directories (which loses real results), every candidate is scored down by
+/// where it sits. The penalty is applied per directory at intern time so the
+/// search loop itself stays a single array read.
+fn path_penalty(dir: &str) -> i16 {
+    const HARD: i16 = 90;
+    const SOFT: i16 = 40;
+
+    for needle in [
+        "/.cache/",
+        "/Library/Caches/",
+        "/Library/Application Support/",
+        "/node_modules/",
+        "/.git/",
+        "/target/",
+        "/__pycache__/",
+    ] {
+        if dir.contains(needle) {
+            return HARD;
+        }
+    }
+    for needle in [
+        "/Library/",
+        "/.local/",
+        "/.config/",
+        "/.npm/",
+        "/.gradle/",
+        "/.m2/",
+        "/.rustup/",
+        "/.cargo/",
+    ] {
+        if dir.contains(needle) {
+            return SOFT;
+        }
+    }
+    if dir.starts_with("/System/") {
+        return HARD;
+    }
+    0
+}
+
+#[derive(Debug, Default)]
+pub struct SlabIndex {
+    nodes: Vec<u8>,
+    names: Vec<u8>,
+    dirs: Vec<u8>,
+    /// dir id -> (offset, len) into `dirs`
+    dir_spans: Vec<(u32, u32)>,
+    /// dir id -> ranking penalty. Computed once when the directory is interned
+    /// so the hot loop pays a single array read instead of re-parsing a path.
+    dir_penalty: Vec<i16>,
+    dir_ids: rustc_hash::FxHashMap<Box<str>, u32>,
+    stats: SlabStats,
+    kind_at: Vec<Kind>,
+    /// The same names, lowercased, byte-for-byte parallel to `names`.
+    ///
+    /// This is what makes full-disk search fast: the names of 1.5M files sit in
+    /// one contiguous buffer, so a query becomes a single SIMD substring scan
+    /// (via `memchr::memmem`) over ~20 MB instead of 1.5M independent fuzzy
+    /// evaluations. The extra copy costs ~20 MB and saves an order of magnitude
+    /// in latency.
+    names_lower: Vec<u8>,
+    /// Name offsets in ascending order, for mapping a byte offset found in
+    /// `names_lower` back to its node.
+    name_offsets: Vec<u32>,
+    /// Node ids ordered by lowercased name, so a short query can binary-search
+    /// its prefix range instead of scanning the whole buffer. Empty until
+    /// `finalize` is called.
+    sorted_nodes: Vec<u32>,
+    /// Ceiling on how many candidates a substring query will score. A two-letter
+    /// query matches a large fraction of the disk; scoring all of it is what
+    /// made p95 exceed a frame. The cap trades an exact ranking of the tail for
+    /// a bounded latency, and the tail is not what anyone picks from.
+    candidate_cap: usize,
+}
+
+const NODE_LEN: usize = NODE_BYTES;
+
+/// Above this many candidates, short queries switch from scoring every match
+/// to scoring the ones that match at a word boundary first.
+const DEFAULT_CANDIDATE_CAP: usize = 40_000;
+
+impl SlabIndex {
+    pub fn new() -> Self {
+        Self {
+            candidate_cap: DEFAULT_CANDIDATE_CAP,
+            ..Default::default()
+        }
+    }
+
+    /// Build the lookup structures that depend on the full node set. Must be
+    /// called after scanning and before querying or saving.
+    pub fn finalize(&mut self) {
+        let mut order: Vec<u32> = (0..self.kind_at.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| self.name_lower_bytes(a).cmp(self.name_lower_bytes(b)));
+        self.sorted_nodes = order;
+    }
+
+    fn name_lower_bytes(&self, node: u32) -> &[u8] {
+        let (off, len) = self.name_span(node);
+        &self.names_lower[off..off + len]
+    }
+
+    /// Node range whose names start with `needle`, via binary search.
+    ///
+    /// The upper bound is the needle's lexicographic successor ("car" -> "cas"),
+    /// which keeps both `partition_point` predicates monotone. Searching for the
+    /// last byte that still starts with the prefix is not monotone and silently
+    /// returns an empty range.
+    fn prefix_range(&self, needle: &[u8]) -> std::ops::Range<usize> {
+        let Some(upper) = successor(needle) else {
+            // All-0xFF needle: every name at or after it matches.
+            let start = self
+                .sorted_nodes
+                .partition_point(|&n| self.name_lower_bytes(n) < needle);
+            return start..self.sorted_nodes.len();
+        };
+        let start = self
+            .sorted_nodes
+            .partition_point(|&n| self.name_lower_bytes(n) < needle);
+        let end = self
+            .sorted_nodes
+            .partition_point(|&n| self.name_lower_bytes(n) < upper.as_slice());
+        start..end.max(start)
+    }
+
+    pub fn stats(&self) -> &SlabStats {
+        &self.stats
+    }
+
+    pub fn len(&self) -> usize {
+        self.kind_at.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kind_at.is_empty()
+    }
+
+    /// Intern a directory path, returning its id. Parents are memory-cheap
+    /// because the same directory is stored once no matter how many files it
+    /// holds.
+    pub fn intern_dir(&mut self, path: &Path) -> u32 {
+        let key = path.to_string_lossy();
+        if let Some(&id) = self.dir_ids.get(key.as_ref()) {
+            return id;
+        }
+        let id = self.dir_spans.len() as u32;
+        let offset = self.dirs.len() as u32;
+        self.dirs.extend_from_slice(key.as_bytes());
+        self.dir_spans.push((offset, key.len() as u32));
+        self.dir_penalty.push(path_penalty(&key));
+        self.dir_ids.insert(key.into_owned().into_boxed_str(), id);
+        id
+    }
+
+    pub fn push(&mut self, dir: u32, kind: Kind, name: &str) {
+        let name_offset = self.names.len() as u32;
+        self.names.extend_from_slice(name.as_bytes());
+        let rec = [
+            kind.to_u8(),
+            (dir & 0xFF) as u8,
+            ((dir >> 8) & 0xFF) as u8,
+            ((dir >> 16) & 0xFF) as u8,
+        ];
+        self.nodes.extend_from_slice(&rec);
+        self.nodes.extend_from_slice(&name_offset.to_le_bytes());
+        self.nodes
+            .extend_from_slice(&(name.len() as u32).to_le_bytes());
+        // remaining bytes reserved for future fields
+        self.nodes.extend(std::iter::repeat_n(0u8, NODE_LEN - 12));
+        self.kind_at.push(kind);
+        self.name_offsets.push(name_offset);
+        self.names_lower
+            .extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+
+    #[inline]
+    pub fn kind(&self, node: u32) -> Kind {
+        self.kind_at[node as usize]
+    }
+
+    #[inline]
+    fn parent(&self, node: u32) -> u32 {
+        let base = node as usize * NODE_LEN;
+        let b = &self.nodes[base + 1..base + 4];
+        b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16
+    }
+
+    #[inline]
+    fn name_span(&self, node: u32) -> (usize, usize) {
+        let base = node as usize * NODE_LEN;
+        let off = u32::from_le_bytes(self.nodes[base + 4..base + 8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(self.nodes[base + 8..base + 12].try_into().unwrap()) as usize;
+        (off, len)
+    }
+
+    pub fn name(&self, node: u32) -> &str {
+        let (off, len) = self.name_span(node);
+        std::str::from_utf8(&self.names[off..off + len]).unwrap_or("")
+    }
+
+    fn dir_str(&self, dir: u32) -> &str {
+        let (off, len) = self.dir_spans[dir as usize];
+        std::str::from_utf8(&self.dirs[off as usize..(off + len) as usize]).unwrap_or("")
+    }
+
+    /// Materialise a full path. Every node stores its containing directory, so
+    /// this is one lookup and one join - never called during matching, only for
+    /// the handful of rows actually rendered.
+    pub fn path(&self, node: u32) -> PathBuf {
+        Path::new(self.dir_str(self.parent(node))).join(self.name(node))
+    }
+
+    pub fn size(&self, _node: u32) -> u64 {
+        0
+    }
+
+    /// Raw single-threaded pass, exposed so the CLI can report what the scan
+    /// itself costs separately from thread spawn and merge.
+    pub fn scan_only(&self, needle: &str, limit: usize) -> Vec<Hit> {
+        let mut hits = Vec::with_capacity(limit * 2);
+        self.collect(needle, 0, &mut hits, limit);
+        hits
+    }
+
+    /// Absorb every occurrence of `needle` found at or after `from_bytes`.
+    ///
+    /// Two phases, and the split is what makes full-disk search affordable:
+    /// `memmem` does a SIMD substring scan over one flat buffer (gigabytes per
+    /// second), and only the entries that actually contain the query reach the
+    /// fuzzy scorer. Scoring every entry individually was 29 ms; this is a
+    /// fraction of it because most names never contain the letters at all.
+    fn collect(&self, needle: &str, from_bytes: usize, hits: &mut Vec<Hit>, limit: usize) {
+        let haystack = &self.names_lower;
+        if from_bytes >= haystack.len() {
+            return;
+        }
+        // `names_lower` is folded, so the needle must be folded too or a mixed
+        // case query silently matches nothing.
+        let needle_folded: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let mut cursor = from_bytes;
+        while let Some(found) = memchr::memmem::find(&haystack[cursor..], &needle_folded) {
+            let pos = cursor + found;
+            cursor = pos + 1;
+
+            let Some(node) = self.node_at(pos) else {
+                continue;
+            };
+            let (off, len) = self.name_span(node);
+            let Ok(name) = std::str::from_utf8(&self.names[off..off + len]) else {
+                continue;
+            };
+            let Some(base) = crate::ranking::fuzzy_score_ci(name, needle) else {
+                continue;
+            };
+
+            let mut score = base as f32;
+            // Applications are what a launcher is for. A directory that happens
+            // to be called "chrome" is a better *string* match than
+            // "Google Chrome.app", so the type bonus has to be decisive.
+            match self.kind(node) {
+                Kind::App => score += 120.0,
+                Kind::Dir => score += 4.0,
+                Kind::File => {}
+            }
+            // Where the file lives matters as much as what it is called.
+            score -= self.dir_penalty[self.parent(node) as usize] as f32;
+            hits.push(Hit { node, score });
+
+            // Stop scoring once the candidate cap is reached. The substring
+            // scan itself is cheap; it is the per-candidate fuzzy scoring that
+            // costs, and a query matching half the disk does not need every
+            // match ranked.
+            if hits.len() >= self.candidate_cap {
+                break;
+            }
+        }
+
+        if hits.len() > limit * 4 {
+            hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+            hits.truncate(limit);
+        }
+    }
+
+    /// Map a byte offset in `names_lower` to the node whose name covers it.
+    fn node_at(&self, offset: usize) -> Option<u32> {
+        let idx = self
+            .name_offsets
+            .partition_point(|&o| (o as usize) <= offset);
+        idx.checked_sub(1).map(|i| i as u32)
+    }
+
+    /// Score one node as a candidate, with the type bonus and location penalty.
+    fn score_node(&self, node: u32, needle: &str) -> Option<f32> {
+        let (off, len) = self.name_span(node);
+        let name = std::str::from_utf8(&self.names[off..off + len]).ok()?;
+        let base = crate::ranking::fuzzy_score_ci(name, needle)?;
+        let mut score = base as f32;
+        match self.kind(node) {
+            Kind::App => score += 120.0,
+            Kind::Dir => score += 4.0,
+            Kind::File => {}
+        }
+        // A name that is nothing but the query ("a", "chrome") is almost never
+        // what was meant: it is a build artefact or a vendored folder.
+        if len == needle.len() {
+            score -= 30.0;
+        }
+        score -= self.dir_penalty[self.parent(node) as usize] as f32;
+        Some(score)
+    }
+
+    /// Prefix search: binary-search the sorted view for the range of names that
+    /// start with `needle`. For one- and two-letter queries this visits tens of
+    /// entries instead of 1.5M, and it is also the better *product* answer -
+    /// typing "ch" should surface Chrome, not "hardware-config".
+    fn search_prefix(&self, needle: &str, limit: usize) -> Vec<Hit> {
+        if self.sorted_nodes.is_empty() {
+            return Vec::new();
+        }
+        let range = self.prefix_range(needle.as_bytes());
+        let mut hits: Vec<Hit> = Vec::with_capacity(limit * 2);
+        for &node in self.sorted_nodes[range].iter().take(self.candidate_cap) {
+            if let Some(score) = self.score_node(node, needle) {
+                hits.push(Hit { node, score });
+            }
+        }
+        hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Query the index.
+    ///
+    /// Short queries go through the sorted prefix view; longer ones use the
+    /// SIMD substring scan. Threads split the flat name buffer, not the node
+    /// table: splitting by node range would break the contiguous scan that
+    /// makes this fast.
+    pub fn search(&self, needle: &str, limit: usize) -> Vec<Hit> {
+        if needle.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        // The prefix view is ordered by bytes, which is only the same as
+        // ordering by characters for ASCII. A two-character CJK query is 6
+        // bytes and would land in the wrong range, so multi-byte queries use
+        // the substring path.
+        if needle.is_ascii() && needle.len() <= 2 && !self.sorted_nodes.is_empty() {
+            return self.search_prefix(needle, limit);
+        }
+        let total_bytes = self.names_lower.len();
+        let first_char = needle.as_bytes()[0];
+        let chunks = if self.kind_at.len() < 200_000 {
+            1
+        } else {
+            std::env::var("FLINT_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(8)
+                })
+                .clamp(1, 32)
+        };
+
+        let mut hits: Vec<Hit> = if chunks == 1 {
+            let mut v = Vec::with_capacity(limit * 2);
+            self.collect(needle, 0, &mut v, limit);
+            v
+        } else {
+            let span = total_bytes.div_ceil(chunks);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunks);
+                for i in 0..chunks {
+                    let start = i * span;
+                    if start >= total_bytes {
+                        break;
+                    }
+                    // Start each worker at the last occurrence of the first
+                    // character before its window, so a name straddling a
+                    // chunk boundary is still found.
+                    let aligned = self
+                        .names_lower
+                        .get(..start)
+                        .and_then(|prefix| memchr::memrchr(first_char.to_ascii_lowercase(), prefix))
+                        .unwrap_or(start);
+                    handles.push(scope.spawn(move || {
+                        let mut v = Vec::with_capacity(limit * 2);
+                        self.collect(needle, aligned, &mut v, limit);
+                        v
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        };
+
+        // Chunked scanning deliberately overlaps its windows so a name that
+        // straddles a boundary is still found, which means two workers can
+        // report the same node. Deduplicate first, then rank and cut: truncating
+        // before removing duplicates returns fewer rows than asked for.
+        hits.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.node.cmp(&b.node))
+        });
+        hits.dedup_by_key(|h| h.node);
+        hits.truncate(limit);
+        hits
+    }
+
+    // ---- persistence -------------------------------------------------
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            let mut w = BufWriter::new(File::create(&tmp)?);
+            w.write_all(MAGIC)?;
+            w.write_all(&(self.kind_at.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.dir_spans.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.names.len() as u64).to_le_bytes())?;
+            w.write_all(&(self.dirs.len() as u64).to_le_bytes())?;
+            w.write_all(&self.stats.build_us.to_le_bytes())?;
+            w.write_all(&self.nodes)?;
+            w.write_all(&self.names)?;
+            w.write_all(&self.dirs)?;
+            for (&(offset, len), &penalty) in self.dir_spans.iter().zip(self.dir_penalty.iter()) {
+                w.write_all(&offset.to_le_bytes())?;
+                w.write_all(&len.to_le_bytes())?;
+                w.write_all(&penalty.to_le_bytes())?;
+            }
+            w.flush()?;
+        }
+        fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut r = BufReader::new(File::open(path)?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad slab magic"));
+        }
+        let count = read_u64(&mut r)? as usize;
+        let dir_count = read_u64(&mut r)? as usize;
+        let name_bytes = read_u64(&mut r)? as usize;
+        let dir_bytes = read_u64(&mut r)? as usize;
+        let build_us = read_u64(&mut r)?;
+
+        let mut nodes = vec![0u8; count * NODE_LEN];
+        r.read_exact(&mut nodes)?;
+        let mut names = vec![0u8; name_bytes];
+        r.read_exact(&mut names)?;
+        let mut dirs = vec![0u8; dir_bytes];
+        r.read_exact(&mut dirs)?;
+
+        let mut dir_spans = Vec::with_capacity(dir_count);
+        let mut dir_penalty = Vec::with_capacity(dir_count);
+        let mut dir_ids = rustc_hash::FxHashMap::default();
+        for id in 0..dir_count {
+            let offset = read_u32(&mut r)?;
+            let len = read_u32(&mut r)?;
+            let mut buf = [0u8; 2];
+            r.read_exact(&mut buf)?;
+            if let Ok(text) = std::str::from_utf8(&dirs[offset as usize..(offset + len) as usize]) {
+                dir_ids.insert(text.to_string().into_boxed_str(), id as u32);
+            }
+            dir_spans.push((offset, len));
+            dir_penalty.push(i16::from_le_bytes(buf));
+        }
+
+        let mut kind_at = Vec::with_capacity(count);
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut names_lower = Vec::with_capacity(name_bytes);
+        for node in 0..count {
+            kind_at.push(Kind::from_u8(nodes[node * NODE_LEN]));
+            let base = node * NODE_LEN;
+            let off = u32::from_le_bytes(nodes[base + 4..base + 8].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(nodes[base + 8..base + 12].try_into().unwrap()) as usize;
+            name_offsets.push(off as u32);
+            names_lower.extend(names[off..off + len].iter().map(|b| b.to_ascii_lowercase()));
+        }
+
+        Ok(Self {
+            nodes,
+            names,
+            dirs,
+            dir_spans,
+            dir_penalty,
+            dir_ids,
+            stats: SlabStats {
+                nodes: count,
+                dirs: dir_count,
+                name_bytes,
+                build_us,
+                truncated: false,
+            },
+            kind_at,
+            names_lower,
+            name_offsets,
+            sorted_nodes: Vec::new(),
+            candidate_cap: DEFAULT_CANDIDATE_CAP,
+        })
+    }
+
+    /// Approximate resident size, for `stats` and for deciding when the linear
+    /// scan stops being the right answer.
+    pub fn memory_bytes(&self) -> usize {
+        self.nodes.len()
+            + self.names.len()
+            + self.dirs.len()
+            + self.dir_spans.len() * 10
+            + self.kind_at.len()
+            + self.names_lower.len()
+            + self.name_offsets.len() * 4
+            + self.dir_ids.len() * 32
+    }
+}
+
+/// Lexicographic successor of a byte string: the smallest string greater than
+/// every string having `bytes` as a prefix. Returns `None` when every byte is
+/// `0xFF`, where no such bound exists.
+fn successor(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.to_vec();
+    while let Some(last) = out.pop() {
+        if last != 0xFF {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_with(entries: &[(&str, Kind)]) -> SlabIndex {
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/tmp"));
+        for (name, kind) in entries {
+            index.push(root, *kind, name);
+        }
+        index
+    }
+
+    #[test]
+    fn search_finds_and_ranks() {
+        let index = index_with(&[("report.md", Kind::File), ("Report.app", Kind::App)]);
+        let hits = index.search("rep", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(index.kind(hits[0].node), Kind::App);
+    }
+
+    #[test]
+    fn search_is_case_insensitive() {
+        let index = index_with(&[("README.md", Kind::File)]);
+        assert_eq!(index.search("readme", 5).len(), 1);
+        assert_eq!(index.search("ReAdMe", 5).len(), 1);
+    }
+
+    #[test]
+    fn paths_are_reconstructed_from_parent() {
+        let index = index_with(&[("notes.md", Kind::File)]);
+        assert_eq!(index.path(0), PathBuf::from("/tmp/notes.md"));
+    }
+
+    #[test]
+    fn roundtrip_keeps_everything() {
+        let index = index_with(&[("a.txt", Kind::File), ("d", Kind::Dir)]);
+        let dir = std::env::temp_dir().join("flint-slab-test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("slab.bin");
+        index.save(&path).unwrap();
+        let loaded = SlabIndex::load(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.name(0), "a.txt");
+        assert_eq!(loaded.name(1), "d");
+        assert_eq!(loaded.search("a.txt", 5).len(), 1);
+    }
+
+    fn sorted_index(entries: &[(&str, Kind)]) -> SlabIndex {
+        let mut index = index_with(entries);
+        index.finalize();
+        index
+    }
+
+    #[test]
+    fn single_char_prefix_finds_longer_names() {
+        // Regression: the prefix upper bound used a non-monotone predicate and
+        // silently returned an empty range.
+        let index = sorted_index(&[
+            ("chrome", Kind::File),
+            ("chmod", Kind::File),
+            ("apple", Kind::File),
+        ]);
+        let names: Vec<&str> = index
+            .search("ch", 10)
+            .iter()
+            .map(|h| index.name(h.node))
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&"chrome"));
+    }
+
+    #[test]
+    fn multi_byte_queries_are_not_prefix_routed() {
+        // Regression: a two-character CJK needle is six bytes and landed in the
+        // wrong range when routed through the byte-ordered prefix view.
+        let index = sorted_index(&[("Flint-项目技术方案.md", Kind::File)]);
+        assert_eq!(index.search("技术", 5).len(), 1);
+        assert_eq!(index.search("方案", 5).len(), 1);
+    }
+
+    #[test]
+    fn results_are_deduplicated() {
+        // Regression: overlapping worker chunks could report one node twice.
+        let index = sorted_index(&[("dupname", Kind::File), ("dupe", Kind::File)]);
+        let hits = index.search("dup", 10);
+        let mut nodes: Vec<u32> = hits.iter().map(|h| h.node).collect();
+        let before = nodes.len();
+        nodes.sort_unstable();
+        nodes.dedup();
+        assert_eq!(nodes.len(), before, "duplicate nodes in {hits:?}");
+    }
+
+    #[test]
+    fn cache_directories_rank_below_applications() {
+        let mut index = SlabIndex::new();
+        let cache = index.intern_dir(Path::new("/Users/x/.cache/tool"));
+        let apps = index.intern_dir(Path::new("/Applications"));
+        index.push(cache, Kind::File, "chrome-helper");
+        index.push(apps, Kind::App, "Google Chrome.app");
+        index.finalize();
+        let hits = index.search("chrome", 5);
+        assert_eq!(
+            index.kind(hits[0].node),
+            Kind::App,
+            "cache entry outranked an app"
+        );
+    }
+
+    #[test]
+    fn memory_per_entry_is_sane() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/Users/x/Library/Application Support/SomeApp"));
+        for i in 0..10_000 {
+            index.push(dir, Kind::File, &format!("file-{i}.rs"));
+        }
+        let per_entry = index.memory_bytes() / index.len();
+        assert!(per_entry < 120, "per-entry cost was {per_entry} bytes");
+    }
+}

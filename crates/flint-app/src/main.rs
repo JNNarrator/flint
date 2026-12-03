@@ -1,8 +1,8 @@
 //! The headless CLI.
 //!
-//! The graphical shell is a thin layer on top of this. Keeping every command
-//! available without a display is what makes the engine testable in CI and
-//! debuggable on a headless machine.
+//! The graphical shell sits on top of this. Keeping every command available
+//! without a display is what makes the engine testable in CI and debuggable on
+//! a headless machine.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,12 +10,18 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use flint_core::{FileIndex, Frecency};
+use flint_core::{Frecency, SlabIndex};
 use flint_host::{Engine, ProviderRegistry};
 use flint_platform as platform;
 use flint_platform::Root;
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::Query;
+
+/// Soft ceiling on indexed entries. At the measured ~50 bytes per entry this
+/// is roughly 400 MB, and it is the point where the linear scan starts to
+/// approach a 16 ms frame on a cold cache. Raise it deliberately, not by
+/// accident.
+const DEFAULT_MAX_ENTRIES: usize = 8_000_000;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -30,14 +36,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Build (or rebuild) the file index.
+    /// Build (or rebuild) the index.
     Index {
-        /// Only index this directory; repeatable. Defaults to the platform roots.
+        /// Index only this directory; repeatable. Defaults to the whole disk.
         #[arg(long)]
         root: Vec<PathBuf>,
         /// Directory depth to descend below each root.
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 64)]
         depth: usize,
+        /// Hard ceiling on indexed entries.
+        #[arg(long, default_value_t = DEFAULT_MAX_ENTRIES)]
+        max_entries: usize,
     },
     /// Query the index and print ranked results.
     Search {
@@ -50,10 +59,11 @@ enum Command {
     },
     /// Show what is indexed and where state lives.
     Stats,
-    /// Measure index build and query latency.
+    /// Measure query latency.
     Bench {
         #[arg(long, default_value_t = 20)]
         iterations: usize,
+        /// Query to benchmark; defaults to a spread of realistic ones.
         query: Option<String>,
     },
     /// Open the graphical launcher.
@@ -72,26 +82,30 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Stats) {
-        Command::Index { root, depth } => cmd_index(root, depth),
+        Command::Index {
+            root,
+            depth,
+            max_entries,
+        } => cmd_index(root, depth, max_entries),
         Command::Search { query, limit, json } => cmd_search(&query, limit, json),
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
         #[cfg(feature = "gui")]
-        Command::Gui => {
-            let index = load_index()?;
-            flint_ui::run(index)
-        }
+        Command::Gui => cmd_gui(),
     }
 }
 
-fn cmd_index(roots: Vec<PathBuf>, depth: usize) -> Result<()> {
-    let started = Instant::now();
-    let roots = if roots.is_empty() {
-        platform::default_roots()
+fn roots_for(root: Vec<PathBuf>, depth: usize) -> Vec<Root> {
+    if root.is_empty() {
+        platform::full_disk_roots()
     } else {
-        roots.into_iter().map(|p| Root::new(p, depth)).collect()
-    };
+        root.into_iter().map(|p| Root::new(p, depth)).collect()
+    }
+}
 
+fn cmd_index(roots: Vec<PathBuf>, depth: usize, max_entries: usize) -> Result<()> {
+    let started = Instant::now();
+    let roots = roots_for(roots, depth);
     if roots.is_empty() {
         anyhow::bail!("no roots to index");
     }
@@ -99,45 +113,56 @@ fn cmd_index(roots: Vec<PathBuf>, depth: usize) -> Result<()> {
         println!("  scan {}", root.path.display());
     }
 
-    let output = platform::scan(&roots);
-    let index = FileIndex::new(output.entries, output.elapsed_us, output.roots_scanned);
+    let mut index = SlabIndex::new();
+    let stats = platform::scan_into(&mut index, &roots, max_entries);
+    index.finalize();
     let path = platform::index_path();
     index
         .save(&path)
         .with_context(|| format!("writing index to {}", path.display()))?;
 
     println!(
-        "indexed {} entries ({} apps) from {} roots in {:.1}ms{}",
-        index.len(),
-        index.stats().apps,
-        output.roots_scanned,
+        "indexed {} entries in {} dirs, {:.1} ms{}",
+        stats.entries,
+        stats.dirs,
         started.elapsed().as_secs_f64() * 1000.0,
-        if output.truncated { " [truncated]" } else { "" }
+        if stats.truncated {
+            " [truncated at max-entries]"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "in-memory {} MB, on-disk {} MB",
+        index.memory_bytes() / (1024 * 1024),
+        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / (1024 * 1024)
     );
     println!("saved {}", path.display());
     Ok(())
 }
 
-fn load_index() -> Result<Arc<FileIndex>> {
+fn load_index() -> Result<Arc<SlabIndex>> {
     let path = platform::index_path();
-    let index = FileIndex::load(&path)
+    let mut index = SlabIndex::load(&path)
         .with_context(|| format!("no index at {} - run 'flint index' first", path.display()))?;
+    index.finalize();
     Ok(Arc::new(index))
 }
 
-fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {
-    let index = load_index()?;
+fn engine_for(index: Arc<SlabIndex>) -> Engine {
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(FilesPlugin::new(index)));
-    let engine = Engine::new(registry);
+    Engine::new(registry)
+}
 
+fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {
+    let engine = engine_for(load_index()?);
     let result = engine.search(&Query::new(query));
 
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
-
     if result.items.is_empty() {
         println!("no results for {query:?}");
         return Ok(());
@@ -145,14 +170,14 @@ fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {
 
     for (i, item) in result.items.iter().take(limit).enumerate() {
         println!(
-            "{:>2}. {:<40} {}",
+            "{:>2}. {:<38} {}",
             i + 1,
-            truncate(&item.title, 40),
-            item.subtitle.as_deref().unwrap_or("")
+            truncate(&item.title, 38),
+            truncate(item.subtitle.as_deref().unwrap_or(""), 74)
         );
     }
     println!(
-        "\n{} results in {:.2}ms{}",
+        "\n{} results in {:.2} ms{}",
         result.items.len(),
         result.took_us as f64 / 1000.0,
         if result.truncated { " (truncated)" } else { "" }
@@ -164,56 +189,93 @@ fn cmd_stats() -> Result<()> {
     println!("Flint");
     println!("data dir  {}", platform::data_dir().display());
     println!("index     {}", platform::index_path().display());
-    println!("frecency  {}", platform::frecency_path().display());
     println!(
         "platform  {} {}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-
-    match FileIndex::load(&platform::index_path()) {
+    match SlabIndex::load(&platform::index_path()) {
         Ok(index) => {
-            println!("entries   {} ({} apps)", index.len(), index.stats().apps);
-            println!("roots     {}", index.stats().roots);
-            println!("built in  {:.1}ms", index.stats().build_us as f64 / 1000.0);
+            println!("entries   {}", index.len());
+            println!("dirs      {}", index.stats().dirs);
+            println!("memory    {} MB", index.memory_bytes() / (1024 * 1024));
+            println!("built in  {:.1} ms", index.stats().build_us as f64 / 1000.0);
         }
         Err(_) => println!("entries   (no index - run 'flint index')"),
     }
-    let frecency = Frecency::load(&platform::frecency_path());
-    println!("frecency  {} keys", frecency.len());
+    println!(
+        "frecency  {} keys",
+        Frecency::load(&platform::frecency_path()).len()
+    );
     Ok(())
 }
 
+/// Latency breakdown: raw scan vs the full threaded path.
 fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
     let index = load_index()?;
-    let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FilesPlugin::new(index)));
-    let engine = Engine::new(registry);
+    let engine = engine_for(index.clone());
+    let samples = ["a", "re", "rep", "term", "conf", "readme", "main", "技术"];
 
-    let samples = ["a", "re", "rep", "term", "conf", "readme", "main"];
-    let mut worst = 0u128;
-    let mut total = 0u128;
+    let mut raw_samples: Vec<u128> = Vec::new();
+    let mut full_samples: Vec<u128> = Vec::new();
+    let mut by_query: std::collections::BTreeMap<&str, Vec<u128>> =
+        std::collections::BTreeMap::new();
+    let mut runs = 0u128;
 
     for _ in 0..iterations.max(1) {
         for sample in samples {
-            let text = query.unwrap_or(sample);
+            let needle = query.unwrap_or(sample);
             let started = Instant::now();
-            let _ = engine.search(&Query::new(text));
-            let elapsed = started.elapsed().as_micros();
-            total += elapsed;
-            worst = worst.max(elapsed);
+            let _ = index.scan_only(needle, 100);
+            let raw = started.elapsed().as_micros();
+
+            let started = Instant::now();
+            let _ = engine.search(&Query::new(needle));
+            let full = started.elapsed().as_micros();
+
+            raw_samples.push(raw);
+            full_samples.push(full);
+            by_query.entry(needle).or_default().push(full);
+            runs += 1;
         }
     }
 
-    let runs = (iterations.max(1) * samples.len()) as u128;
-    println!("providers   {}", engine.registry().len());
-    println!("runs        {runs}");
-    println!("mean        {:.2}ms", total as f64 / runs as f64 / 1000.0);
-    println!("worst       {:.2}ms", worst as f64 / 1000.0);
-    if worst >= 16_000 {
-        eprintln!("warning: worst-case query exceeded one 60fps frame");
+    let stats = |label: &str, mut v: Vec<u128>| {
+        v.sort_unstable();
+        let pick = |q: f64| v[((v.len() as f64 - 1.0) * q) as usize] as f64 / 1000.0;
+        let mean = v.iter().sum::<u128>() as f64 / v.len() as f64 / 1000.0;
+        println!(
+            "{label:<10}  mean {mean:>6.2}  p50 {:>6.2}  p95 {:>6.2}  max {:>6.2}  ms",
+            pick(0.50),
+            pick(0.95),
+            pick(1.0)
+        );
+        pick(0.95)
+    };
+
+    println!("entries    {}", index.len());
+    println!(
+        "threads    {}",
+        std::env::var("FLINT_THREADS").unwrap_or_else(|_| "auto".into())
+    );
+    stats("raw scan", raw_samples);
+    let p95 = stats("full query", full_samples);
+    for (needle, mut v) in by_query {
+        v.sort_unstable();
+        let worst = v[v.len() - 1] as f64 / 1000.0;
+        let median = v[v.len() / 2] as f64 / 1000.0;
+        println!("  {needle:<10} p50 {median:>7.2}  max {worst:>7.2} ms");
     }
+    if p95 >= 16.0 {
+        eprintln!("warning: p95 exceeded one 60fps frame");
+    }
+    let _ = runs;
     Ok(())
+}
+
+#[cfg(feature = "gui")]
+fn cmd_gui() -> Result<()> {
+    flint_ui::run(load_index()?)
 }
 
 fn truncate(value: &str, max: usize) -> String {

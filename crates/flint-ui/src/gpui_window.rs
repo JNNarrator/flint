@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use flint_core::FileIndex;
+use flint_core::SlabIndex;
 use flint_host::{Engine, ProviderRegistry};
 use flint_plugin_files::FilesPlugin;
 use gpui::{
@@ -30,7 +30,7 @@ pub struct LauncherView {
 }
 
 impl LauncherView {
-    pub fn new(index: Arc<FileIndex>, cx: &mut Context<Self>) -> Self {
+    pub fn new(index: Arc<SlabIndex>, cx: &mut Context<Self>) -> Self {
         let mut registry = ProviderRegistry::new();
         registry.register(Arc::new(FilesPlugin::new(index)));
         let engine = Arc::new(Engine::new(registry));
@@ -284,7 +284,7 @@ fn color(packed: u32) -> gpui::Rgba {
 }
 
 /// Open the launcher window. Blocks until the app quits.
-pub fn run(index: Arc<FileIndex>) -> anyhow::Result<()> {
+pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         let appearance = Appearance::Dark;
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(260.0)), cx);

@@ -51,11 +51,8 @@ fn fuzzy_score_ascii(hay: &str, needle: &str) -> Option<i32> {
         }
     }
 
-    // A match spread thinly across a long name is almost always noise: a
-    // three-letter query should not surface "homebrew.app" next to "repo".
-    if skipped > needle_bytes.len() as i32 * 2 + 4 {
-        return None;
-    }
+    // Distance costs score but never rejects. Contiguity is enforced by the
+    // substring prefilter, so this is a quality signal, not a filter.
     score -= skipped.min(40);
     if hay_bytes.starts_with(needle_bytes) {
         score += 60;
@@ -96,6 +93,109 @@ fn fuzzy_score_chars(hay: &str, needle: &str) -> Option<i32> {
             boundary = !hc.is_alphanumeric();
         }
     }
+    None
+}
+
+/// Case-insensitive variant used by the compact index, which stores names in
+/// their original case. Matching folds ASCII on the fly rather than keeping a
+/// second lowercased copy of every name - at 2.6M entries that copy would cost
+/// another 40 MB for no benefit.
+pub fn fuzzy_score_ci(hay: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if hay.is_ascii() && needle.is_ascii() {
+        fuzzy_score_ascii_ci(hay.as_bytes(), needle.as_bytes())
+    } else {
+        fuzzy_score_chars_ci(hay, needle)
+    }
+}
+
+fn fuzzy_score_ascii_ci(hay: &[u8], needle: &[u8]) -> Option<i32> {
+    let mut hi = 0usize;
+    let mut score: i32 = 0;
+    let mut run: i32 = 0;
+    let mut boundary = true;
+    let mut skipped: i32 = 0;
+
+    for &nc in needle {
+        let want = nc.to_ascii_lowercase();
+        let mut found = false;
+        while hi < hay.len() {
+            let hc = hay[hi];
+            if hc.to_ascii_lowercase() == want {
+                score += 10;
+                if run > 0 {
+                    score += (run * 12).min(48);
+                }
+                if boundary {
+                    score += 15;
+                }
+                run += 1;
+                boundary = false;
+                hi += 1;
+                found = true;
+                break;
+            }
+            run = 0;
+            skipped += 1;
+            boundary = !hc.is_ascii_alphanumeric();
+            hi += 1;
+        }
+        if !found {
+            return None;
+        }
+    }
+
+    if skipped > needle.len() as i32 * 2 + 4 {
+        return None;
+    }
+    score -= skipped.min(40);
+    if hay.len() >= needle.len() && hay[..needle.len()].eq_ignore_ascii_case(needle) {
+        score += 60;
+    }
+    Some(score)
+}
+
+fn fuzzy_score_chars_ci(hay: &str, needle: &str) -> Option<i32> {
+    let wanted: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut idx = 0usize;
+    let mut score: i32 = 0;
+    let mut run: i32 = 0;
+    let mut boundary = true;
+    let mut span = 0i32;
+    let mut skipped = 0i32;
+
+    for hc in hay.chars() {
+        span += 1;
+        let folded = hc.to_lowercase().next().unwrap_or(hc);
+        if idx < wanted.len() && folded == wanted[idx] {
+            score += 10;
+            if run > 0 {
+                score += (run * 12).min(48);
+            }
+            if boundary {
+                score += 15;
+            }
+            run += 1;
+            boundary = false;
+            idx += 1;
+            if idx == wanted.len() {
+                // No rejection here: the substring prefilter upstream already
+                // guarantees the query appears contiguously, and the prefix view
+                // guarantees it appears at the start. Rejecting on distance
+                // would only drop real matches like "Flint-项目技术方案.md" for
+                // the query "方案".
+                score -= skipped.min(40);
+                return Some(score);
+            }
+        } else {
+            run = 0;
+            skipped += 1;
+            boundary = !hc.is_alphanumeric();
+        }
+    }
+    let _ = span;
     None
 }
 

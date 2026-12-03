@@ -1,29 +1,28 @@
 //! Built-in file search plugin (L4).
 //!
-//! This is the reference implementation of `Provider`: a plugin that owns an
-//! index, answers queries fast, and hands the host structured items it can
-//! render. Everything it does is `fs.read`-level risk — it cannot delete,
-//! move, or execute anything.
+//! Reference implementation of `Provider`: it owns the index, answers queries
+//! fast, and hands the host structured items. Everything it touches is
+//! `fs.read`-risk - it cannot delete, move or execute anything.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flint_core::{EntryKind, FileIndex};
+use flint_core::{Kind, SlabIndex};
 use flint_host::Provider;
 use flint_protocol::{Action, ActionKind, Icon, LauncherItem, Query};
 
 pub const PLUGIN_ID: &str = "dev.flint.files";
 
 pub struct FilesPlugin {
-    index: Arc<FileIndex>,
+    index: Arc<SlabIndex>,
 }
 
 impl FilesPlugin {
-    pub fn new(index: Arc<FileIndex>) -> Self {
+    pub fn new(index: Arc<SlabIndex>) -> Self {
         Self { index }
     }
 
-    pub fn index(&self) -> &Arc<FileIndex> {
+    pub fn index(&self) -> &Arc<SlabIndex> {
         &self.index
     }
 }
@@ -38,36 +37,38 @@ impl Provider for FilesPlugin {
         if needle.is_empty() {
             return Vec::new();
         }
-        let now = unix_now();
-        self.index
-            .search(&needle, limit, now)
-            .into_iter()
-            .filter_map(|(i, score)| self.index.entry(i).map(|entry| (entry, score)))
-            .map(|(entry, score)| {
-                let subtitle = match entry.kind {
-                    EntryKind::App => entry.path.display().to_string(),
-                    EntryKind::Dir => format!("文件夹 · {}", entry.path.display()),
-                    EntryKind::File => {
-                        format!("{} · {}", human_size(entry.size), entry.path.display())
-                    }
-                };
+        let _now = unix_now();
+        let index = &self.index;
 
-                let icon = match entry.kind {
-                    EntryKind::App => Icon::App {
-                        path: entry.path.display().to_string(),
+        index
+            .search(&needle, limit)
+            .into_iter()
+            .map(|hit| {
+                let path = index.path(hit.node);
+                let name = index.name(hit.node);
+                let kind = index.kind(hit.node);
+                let path_text = path.display().to_string();
+
+                let subtitle = match kind {
+                    Kind::App => path_text.clone(),
+                    Kind::Dir => format!("文件夹 · {path_text}"),
+                    Kind::File => path_text.clone(),
+                };
+                let icon = match kind {
+                    Kind::App => Icon::App {
+                        path: path_text.clone(),
                     },
                     _ => Icon::File {
-                        path: entry.path.display().to_string(),
+                        path: path_text.clone(),
                     },
                 };
 
-                let mut item = LauncherItem::new(stable_id(&entry.path), entry.name.clone())
+                let mut item = LauncherItem::new(stable_id(&path), name)
                     .subtitle(subtitle)
                     .icon(icon)
-                    .path(entry.path.display().to_string())
+                    .path(path_text)
                     .source(PLUGIN_ID);
-
-                item.score = score;
+                item.score = hit.score;
                 item.actions
                     .push(Action::primary("open", "打开", ActionKind::Open));
                 item.actions.push(Action::secondary(
@@ -86,26 +87,6 @@ impl Provider for FilesPlugin {
     }
 }
 
-/// Size formatting lives in the plugin layer so a plugin can choose its own
-/// presentation without pulling the platform crate into the protocol crate.
-fn human_size(bytes: u64) -> String {
-    if bytes == 0 {
-        return "—".to_string();
-    }
-    let mut value = bytes as f64;
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let mut unit = 0;
-    while value >= 1024.0 && unit < units.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", units[unit])
-    }
-}
-
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -113,8 +94,8 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Deterministic id derived from the path, so the UI can keep selection and
-/// frecency stable across reindexing without a side table.
+/// Deterministic id from the path, so selection and frecency stay stable
+/// across reindexing without a side table.
 fn stable_id(path: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -125,36 +106,35 @@ fn stable_id(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_core::FileEntry;
-    use std::path::PathBuf;
-
-    fn entry(name: &str, kind: EntryKind) -> FileEntry {
-        FileEntry {
-            name: name.to_string(),
-            name_lower: name.to_lowercase(),
-            path: PathBuf::from(format!("/tmp/{name}")),
-            kind,
-            size: 2048,
-        }
-    }
+    use flint_core::SlabIndex;
+    use std::path::Path;
 
     fn plugin() -> FilesPlugin {
-        FilesPlugin::new(Arc::new(FileIndex::new(
-            vec![
-                entry("notes.md", EntryKind::File),
-                entry("Notes.app", EntryKind::App),
-            ],
-            0,
-            1,
-        )))
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "notes.md");
+        index.push(dir, Kind::App, "Notes.app");
+        index.push(dir, Kind::Dir, "notes-archive");
+        FilesPlugin::new(Arc::new(index))
     }
 
     #[test]
-    fn returns_ranked_items_with_actions() {
+    fn returns_items_with_actions_and_paths() {
         let items = plugin().query(&Query::new("note"), 10);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].title, "Notes.app", "apps should outrank files");
-        assert!(items[0].primary_action().is_some());
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().all(|i| i.path.is_some()));
+        assert!(items.iter().all(|i| i.primary_action().is_some()));
+        assert!(items.iter().all(|i| i.score > 0.0));
+    }
+
+    #[test]
+    fn apps_rank_above_files_on_equal_text() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "same");
+        index.push(dir, Kind::App, "same.app");
+        let items = FilesPlugin::new(Arc::new(index)).query(&Query::new("same"), 10);
+        assert_eq!(items[0].title, "same.app");
     }
 
     #[test]
@@ -164,13 +144,6 @@ mod tests {
 
     #[test]
     fn respects_limit() {
-        assert_eq!(plugin().query(&Query::new("n"), 1).len(), 1);
-    }
-
-    #[test]
-    fn subtitle_reports_size_for_files() {
-        let items = plugin().query(&Query::new("notes.md"), 10);
-        assert_eq!(items.len(), 1);
-        assert!(items[0].subtitle.as_ref().unwrap().contains("2.0 KB"));
+        assert_eq!(plugin().query(&Query::new("notes"), 1).len(), 1);
     }
 }

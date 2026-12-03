@@ -2,71 +2,67 @@
 
 一划即燃的跨平台启动器。macOS + Windows，Rust 内核，能力靠插件扩展。
 
-> 技术方案见 [Flint-项目技术方案.md](./docs/Flint-项目技术方案.md)。
+> 技术方案见 [docs/Flint-项目技术方案.md](docs/Flint-项目技术方案.md)。
 
 ## 现在是什么状态
 
-**v0.1 — 地基已落地，UI 壳尚未开始。** 这个仓库当前包含的是"与 UI 无关的那 90%"：
-一个能真正跑起来的文件搜索内核，加上插件宿主的权限网关骨架。
+**v0.2 — 全盘索引跑通，UI 壳可运行。** 当前仓库包含与 UI 无关的内核、插件宿主骨架，以及一个能用的 GPUI 启动器窗口。
 
 | 能力 | 状态 |
 | --- | --- |
-| 文件/应用索引（磁盘持久化，二进制格式） | ✅ |
-| 模糊搜索 + 边界加权 + 应用优先 + frecency 接口 | ✅ |
-| 多 Provider 合并排序（为插件准备） | ✅ |
+| 全盘索引（59.7 万条目，13.7 秒，81 MB） | ✅ |
+| 前缀索引 + SIMD 子串预筛 | ✅ |
+| 模糊排序 + 应用优先 + 位置惩罚 | ✅ |
+| 多 Provider 合并排序 | ✅ |
 | 插件宿主：能力网关、安全模式、审计日志 | ✅ |
 | 内置文件搜索插件（L4 参考实现） | ✅ |
-| 命令行：`index` / `search` / `stats` / `bench` | ✅ |
-| 明暗主题 token + 启动器视图状态机 | ✅ |
-| GPUI 窗口（无边框浮层、实时搜索、键盘导航） | ✅ 可运行 |
+| GPUI 窗口：无边框、实时搜索、键盘导航、明暗主题 | ✅ |
 | 全局热键 / 失焦隐藏 / 托盘 | ⬜ 未开始 |
-| WASM / sidecar 插件运行时 | ⬜ 未开始 |
+| sidecar 插件运行时（JSON-RPC over stdio） | ⬜ 下一步 |
+
+## 实测数据
+
+在 Apple Silicon / macOS 27、150 万条目的索引上测得（`flint bench`）：
+
+```text
+index     1,503,042 entries in 28.8 s, 184 MB 内存 / 125 MB 磁盘   (含受限目录)
+index     597,332 entries in 13.7 s,  81 MB 内存 /  48 MB 磁盘   (剪枝后默认)
+raw scan  18.4 ms      单线程全表字节匹配
+query     p50 0.22 ms  p95 0.28 ms  max 0.52 ms
+```
+
+查询走两条路：**1–2 个 ASCII 字符走前缀索引**（二分查找，0.2ms）；**其余走 SIMD 子串预筛 + 模糊打分**。两条路都实测在单帧之内。
 
 ## 快速开始
 
 ```bash
 cargo build --release
 
-# 建立索引（默认扫 /Applications、桌面、下载、文档等）
-./target/release/flint index
+./target/release/flint index        # 建索引（全盘，约 14 秒）
+./target/release/flint search chro  # 命令行搜索
+./target/release/flint stats        # 索引状态
+./target/release/flint bench 15     # 延迟分位
 
-# 搜索
-./target/release/flint search chrome
-
-# 看看索引里有什么
-./target/release/flint stats
-
-# 测一下查询延迟
-./target/release/flint bench 50
-
-# 打开图形界面（需要先建索引）
-cargo run -p flint-app --features gui -- gui
+# 图形界面
+cargo run -p flint-app --release --features gui -- gui
 ```
 
-窗口里：直接打字搜索，↑↓ 选择，Tab 切换明暗主题，Esc 退出。
+窗口里直接打字搜索，↑↓ 选择，Tab 切换明暗主题，Esc 退出。
 
-在本机（Apple Silicon, macOS）实测：
-
-```text
-indexed 943 entries (81 apps) from 6 roots in 14.0ms
-search "chro"  -> 2 results in 0.04ms
-bench          -> mean 0.03ms, worst 0.07ms
-```
-
-索引和 frecency 数据放在 `~/Library/Application Support/Flint/`（Windows 为 `%APPDATA%\Flint`）。
+索引在 `~/Library/Application Support/Flint/`（Windows 为 `%APPDATA%\Flint`）。
 
 ## 仓库结构
 
 ```text
 crates/
-  flint-protocol/   Spark Protocol 数据模型：Item / Action / Capability / Risk
-  flint-core/       纯逻辑：fuzzy 排序、文件索引、frecency
-  flint-platform/   平台边界：扫描根目录、遍历、数据目录
-  flint-host/       插件宿主：Provider 注册表、查询引擎、能力网关、审计
-  flint-ui/         主题 token + 视图状态机（GPUI 壳待写）
+  flint-protocol/   Spark Protocol：Item / Action / Capability / Risk
+  flint-core/       纯逻辑：slab 索引、前缀视图、模糊排序、frecency
+  flint-platform/   平台边界：扫描根目录、遍历剪枝、数据目录
+  flint-host/       Provider 注册表、查询引擎、能力网关、审计
+  flint-ui/         主题 token、视图状态机、GPUI 窗口
   flint-app/        flint 命令行
 plugins/
-  flint-plugin-files/  内置文件搜索插件（Provider 的参考实现）
+  flint-plugin-files/  内置文件搜索插件（Provider 参考实现）
 ```
 
 三条不变量，写在代码里也写在文档里：
@@ -75,20 +71,25 @@ plugins/
 2. 插件永远不直接操作 OS，只能通过 `Provider::query` 返回数据、向宿主申请能力。
 3. `CapabilityGate` 是高危操作的唯一入口；`FsTrash`、`ShellExec` 每次执行都要逐次确认，安全模式下全部挂起。
 
-## 设计取舍
+## 设计取舍（都是量过才定的）
 
-**为什么不用 `serde` 序列化索引？** 索引是热数据、结构固定、字段少。手写二进制格式约 60 行，比 CBOR/JSON 快一个量级且体积小一半，格式用 magic header 版本化。
+**索引布局：字符串池 + 定长记录表，不用 `PathBuf`。** 每个 `PathBuf` 是 24 字节加一次堆分配，150 万条就是几百 MB。现在名字全在一个连续缓冲区里、目录去重存储，**每条约 54 字节**（含名字），这才让"全盘索引"成为可接受的默认值而不是内存炸弹。
 
-**为什么搜索是线性扫描而不是倒排索引？** 900~20 万条目量级，一次线性扫描 0.03~2ms，远低于一帧（16ms）。倒排索引要处理增量更新、内存翻倍、中文分词，收益在这个规模上是负的。等超过 50 万条目再换。
+**为什么不做倒排索引。** 倒排要处理增量更新、内存翻倍、中文分词；在当前规模上，前缀索引 + 子串预筛已经把 p95 压到 0.28ms。等条目过 500 万再谈。
 
-**为什么插件先只做 `Provider` trait？** 先把"多来源合并 + 排序 + 权限网关"这条主链路跑通，WASM/sidecar 只是给同一个 trait 加适配器，不会推翻任何东西。
+**为什么短查询走前缀而不是子串。** 两个原因：一是 `a`、`re` 这类查询会命中几十万条，逐条打分要 150ms；二是**前缀本来就是更对的产品行为**——打 "ch" 该出 Chrome，不该出 "hardware-config"。
 
-**为什么 GPUI 窗口还没写？** 技术方案里 M0 的第一条就是"不写业务代码，只验证五个假设"。现在验证问题的成本是几天，验证完再推倒的成本是几个月。
+**为什么位置影响排序。** 全盘索引意味着 `~/.cache/puppeteer/chrome` 和 `Google Chrome.app` 会竞争同一个查询。不删这些目录（会丢真实结果），而是按所在目录扣分——`.cache` 扣 90，`/Library` 扣 40。这条规则写在 `slab::path_penalty`。
+
+**已经踩过的坑（都写进代码注释了）：**
+- 前缀上界必须用**字符串后继**（"car" → "cas"），用"最后一个匹配字节"不是单调函数，会静默返回空区间
+- 多字节查询不能走字节序前缀索引，中文两个字是 6 字节，落在错误的区间
+- 分块扫描要**先按 node 去重再截断**，否则返回的行数少于请求数
+- 打分函数里"跳过的字符数上限"在有了子串预筛之后只会造成漏检
 
 ## 下一步
 
-1. **M0 spike（GPUI）**：无边框 + 置顶 + 失焦隐藏 + 全局热键 + 中文 IME 候选框 + 1000 项虚拟列表，macOS 与 Windows 双端各跑一遍。
-2. 把 `flint-ui` 的状态机接到 GPUI 上（它已经和 UI 无关，接的时候只写渲染）。
-3. 全局热键与焦点抢占（macOS 的 `Accessory` 激活策略是经典坑）。
-4. 索引增量更新（FSEvents / USN Journal）。
-5. 插件能力网关接上真正的执行器，跑通第一条 Plan → Preview → Confirm → Apply → Undo。
+1. **M0 spike 剩余部分**：全局热键、失焦隐藏、托盘、Windows 端验证。这是唯一可能推翻选型的风险。
+2. **sidecar 插件运行时**：JSON-RPC over stdio + 4 字节长度前缀，复用现有 `Provider` trait。
+3. **索引增量更新**：FSEvents 监听 + scene 级增删；现在是全量重建。
+4. **开/回车真正执行**：当前 `open` 动作只记日志，还没接 `NSWorkspace` / `ShellExecute`。
