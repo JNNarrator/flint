@@ -1,0 +1,202 @@
+//! Application icons, read straight out of the bundle.
+//!
+//! The obvious implementation is `NSWorkspace.iconForFile:`, and it does not
+//! work here. That call synchronously reaches back into the main thread; from a
+//! worker thread it deadlocks against GPUI's run loop, and from the main thread
+//! it re-enters the UI and GPUI panics with "RefCell already borrowed".
+//!
+//! So the icon is read the dumb way instead: macOS app bundles carry an
+//! `.icns` file, which is a simple chunk container that usually embeds PNG data
+//! verbatim. Parsing it is pure file IO - no AppKit, no threads, no re-entrancy,
+//! and it is fast enough to run inline.
+//!
+//! Applications are the case that matters: a launcher's results are mostly apps,
+//! and an app without its real icon is unrecognisable. Documents fall back to
+//! no icon for now.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{Image, ImageFormat};
+
+/// Cap on cached icons. A few hundred decoded images is a few megabytes.
+const CACHE_CAPACITY: usize = 512;
+
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[derive(Default)]
+pub struct IconCache {
+    entries: HashMap<PathBuf, Option<Arc<Image>>>,
+}
+
+impl IconCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Icon for a path, loading on first use.
+    ///
+    /// Only file IO happens here, so it is safe to call from an event handler -
+    /// but not from `render`, where an unexpected read could stall a frame.
+    pub fn get(&mut self, path: &Path) -> Option<Arc<Image>> {
+        if let Some(cached) = self.entries.get(path) {
+            return cached.clone();
+        }
+        if self.entries.len() >= CACHE_CAPACITY {
+            self.entries.clear();
+        }
+        let image =
+            icon_png(path).map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+        self.entries.insert(path.to_path_buf(), image.clone());
+        image
+    }
+
+    /// Cache lookup only.
+    pub fn peek(&self, path: &Path) -> Option<Arc<Image>> {
+        self.entries.get(path).cloned().flatten()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// PNG bytes for an app bundle's icon, if it has one.
+fn icon_png(path: &Path) -> Option<Vec<u8>> {
+    let icns = find_icns(path)?;
+    let bytes = std::fs::read(icns).ok()?;
+    largest_png_in_icns(&bytes)
+}
+
+/// Locate the bundle's `.icns`. `AppIcon.icns` is the convention, but plenty of
+/// apps use another name, so fall back to any `.icns` in Resources.
+fn find_icns(bundle: &Path) -> Option<PathBuf> {
+    if !bundle.is_dir() {
+        return None;
+    }
+    let resources = bundle.join("Contents").join("Resources");
+    let preferred = resources.join("AppIcon.icns");
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let entries = std::fs::read_dir(&resources).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
+    })
+}
+
+/// Extract the largest embedded PNG from an `.icns` container.
+///
+/// The format is a header (`icns` + big-endian total length) followed by
+/// chunks of `type` + big-endian length + payload. Modern icons embed PNG for
+/// the large sizes, so no image decoding is needed: the biggest chunk that
+/// starts with the PNG signature is the sharpest available icon.
+fn largest_png_in_icns(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 8 || &bytes[0..4] != b"icns" {
+        return None;
+    }
+    let total = u32::from_be_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let end = total.min(bytes.len());
+
+    let mut best: Option<&[u8]> = None;
+    let mut offset = 8usize;
+    while offset + 8 <= end {
+        let chunk_len = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        // A zero or absurd length would loop forever; bail instead.
+        if chunk_len < 8 || offset + chunk_len > end {
+            break;
+        }
+        let payload = &bytes[offset + 8..offset + chunk_len];
+        if payload.len() > PNG_MAGIC.len() && payload[..PNG_MAGIC.len()] == PNG_MAGIC {
+            let better = best.is_none_or(|current| payload.len() > current.len());
+            if better {
+                best = Some(payload);
+            }
+        }
+        offset += chunk_len;
+    }
+    best.map(|payload| payload.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid ICNS container from a list of chunks.
+    fn icns_with(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (kind, payload) in chunks {
+            body.extend_from_slice(*kind);
+            body.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            body.extend_from_slice(payload);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"icns");
+        out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn fake_png(size: usize) -> Vec<u8> {
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend(std::iter::repeat_n(0u8, size));
+        png
+    }
+
+    #[test]
+    fn picks_the_largest_png_chunk() {
+        let small = fake_png(10);
+        let large = fake_png(100);
+        let container = icns_with(&[(b"icp4", &small), (b"ic10", &large), (b"ic07", &small)]);
+        let picked = largest_png_in_icns(&container).expect("should find a PNG");
+        assert_eq!(
+            picked.len(),
+            large.len(),
+            "must take the biggest embedded PNG"
+        );
+    }
+
+    #[test]
+    fn rejects_non_icns_input() {
+        assert!(largest_png_in_icns(b"not an icns file at all").is_none());
+        assert!(largest_png_in_icns(&[]).is_none());
+    }
+
+    #[test]
+    fn tolerates_chunks_without_png() {
+        let container = icns_with(&[(b"TOC ", b"metadata"), (b"ic07", &fake_png(20))]);
+        assert!(largest_png_in_icns(&container).is_some());
+    }
+
+    #[test]
+    fn stops_on_corrupt_chunk_length() {
+        let mut container = icns_with(&[(b"ic07", &fake_png(20))]);
+        // Corrupt the first chunk length to something impossible.
+        container[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        // Must return rather than loop or panic.
+        let _ = largest_png_in_icns(&container);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_a_real_bundle_icon() {
+        let path = Path::new("/System/Applications/Calculator.app");
+        if !path.exists() {
+            return;
+        }
+        let png = icon_png(path).expect("system apps ship an .icns with PNG data");
+        assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+        assert!(png.len() > 1000, "icon was only {} bytes", png.len());
+    }
+
+    #[test]
+    fn non_bundle_paths_have_no_icon() {
+        assert!(icon_png(Path::new("/tmp/definitely-not-a-bundle")).is_none());
+    }
+}

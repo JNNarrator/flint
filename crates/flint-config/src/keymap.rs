@@ -16,6 +16,9 @@ use crate::chord::Chord;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     Open,
+    /// Enter a plugin's second-level page. Enter itself always opens the
+    /// selected item, so this has to be a separate key.
+    OpenSecondary,
     Reveal,
     CopyPath,
     MoveUp,
@@ -27,8 +30,9 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Action::Open,
+        Action::OpenSecondary,
         Action::Reveal,
         Action::CopyPath,
         Action::MoveUp,
@@ -42,6 +46,7 @@ impl Action {
     pub fn as_str(self) -> &'static str {
         match self {
             Action::Open => "open",
+            Action::OpenSecondary => "open_secondary",
             Action::Reveal => "reveal",
             Action::CopyPath => "copy_path",
             Action::MoveUp => "move_up",
@@ -111,7 +116,9 @@ impl Default for Keymap {
 fn default_pairs() -> Vec<(Action, String)> {
     vec![
         (Action::Open, "enter".into()),
-        (Action::Reveal, "cmd+enter".into()),
+        (Action::OpenSecondary, "cmd+enter".into()),
+        // Reveal moved off cmd+enter, which now means "go deeper".
+        (Action::Reveal, "alt+enter".into()),
         (Action::CopyPath, "cmd+shift+c".into()),
         (Action::MoveUp, "up".into()),
         (Action::MoveDown, "down".into()),
@@ -163,8 +170,13 @@ mod tests {
     fn defaults_resolve_expected_actions() {
         let keymap = Keymap::default();
         assert_eq!(keymap.resolve("enter", Modifiers::NONE), Some(Action::Open));
+        // Enter always opens; going deeper is a separate key by design.
         assert_eq!(
             keymap.resolve("enter", Modifiers::CMD),
+            Some(Action::OpenSecondary)
+        );
+        assert_eq!(
+            keymap.resolve("enter", Modifiers::ALT),
             Some(Action::Reveal)
         );
         assert_eq!(

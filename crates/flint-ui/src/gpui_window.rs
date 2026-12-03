@@ -12,9 +12,9 @@ use flint_host::{Engine, ProviderRegistry};
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Keystroke,
-    Render, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, Image, KeyDownEvent,
+    Keystroke, Render, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, img, point, prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
@@ -32,6 +32,7 @@ const FOOTER_HEIGHT: f32 = 34.0;
 /// Room for the empty-state prompt. An idle launcher sized to its input row
 /// reads as broken rather than as "waiting".
 const IDLE_BODY_HEIGHT: f32 = 132.0;
+const ICON_SIZE: f32 = 26.0;
 
 pub struct LauncherView {
     state: LauncherState,
@@ -41,6 +42,14 @@ pub struct LauncherView {
     /// names a key directly, which is what makes a settings panel possible
     /// without touching input handling.
     keymap: Keymap,
+    /// System icons, extracted once per path.
+    ///
+    /// Resolved during `run_query`, never during `render`: the AppKit call
+    /// behind it re-enters the run loop, and GPUI panics with "RefCell already
+    /// borrowed" if that happens inside a render pass.
+    icons: crate::icons::IconCache,
+    /// Icons aligned with `state.results`, so rendering is a plain lookup.
+    row_icons: Vec<Option<Arc<Image>>>,
     /// The window is hidden until it has been active at least once. Without
     /// this, the activation observer fires during startup (the window is not
     /// yet active) and the launcher hides itself before the user sees it.
@@ -58,6 +67,8 @@ impl LauncherView {
             engine,
             focus_handle: cx.focus_handle(),
             keymap,
+            icons: crate::icons::IconCache::new(),
+            row_icons: Vec::new(),
             has_been_active: false,
         }
     }
@@ -70,7 +81,28 @@ impl LauncherView {
         };
         let result = self.engine.search(&query);
         self.state.apply(result);
+        self.refresh_icons();
         cx.notify();
+    }
+
+    /// Resolve the icon for every visible row.
+    ///
+    /// Only the rows that can actually be drawn are resolved: with a 100-item
+    /// result set, extracting icons for rows the user will never scroll to is
+    /// pure latency.
+    fn refresh_icons(&mut self) {
+        // Reading a bundle's .icns is plain file IO of a few kilobytes, so this
+        // runs inline. It must not happen during `render` (a read there can
+        // stall a frame), which is why results resolve it here instead.
+        let needed = (self.state.scroll + WINDOW_ROWS).min(self.state.results.len());
+        self.row_icons = self.state.results[..needed]
+            .iter()
+            .map(|item| {
+                item.path
+                    .as_deref()
+                    .and_then(|path| self.icons.get(std::path::Path::new(path)))
+            })
+            .collect();
     }
 
     /// Keep the window exactly as tall as the panel. Without this the system
@@ -177,9 +209,11 @@ impl Render for LauncherView {
             for (offset, item) in visible.iter().enumerate() {
                 let absolute = scroll + offset;
                 let selected = absolute == self.state.selected;
+                let icon = self.row_icons.get(absolute).cloned().flatten();
                 list = list.child(row(
                     item.title.clone(),
                     item.subtitle.clone(),
+                    icon,
                     selected,
                     theme,
                 ));
@@ -288,6 +322,11 @@ impl LauncherView {
                 return;
             }
             Some(Action::Open) => self.activate_selected(ActionKind::Open, cx),
+            Some(Action::OpenSecondary) => {
+                // Placeholder until the view stack lands: entering a
+                // plugin-provided second level needs somewhere to push to.
+                tracing::info!(target: "flint", "open_secondary: view stack not implemented yet");
+            }
             Some(Action::Reveal) => self.activate_selected(ActionKind::Reveal, cx),
             Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),
             None => {
@@ -319,7 +358,13 @@ impl LauncherView {
     }
 }
 
-fn row(title: String, subtitle: Option<String>, selected: bool, theme: Theme) -> impl IntoElement {
+fn row(
+    title: String,
+    subtitle: Option<String>,
+    icon: Option<Arc<Image>>,
+    selected: bool,
+    theme: Theme,
+) -> impl IntoElement {
     let text = if selected {
         theme.item_selected_text
     } else {
@@ -336,6 +381,20 @@ fn row(title: String, subtitle: Option<String>, selected: bool, theme: Theme) ->
         // shrink below its intrinsic width.
         .overflow_hidden()
         .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        // Fixed slot whether or not there is an icon: rows must not shift
+        // horizontally depending on what kind of file they point at.
+        .child(
+            div()
+                .flex_none()
+                .w(px(ICON_SIZE))
+                .h(px(ICON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(icon, |el, image| {
+                    el.child(img(image).w(px(ICON_SIZE)).h(px(ICON_SIZE)))
+                }),
+        )
         .child(
             div()
                 .flex()
@@ -506,7 +565,7 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                     // Use the handle captured at creation: `active_window` is
                     // None once the window loses focus, which is exactly the
                     // state a launcher is in when the hotkey is pressed.
-                    let result = window_handle.update(cx, |_view, window, cx| {
+                    let result = window_handle.update(cx, |_view, window, _cx| {
                         // Two levels are needed and only doing one silently
                         // fails: `activate_window` orders the window front
                         // *within* the app, `cx.activate` brings the app itself
@@ -516,10 +575,14 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                         // be ordered back in before activation means anything.
                         crate::mac_window::show(window);
                         window.activate_window();
-                        cx.activate(true);
                         window.refresh();
                     });
                     if result.is_ok() {
+                        // App-level activation happens *outside* the window
+                        // update: `App::activate` re-enters app state, and
+                        // calling it while the app is already borrowed panics
+                        // with "RefCell already borrowed".
+                        let _ = cx.update(|cx| cx.activate(true));
                         tracing::info!(
                             target: "flint",
                             activate_us = detected.elapsed().as_micros() as u64,

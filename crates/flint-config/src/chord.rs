@@ -29,6 +29,12 @@ impl Modifiers {
         alt: false,
         shift: false,
     };
+    pub const ALT: Self = Self {
+        cmd: false,
+        ctrl: false,
+        alt: true,
+        shift: false,
+    };
     pub const CMD: Self = Self {
         cmd: true,
         ctrl: false,
