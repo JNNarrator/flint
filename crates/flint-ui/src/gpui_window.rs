@@ -832,17 +832,6 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
         }
         let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
 
-        // "Show me" requests from a second launch arrive on this channel.
-        let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
-        if let Err(error) =
-            flint_platform::instance::serve(&flint_platform::data_dir(), move || {
-                let _ = show_tx.send(());
-            })
-        {
-            tracing::warn!(target: "flint", %error, "could not listen for other launches");
-        }
-        let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
-
         // One controller loop does two jobs: drain the hotkey channel, and
         // apply pending show/hide requests.
         //
