@@ -123,6 +123,7 @@ mod platform {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)?;
         Ok(InstanceGuard { _file: file, path })
     }
