@@ -2,6 +2,9 @@
 target/
 **/target/
 
+# Packaging output (DMG / zip / NSIS). Never commit a release artifact.
+dist/
+
 # macOS
 .DS_Store
 

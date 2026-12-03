@@ -32,7 +32,21 @@ Remove-Item -Recurse -Force $Stage
 Write-Host "built $Zip"
 
 # --- NSIS installer -------------------------------------------------------
+# CI installs NSIS with Chocolatey, which does not put it on PATH for the rest
+# of the job, so the PATH lookup alone silently skipped the installer. Probe
+# the standard install locations as well.
 $Makensis = Get-Command makensis -ErrorAction SilentlyContinue
+if (-not $Makensis) {
+    foreach ($candidate in @(
+        "$env:ProgramFiles\NSIS\makensis.exe",
+        "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+    )) {
+        if (Test-Path $candidate) {
+            $Makensis = Get-Item $candidate
+            break
+        }
+    }
+}
 if (-not $Makensis) {
     Write-Host "makensis not found; skipping the installer (portable zip is still produced)"
     exit 0
