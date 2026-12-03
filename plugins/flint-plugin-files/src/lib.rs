@@ -88,6 +88,10 @@ impl Provider for FilesPlugin {
         PLUGIN_ID
     }
 
+    fn display_name(&self) -> &'static str {
+        "文件与应用"
+    }
+
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem> {
         let needle = query.normalized();
         if needle.is_empty() {

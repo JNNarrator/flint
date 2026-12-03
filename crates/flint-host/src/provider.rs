@@ -10,6 +10,12 @@ use flint_protocol::{Detail, ItemId, LauncherItem, Query};
 pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
 
+    /// Human name shown in the result list when several sources contribute.
+    /// Defaults to the id so a plugin that never sets one still renders.
+    fn display_name(&self) -> &'static str {
+        self.id()
+    }
+
     /// Produce candidates. Implementations must be cheap: this is called on
     /// every keystroke and must not do IO that can be done at startup.
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem>;

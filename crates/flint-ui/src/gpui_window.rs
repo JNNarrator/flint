@@ -51,6 +51,9 @@ pub struct LauncherView {
     icons: crate::icons::IconCache,
     /// Icons aligned with `state.results`, so rendering is a plain lookup.
     row_icons: Vec<Option<Arc<Image>>>,
+    /// How many plugins contributed to the current results. Section headers
+    /// are pointless with one source, so this decides whether to draw them.
+    source_count: usize,
     /// The window is hidden until it has been active at least once. Without
     /// this, the activation observer fires during startup (the window is not
     /// yet active) and the launcher hides itself before the user sees it.
@@ -70,6 +73,7 @@ impl LauncherView {
             keymap,
             icons: crate::icons::IconCache::new(),
             row_icons: Vec::new(),
+            source_count: 0,
             has_been_active: false,
         }
     }
@@ -81,9 +85,17 @@ impl LauncherView {
             return;
         };
         let result = self.engine.search(&query);
+        self.source_count = self.engine.source_count(&result.items);
         self.state.apply(result);
         self.refresh_icons();
         cx.notify();
+    }
+
+    fn source_label(&self, source: &str) -> String {
+        self.engine
+            .source_name(source)
+            .unwrap_or(source)
+            .to_string()
     }
 
     /// Resolve the icon for every visible row.
@@ -229,10 +241,34 @@ impl Render for LauncherView {
                     })),
             );
         } else {
+            // Section headers only when the list genuinely mixes sources.
+            // A single-source list is the common case and a header there would
+            // be a line of chrome that says nothing.
+            let show_headers = self.source_count > 1;
+            let mut previous_source: Option<&str> = None;
+            if let Some(source) = visible
+                .first()
+                .and_then(|item| item.source.as_deref())
+                .filter(|_| show_headers && scroll == 0)
+            {
+                list = list.child(section_header(self.source_label(source), theme));
+                previous_source = Some(source);
+            }
+
             for (offset, item) in visible.iter().enumerate() {
                 let absolute = scroll + offset;
                 let selected = absolute == self.state.selected;
                 let icon = self.row_icons.get(absolute).cloned().flatten();
+
+                if let Some(source) = item.source.as_deref().filter(|source| {
+                    show_headers
+                        && absolute != self.state.selected
+                        && previous_source != Some(*source)
+                }) {
+                    list = list.child(section_header(self.source_label(source), theme));
+                    previous_source = Some(source);
+                }
+
                 list = list.child(row(
                     item.title.clone(),
                     item.subtitle.clone(),
@@ -288,6 +324,19 @@ impl Render for LauncherView {
             .child(body_row)
             .child(footer(theme, &self.keymap))
     }
+}
+
+/// A plugin group header. Deliberately small and quiet: it marks where one
+/// plugin's results begin without competing with the results themselves.
+fn section_header(label: String, theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .h(px(26.0))
+        .px(px(18.0))
+        .text_size(px(10.5))
+        .text_color(color(theme.hint_text))
+        .child(SharedString::from(label))
 }
 
 /// The second-level pane: a plugin's `Detail` rendered as data.

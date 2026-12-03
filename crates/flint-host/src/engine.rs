@@ -27,6 +27,24 @@ impl Engine {
         &self.registry
     }
 
+    /// Display name for a source id, for the list's section headers.
+    pub fn source_name(&self, source: &str) -> Option<&'static str> {
+        self.registry
+            .providers()
+            .iter()
+            .find(|provider| provider.id() == source)
+            .map(|provider| provider.display_name())
+    }
+
+    /// How many distinct sources produced this result set. A single-source
+    /// list needs no section headers; showing one would be pure noise.
+    pub fn source_count(&self, items: &[LauncherItem]) -> usize {
+        let mut sources: Vec<&str> = items.iter().filter_map(|i| i.source.as_deref()).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        sources.len()
+    }
+
     /// Ask the provider that produced this item to describe it.
     ///
     /// Routed by `source` rather than by asking everyone: a plugin should only
