@@ -16,3 +16,9 @@ pub fn show(_window: &Window) -> bool {
 pub fn is_visible(_window: &Window) -> bool {
     true
 }
+
+/// Windows will need `ShowWindow`/`SetWindowLong` to drop the caption buttons.
+/// A no-op until there is a machine to verify on.
+pub fn hide_traffic_lights(_window: &Window) -> bool {
+    false
+}

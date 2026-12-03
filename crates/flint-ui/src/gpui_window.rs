@@ -219,6 +219,9 @@ impl LauncherView {
             "tab" => {
                 self.state.toggle_appearance();
             }
+            "g" if keystroke.modifiers.platform || keystroke.modifiers.control => {
+                self.state.cycle_glass();
+            }
             "enter" => {
                 if let Some(item) = self.state.selected_item() {
                     let path = item.path.clone().map(std::path::PathBuf::from);
@@ -313,9 +316,10 @@ fn footer(theme: Theme) -> impl IntoElement {
         .px(px(18.0))
         .text_size(px(11.0))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(
-            "↑ ↓ 选择 · ⏎ 打开 · Tab 切换明暗 · Esc 退出",
-        ))
+        .child(SharedString::from(format!(
+            "↑ ↓ 选择 · ⏎ 打开 · Tab 明暗 · ⌘G {} · Esc 隐藏",
+            theme.glass.label()
+        )))
         .child(SharedString::from("Flint 0.1"))
 }
 
@@ -364,7 +368,11 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
                     show: true,
                     is_movable: true,
                     is_resizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
+                    // Blurred rather than Transparent: this is what creates the
+                    // NSVisualEffectView that the frosted and glass modes tint.
+                    // Solid mode covers it with an opaque panel, so one window
+                    // setting serves all three modes.
+                    window_background: WindowBackgroundAppearance::Blurred,
                     window_min_size: None,
                     ..Default::default()
                 },
@@ -392,6 +400,10 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
                     // The launcher must be typeable the instant it appears: no
                     // "click the box first" step. This is the single most common
                     // way launchers feel slow.
+                    // A launcher is a transient panel: the buttons are
+                    // redundant and they crowd the search field.
+                    crate::mac_window::hide_traffic_lights(window);
+
                     let handle = view.read(cx).focus_handle(cx);
                     window.focus(&handle);
                     view

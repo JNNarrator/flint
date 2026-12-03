@@ -20,7 +20,7 @@ pub mod mac_window;
 pub mod mac_window;
 
 pub use state::{LauncherState, WINDOW_ROWS};
-pub use theme::{Appearance, Theme, rgba};
+pub use theme::{Appearance, GlassMode, Theme, rgba};
 
 #[cfg(feature = "gui")]
 pub use gpui_window::run;

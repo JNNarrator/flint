@@ -59,6 +59,39 @@ pub fn show(window: &Window) -> bool {
     true
 }
 
+/// Hide the close / minimise / zoom buttons.
+///
+/// A launcher is a transient panel, not a document window: Alfred, Raycast and
+/// Spotlight all ship without traffic lights, and the reason is not laziness.
+/// The window's lifetime is managed by the hotkey and Escape, so the buttons are
+/// redundant controls occupying the most valuable strip of the panel - the left
+/// edge of the search field.
+///
+/// GPUI positions these buttons with `setFrame` on the same three
+/// `standardWindowButton:` objects, so hiding them is the same call with
+/// `setHidden:`.
+pub fn hide_traffic_lights(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    const BUTTONS: [isize; 3] = [
+        0, // NSWindowCloseButton
+        1, // NSWindowMiniaturizeButton
+        2, // NSWindowZoomButton
+    ];
+    unsafe {
+        for which in BUTTONS {
+            let button: *mut AnyObject = msg_send![native, standardWindowButton: which];
+            if button.is_null() {
+                continue;
+            }
+            let _: () = msg_send![button, setHidden: true];
+        }
+    }
+    true
+}
+
 /// Whether the window is currently ordered in (visible on screen).
 pub fn is_visible(window: &Window) -> bool {
     let native = ns_window(window);

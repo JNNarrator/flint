@@ -6,7 +6,7 @@
 
 use flint_protocol::{ActionKind, LauncherItem, Query, QueryResult};
 
-use crate::theme::{Appearance, Theme};
+use crate::theme::{Appearance, GlassMode, Theme};
 
 /// How many rows fit on screen at once. The list renders this many regardless
 /// of how many results the engine returned.
@@ -20,6 +20,10 @@ pub struct LauncherState {
     /// Scroll offset in rows, kept in sync with `selected`.
     pub scroll: usize,
     pub appearance: Appearance,
+    pub glass: GlassMode,
+    /// Mirrors the macOS "reduce transparency" accessibility setting. When set,
+    /// glass is forced to solid regardless of `glass`.
+    pub reduce_transparency: bool,
     pub took_us: u64,
     /// True while the input method is composing (pinyin). Search must not run
     /// on composing text, or every keystroke reorders the list under the user.
@@ -34,6 +38,8 @@ impl Default for LauncherState {
             selected: 0,
             scroll: 0,
             appearance: Appearance::Dark,
+            glass: GlassMode::Frosted,
+            reduce_transparency: false,
             took_us: 0,
             composing: false,
         }
@@ -42,14 +48,15 @@ impl Default for LauncherState {
 
 impl LauncherState {
     pub fn theme(&self) -> Theme {
-        Theme::for_appearance(self.appearance)
+        Theme::for_state(self.appearance, self.glass, self.reduce_transparency)
     }
 
     pub fn toggle_appearance(&mut self) {
-        self.appearance = match self.appearance {
-            Appearance::Light => Appearance::Dark,
-            Appearance::Dark => Appearance::Light,
-        };
+        self.appearance = self.appearance.toggled();
+    }
+
+    pub fn cycle_glass(&mut self) {
+        self.glass = self.glass.next();
     }
 
     /// The query to run, or `None` when the engine must not be bothered.
