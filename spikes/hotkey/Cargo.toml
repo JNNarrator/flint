@@ -1,0 +1,12 @@
+# Standalone on purpose: a spike must not be able to break the main build.
+[workspace]
+
+[package]
+name = "spike-hotkey"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+global-hotkey = "0.8"
+core-foundation = "0.10"

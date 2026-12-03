@@ -1,6 +1,6 @@
-# Rust
-/target
-**/*.rs.bk
+# Rust build output (covers nested spike crates too)
+target/
+**/target/
 
 # macOS
 .DS_Store

@@ -330,39 +330,96 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         let appearance = Appearance::Dark;
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Flint")),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
-                }),
-                kind: WindowKind::PopUp,
-                focus: true,
-                show: true,
-                is_movable: true,
-                is_resizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: None,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let index = index.clone();
-                let view = cx.new(move |cx| {
-                    let _ = appearance;
-                    LauncherView::new(index, cx)
-                });
-                // The launcher must be typeable the instant it appears: no
-                // "click the box first" step. This is the single most common
-                // way launchers feel slow.
-                let handle = view.read(cx).focus_handle(cx);
-                window.focus(&handle);
-                view
-            },
-        )
-        .expect("failed to open launcher window");
+
+        // Registered before the window so a failure is visible in the log rather
+        // than presenting as "the hotkey just doesn't work".
+        let hotkeys = match crate::hotkey::HotkeyManager::new() {
+            Ok(manager) => {
+                tracing::info!(target: "flint", "hotkey registered: {}", manager.hotkey());
+                Some(manager)
+            }
+            Err(error) => {
+                tracing::error!(target: "flint", %error, "hotkey registration failed");
+                None
+            }
+        };
+        let window_handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("Flint")),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(
+                            px(TRAFFIC_LIGHTS.0),
+                            px(TRAFFIC_LIGHTS.1),
+                        )),
+                    }),
+                    kind: WindowKind::PopUp,
+                    focus: true,
+                    show: true,
+                    is_movable: true,
+                    is_resizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_min_size: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let index = index.clone();
+                    let view = cx.new(move |cx| {
+                        let _ = appearance;
+                        LauncherView::new(index, cx)
+                    });
+                    // The launcher must be typeable the instant it appears: no
+                    // "click the box first" step. This is the single most common
+                    // way launchers feel slow.
+                    let handle = view.read(cx).focus_handle(cx);
+                    window.focus(&handle);
+                    view
+                },
+            )
+            .expect("failed to open launcher window");
         cx.activate(true);
+
+        // Poll the hotkey receiver on the foreground executor. The events
+        // themselves are delivered by the main run loop; this only drains the
+        // channel, so the poll interval bounds reaction time, not correctness.
+        if let Some(hotkeys) = hotkeys {
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                loop {
+                    // 10 ms: the poll interval is pure added latency, and at
+                    // 40 ms it was a visible fraction of the budget.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(10))
+                        .await;
+                    if !hotkeys.poll_pressed() {
+                        continue;
+                    }
+                    let detected = std::time::Instant::now();
+                    // Use the handle captured at creation: `active_window` is
+                    // None once the window loses focus, which is exactly the
+                    // state a launcher is in when the hotkey is pressed.
+                    let result = window_handle.update(cx, |_view, window, cx| {
+                        // Two levels are needed and only doing one silently
+                        // fails: `activate_window` orders the window front
+                        // *within* the app, `cx.activate` brings the app itself
+                        // forward. A launcher that does only the first stays
+                        // behind whatever the user was looking at.
+                        window.activate_window();
+                        cx.activate(true);
+                        window.refresh();
+                    });
+                    if result.is_ok() {
+                        tracing::info!(
+                            target: "flint",
+                            activate_us = detected.elapsed().as_micros() as u64,
+                            "hotkey pressed: window activated"
+                        );
+                    }
+                }
+            })
+            .detach();
+        }
     });
     Ok(())
 }

@@ -8,6 +8,8 @@ pub mod theme;
 
 #[cfg(feature = "gui")]
 pub mod gpui_window;
+#[cfg(feature = "gui")]
+pub mod hotkey;
 
 pub use state::{LauncherState, WINDOW_ROWS};
 pub use theme::{Appearance, Theme, rgba};

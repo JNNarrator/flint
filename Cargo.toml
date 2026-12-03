@@ -10,12 +10,16 @@ members = [
     "plugins/flint-plugin-files",
 ]
 
+# Spikes are throwaway feasibility probes with their own dependencies; keeping
+# them out of the workspace means a failed spike cannot break the build.
+exclude = ["spikes/*"]
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
-license = "Apache-2.0"
-repository = "https://github.com/jiangnan/flint"
+license = "MIT"
+repository = "https://github.com/JNNarrator/flint"
 
 [workspace.dependencies]
 flint-protocol = { path = "crates/flint-protocol" }
@@ -34,6 +38,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustc-hash = "2"
 memchr = "2"
 clap = { version = "4", features = ["derive"] }
+global-hotkey = "0.8"
 
 # Faster indexing in debug builds; the walker is the hot path.
 [profile.dev.package."*"]

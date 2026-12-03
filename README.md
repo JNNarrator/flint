@@ -17,8 +17,12 @@
 | 插件宿主：能力网关、安全模式、审计日志 | ✅ |
 | 内置文件搜索插件（L4 参考实现） | ✅ |
 | GPUI 窗口：无边框、实时搜索、键盘导航、明暗主题 | ✅ |
-| 全局热键 / 失焦隐藏 / 托盘 | ⬜ 未开始 |
+| 全局热键 Cmd+Shift+Space（无需辅助功能权限） | ✅ 已验证 |
+| 失焦隐藏 / 托盘 | ⬜ GPUI 0.2.2 无 hide API，需自己调 objc |
+| Windows 端 | ⬜ 未验证 |
 | sidecar 插件运行时（JSON-RPC over stdio） | ⬜ 下一步 |
+
+技术验证的实测结论与踩坑记录见 [docs/技术验证报告.md](docs/技术验证报告.md)。
 
 ## 实测数据
 
@@ -48,6 +52,8 @@ cargo run -p flint-app --release --features gui -- gui
 ```
 
 窗口里直接打字搜索，↑↓ 选择，Tab 切换明暗主题，Esc 退出。
+
+程序启动后按 **Cmd+Shift+Space** 可随时唤起窗口——不需要在系统设置里给任何辅助功能权限。
 
 索引在 `~/Library/Application Support/Flint/`（Windows 为 `%APPDATA%\Flint`）。
 
@@ -86,6 +92,10 @@ plugins/
 - 多字节查询不能走字节序前缀索引，中文两个字是 6 字节，落在错误的区间
 - 分块扫描要**先按 node 去重再截断**，否则返回的行数少于请求数
 - 打分函数里"跳过的字符数上限"在有了子串预筛之后只会造成漏检
+
+## 许可
+
+MIT。见 [LICENSE](LICENSE)。
 
 ## 下一步
 

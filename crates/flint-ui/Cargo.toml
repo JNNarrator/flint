@@ -13,7 +13,8 @@ flint-platform.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
+global-hotkey = { workspace = true, optional = true }
 
 [features]
 default = []
-gui = ["dep:gpui"]
+gui = ["dep:gpui", "dep:global-hotkey"]
