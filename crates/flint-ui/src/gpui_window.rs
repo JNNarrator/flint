@@ -1,0 +1,326 @@
+//! The launcher window.
+//!
+//! Everything here is presentation: the query, selection and scrolling logic
+//! live in `state`, the palette lives in `theme`. This file only turns those
+//! into elements and forwards keystrokes.
+
+use std::sync::Arc;
+
+use flint_core::FileIndex;
+use flint_host::{Engine, ProviderRegistry};
+use flint_plugin_files::FilesPlugin;
+use gpui::{
+    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Keystroke,
+    Render, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, point, prelude::*, px, size,
+};
+
+use crate::state::{LauncherState, WINDOW_ROWS};
+use crate::theme::{Appearance, Theme, rgba};
+
+const PANEL_WIDTH: f32 = 720.0;
+const ROW_HEIGHT: f32 = 48.0;
+const INPUT_HEIGHT: f32 = 60.0;
+const FOOTER_HEIGHT: f32 = 34.0;
+
+pub struct LauncherView {
+    state: LauncherState,
+    engine: Arc<Engine>,
+    focus_handle: FocusHandle,
+}
+
+impl LauncherView {
+    pub fn new(index: Arc<FileIndex>, cx: &mut Context<Self>) -> Self {
+        let mut registry = ProviderRegistry::new();
+        registry.register(Arc::new(FilesPlugin::new(index)));
+        let engine = Arc::new(Engine::new(registry));
+
+        Self {
+            state: LauncherState::default(),
+            engine,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn run_query(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.state.query() else {
+            self.state.results.clear();
+            cx.notify();
+            return;
+        };
+        let result = self.engine.search(&query);
+        self.state.apply(result);
+        cx.notify();
+    }
+
+    /// Keep the window exactly as tall as the panel. Without this the system
+    /// window keeps the size it was opened at and the content is clipped.
+    fn sync_window_size(&self, window: &mut Window) {
+        let height = px(self.panel_height());
+        let current = window.viewport_size();
+        let delta = current.height - height;
+        if delta.abs() > px(0.5) {
+            window.resize(size(px(PANEL_WIDTH), height));
+        }
+    }
+
+    /// The panel grows and shrinks with the result count instead of leaving a
+    /// block of dead space under three matches.
+    fn panel_height(&self) -> f32 {
+        let rows = self.state.visible().len().min(WINDOW_ROWS);
+        let body = if rows == 0 {
+            88.0
+        } else {
+            rows as f32 * ROW_HEIGHT
+        };
+        INPUT_HEIGHT + 1.0 + body + FOOTER_HEIGHT
+    }
+}
+
+impl Focusable for LauncherView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for LauncherView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.state.theme();
+        self.sync_window_size(window);
+
+        let input = div()
+            .flex()
+            .items_center()
+            .h(px(INPUT_HEIGHT))
+            .px(px(22.0))
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(22.0))
+                    .text_color(color(theme.accent))
+                    .child(SharedString::from("燧")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(21.0))
+                    .text_color(color(if self.state.input.is_empty() {
+                        theme.input_placeholder
+                    } else {
+                        theme.input_text
+                    }))
+                    .child(SharedString::from(if self.state.input.is_empty() {
+                        "搜索应用与文件…".to_string()
+                    } else {
+                        self.state.input.clone()
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from(format!(
+                        "{:.2} ms",
+                        self.state.took_us as f64 / 1000.0
+                    ))),
+            );
+
+        let rows = self.state.visible().len().min(WINDOW_ROWS);
+        let body = if rows == 0 {
+            88.0
+        } else {
+            rows as f32 * ROW_HEIGHT
+        };
+        let mut list = div().flex().flex_col().h(px(body));
+        let visible = self.state.visible().to_vec();
+        let scroll = self.state.scroll;
+
+        if visible.is_empty() {
+            list = list.items_center().justify_center().child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from(if self.state.input.is_empty() {
+                        "输入以开始搜索".to_string()
+                    } else {
+                        "没有匹配项".to_string()
+                    })),
+            );
+        } else {
+            for (offset, item) in visible.iter().enumerate() {
+                let absolute = scroll + offset;
+                let selected = absolute == self.state.selected;
+                list = list.child(row(
+                    item.title.clone(),
+                    item.subtitle.clone(),
+                    selected,
+                    theme,
+                ));
+            }
+        }
+
+        div()
+            .id("launcher")
+            .track_focus(&self.focus_handle)
+            .on_key_down(
+                cx.listener(|view: &mut Self, event: &KeyDownEvent, _window, cx| {
+                    view.on_key(&event.keystroke, cx);
+                }),
+            )
+            .flex()
+            .flex_col()
+            .w(px(PANEL_WIDTH))
+            .h(px(self.panel_height()))
+            .bg(color(theme.panel))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(color(theme.panel_border))
+            .shadow_2xl()
+            .overflow_hidden()
+            .child(input)
+            .child(div().h(px(1.0)).bg(color(theme.separator)))
+            .child(list)
+            .child(footer(theme))
+    }
+}
+
+impl LauncherView {
+    fn on_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        match keystroke.key.as_str() {
+            "up" => self.state.move_selection(-1),
+            "down" => self.state.move_selection(1),
+            "backspace" => {
+                self.state.backspace();
+                self.run_query(cx);
+                return;
+            }
+            "escape" => {
+                if self.state.escape() {
+                    // Dismissing is the shell's job; until there is a hotkey
+                    // manager, quitting is the honest stand-in.
+                    cx.quit();
+                    return;
+                }
+            }
+            "tab" => {
+                self.state.toggle_appearance();
+            }
+            "enter" => {
+                if let Some(item) = self.state.selected_item() {
+                    tracing::info!(target: "flint", "activate {}", item.title);
+                }
+            }
+            _ => {
+                if let Some(ch) = keystroke.key_char.as_ref().filter(|c| !c.is_empty()) {
+                    for c in ch.chars() {
+                        self.state.push_char(c);
+                    }
+                    self.run_query(cx);
+                    return;
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn row(title: String, subtitle: Option<String>, selected: bool, theme: Theme) -> impl IntoElement {
+    let text = if selected {
+        theme.item_selected_text
+    } else {
+        theme.item_text
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .h(px(ROW_HEIGHT))
+        .px(px(18.0))
+        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .text_color(color(text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(color(theme.item_subtitle))
+                        .truncate()
+                        .child(subtitle.unwrap_or_default()),
+                ),
+        )
+}
+
+fn footer(theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(FOOTER_HEIGHT))
+        .px(px(18.0))
+        .text_size(px(11.0))
+        .text_color(color(theme.hint_text))
+        .child(SharedString::from(
+            "↑ ↓ 选择 · ⏎ 打开 · Tab 切换明暗 · Esc 退出",
+        ))
+        .child(SharedString::from("Flint 0.1"))
+}
+
+fn color(packed: u32) -> gpui::Rgba {
+    let [r, g, b, a] = rgba(packed);
+    gpui::rgba(
+        ((r * 255.0) as u32) << 24
+            | ((g * 255.0) as u32) << 16
+            | ((b * 255.0) as u32) << 8
+            | (a * 255.0) as u32,
+    )
+}
+
+/// Open the launcher window. Blocks until the app quits.
+pub fn run(index: Arc<FileIndex>) -> anyhow::Result<()> {
+    Application::new().run(move |cx: &mut App| {
+        let appearance = Appearance::Dark;
+        let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(260.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Flint")),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                }),
+                kind: WindowKind::PopUp,
+                focus: true,
+                show: true,
+                is_movable: true,
+                is_resizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let index = index.clone();
+                let view = cx.new(move |cx| {
+                    let _ = appearance;
+                    LauncherView::new(index, cx)
+                });
+                // The launcher must be typeable the instant it appears: no
+                // "click the box first" step. This is the single most common
+                // way launchers feel slow.
+                let handle = view.read(cx).focus_handle(cx);
+                window.focus(&handle);
+                view
+            },
+        )
+        .expect("failed to open launcher window");
+        cx.activate(true);
+    });
+    Ok(())
+}

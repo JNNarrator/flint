@@ -18,7 +18,8 @@
 | 内置文件搜索插件（L4 参考实现） | ✅ |
 | 命令行：`index` / `search` / `stats` / `bench` | ✅ |
 | 明暗主题 token + 启动器视图状态机 | ✅ |
-| GPUI 窗口 | ⬜ 未开始（等 M0 spike） |
+| GPUI 窗口（无边框浮层、实时搜索、键盘导航） | ✅ 可运行 |
+| 全局热键 / 失焦隐藏 / 托盘 | ⬜ 未开始 |
 | WASM / sidecar 插件运行时 | ⬜ 未开始 |
 
 ## 快速开始
@@ -37,7 +38,12 @@ cargo build --release
 
 # 测一下查询延迟
 ./target/release/flint bench 50
+
+# 打开图形界面（需要先建索引）
+cargo run -p flint-app --features gui -- gui
 ```
+
+窗口里：直接打字搜索，↑↓ 选择，Tab 切换明暗主题，Esc 退出。
 
 在本机（Apple Silicon, macOS）实测：
 

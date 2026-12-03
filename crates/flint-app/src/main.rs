@@ -56,6 +56,9 @@ enum Command {
         iterations: usize,
         query: Option<String>,
     },
+    /// Open the graphical launcher.
+    #[cfg(feature = "gui")]
+    Gui,
 }
 
 fn main() -> Result<()> {
@@ -73,6 +76,11 @@ fn main() -> Result<()> {
         Command::Search { query, limit, json } => cmd_search(&query, limit, json),
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
+        #[cfg(feature = "gui")]
+        Command::Gui => {
+            let index = load_index()?;
+            flint_ui::run(index)
+        }
     }
 }
 
