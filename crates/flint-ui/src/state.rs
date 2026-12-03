@@ -4,7 +4,7 @@
 //! keyboard handling and "what is visible in the list" all live here, so the
 //! behaviour survives a change of UI toolkit and can be unit-tested headlessly.
 
-use flint_protocol::{ActionKind, LauncherItem, Query, QueryResult};
+use flint_protocol::{ActionKind, Detail, LauncherItem, Query, QueryResult};
 
 use crate::theme::{Appearance, GlassMode, Theme};
 
@@ -28,6 +28,10 @@ pub struct LauncherState {
     /// True while the input method is composing (pinyin). Search must not run
     /// on composing text, or every keystroke reorders the list under the user.
     pub composing: bool,
+    /// The second-level page, when one is open. A single optional page is
+    /// enough for a launcher: the list stays visible beside it, so there is
+    /// never more than one pane deep.
+    pub detail: Option<Detail>,
 }
 
 impl Default for LauncherState {
@@ -42,6 +46,7 @@ impl Default for LauncherState {
             reduce_transparency: false,
             took_us: 0,
             composing: false,
+            detail: None,
         }
     }
 }
@@ -73,6 +78,9 @@ impl LauncherState {
         self.results = result.items;
         self.selected = 0;
         self.scroll = 0;
+        // A detail belongs to the row that produced it; once the result set
+        // changes, keeping it open would show stale information.
+        self.detail = None;
     }
 
     /// Clear everything. Called when the window hides, so the next invocation
@@ -84,6 +92,19 @@ impl LauncherState {
         self.scroll = 0;
         self.took_us = 0;
         self.composing = false;
+        self.detail = None;
+    }
+
+    pub fn open_detail(&mut self, detail: Detail) {
+        self.detail = Some(detail);
+    }
+
+    pub fn close_detail(&mut self) -> bool {
+        self.detail.take().is_some()
+    }
+
+    pub fn detail_open(&self) -> bool {
+        self.detail.is_some()
     }
 
     pub fn push_char(&mut self, ch: char) {
@@ -94,8 +115,14 @@ impl LauncherState {
         self.input.pop();
     }
 
-    /// Clear the query. A second clear (already empty) means "dismiss".
+    /// Close one layer. Returns true when the caller should hide the window.
+    ///
+    /// Order matters: the detail pane is the innermost layer, so Escape has to
+    /// close it before touching the query.
     pub fn escape(&mut self) -> bool {
+        if self.close_detail() {
+            return false;
+        }
         if self.input.is_empty() {
             return true;
         }
@@ -195,6 +222,50 @@ mod tests {
         assert_eq!(s.scroll, 0);
         assert_eq!(s.took_us, 0);
         assert!(!s.composing);
+    }
+
+    #[test]
+    fn escape_closes_detail_before_the_query() {
+        use flint_protocol::Detail;
+        let mut s = LauncherState::default();
+        s.push_char('a');
+        s.open_detail(Detail::new("x"));
+
+        assert!(
+            !s.escape(),
+            "closing the detail must not dismiss the window"
+        );
+        assert!(!s.detail_open());
+        assert_eq!(s.input, "a", "the query survives closing the detail");
+
+        assert!(!s.escape(), "the next escape clears the query");
+        assert!(s.input.is_empty());
+        assert!(s.escape(), "the last escape dismisses");
+    }
+
+    #[test]
+    fn a_new_result_set_drops_a_stale_detail() {
+        use flint_protocol::Detail;
+        let mut s = LauncherState::default();
+        s.open_detail(Detail::new("stale"));
+        s.apply(QueryResult {
+            items: items(2),
+            took_us: 0,
+            truncated: false,
+        });
+        assert!(
+            !s.detail_open(),
+            "a detail belongs to the row that produced it"
+        );
+    }
+
+    #[test]
+    fn reset_closes_the_detail() {
+        use flint_protocol::Detail;
+        let mut s = LauncherState::default();
+        s.open_detail(Detail::new("x"));
+        s.reset();
+        assert!(!s.detail_open());
     }
 
     #[test]

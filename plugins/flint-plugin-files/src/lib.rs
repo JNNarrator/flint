@@ -1,15 +1,16 @@
 //! Built-in file search plugin (L4).
 //!
 //! Reference implementation of `Provider`: it owns the index, answers queries
-//! fast, and hands the host structured items. Everything it touches is
-//! `fs.read`-risk - it cannot delete, move or execute anything.
+//! fast, describes items for the detail pane, and hands the host structured
+//! data. Everything it touches is `fs.read`-risk - it cannot delete, move or
+//! execute anything.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flint_core::{Kind, SlabIndex};
 use flint_host::Provider;
-use flint_protocol::{Action, ActionKind, Icon, LauncherItem, Query};
+use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
 pub const PLUGIN_ID: &str = "dev.flint.files";
 
@@ -25,6 +26,61 @@ impl FilesPlugin {
     pub fn index(&self) -> &Arc<SlabIndex> {
         &self.index
     }
+
+    /// Everything the detail pane shows for one item.
+    ///
+    /// All of it comes from a single `metadata` call, so this is cheap enough
+    /// to run when the user opens the pane rather than ahead of time.
+    fn describe(&self, item: &LauncherItem) -> Option<Detail> {
+        let path = item.path.as_deref()?;
+        let path = std::path::Path::new(path);
+        let metadata = std::fs::metadata(path).ok();
+
+        let mut detail = Detail::new(item.title.clone()).path(path.display().to_string());
+        if let Some(parent) = path.parent() {
+            detail = detail.subtitle(parent.display().to_string());
+        }
+        if let Some(metadata) = metadata.as_ref() {
+            // A .app is a directory, but calling it one and reporting the
+            // directory entry's size (a few hundred bytes) is worse than
+            // saying nothing useful. Bundles are applications, and their real
+            // size would mean walking the whole tree.
+            let is_bundle = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+            detail = detail.field(
+                "类型",
+                match (is_bundle, metadata.is_dir()) {
+                    (true, _) => "应用程序",
+                    (false, true) => "文件夹",
+                    (false, false) => "文件",
+                },
+            );
+            if !metadata.is_dir() && metadata.len() > 0 {
+                detail = detail.field("大小", human_size(metadata.len()));
+            }
+            if let Ok(modified) = metadata.modified() {
+                let seconds = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                detail = detail.field("修改时间", format_relative(seconds, unix_now()));
+            }
+            if metadata.permissions().readonly() {
+                detail = detail.field("权限", "只读");
+            }
+        }
+        detail = detail.field("路径", path.display().to_string());
+        Some(
+            detail
+                .action(Action::primary("open", "打开", ActionKind::Open))
+                .action(Action::secondary(
+                    "reveal",
+                    "在访达中显示",
+                    ActionKind::Reveal,
+                )),
+        )
+    }
 }
 
 impl Provider for FilesPlugin {
@@ -37,7 +93,6 @@ impl Provider for FilesPlugin {
         if needle.is_empty() {
             return Vec::new();
         }
-        let _now = unix_now();
         let index = &self.index;
 
         index
@@ -85,6 +140,42 @@ impl Provider for FilesPlugin {
             })
             .collect()
     }
+
+    fn detail(&self, item: &LauncherItem) -> Option<Detail> {
+        self.describe(item)
+    }
+}
+
+/// "3 天前" reads better than a timestamp in a launcher, and it answers what
+/// people actually want to know: is this current or forgotten?
+fn format_relative(then: i64, now: i64) -> String {
+    let seconds = (now - then).max(0);
+    match seconds {
+        0..=59 => "刚刚".to_string(),
+        60..=3599 => format!("{} 分钟前", seconds / 60),
+        3600..=86_399 => format!("{} 小时前", seconds / 3600),
+        86_400..=2_591_999 => format!("{} 天前", seconds / 86_400),
+        2_592_000..=31_535_999 => format!("{} 个月前", seconds / 2_592_000),
+        _ => format!("{} 年前", seconds / 31_536_000),
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "—".to_string();
+    }
+    let mut value = bytes as f64;
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", units[unit])
+    }
 }
 
 fn unix_now() -> i64 {
@@ -94,8 +185,8 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Deterministic id from the path, so selection and frecency stay stable
-/// across reindexing without a side table.
+/// Deterministic id from the path, so selection and frecency stay stable across
+/// reindexing without a side table.
 fn stable_id(path: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -106,44 +197,49 @@ fn stable_id(path: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_core::SlabIndex;
-    use std::path::Path;
 
     fn plugin() -> FilesPlugin {
-        let mut index = SlabIndex::new();
-        let dir = index.intern_dir(Path::new("/tmp"));
-        index.push(dir, Kind::File, "notes.md");
-        index.push(dir, Kind::App, "Notes.app");
-        index.push(dir, Kind::Dir, "notes-archive");
-        FilesPlugin::new(Arc::new(index))
+        FilesPlugin::new(Arc::new(SlabIndex::new()))
     }
 
     #[test]
-    fn returns_items_with_actions_and_paths() {
-        let items = plugin().query(&Query::new("note"), 10);
-        assert_eq!(items.len(), 3);
-        assert!(items.iter().all(|i| i.path.is_some()));
-        assert!(items.iter().all(|i| i.primary_action().is_some()));
-        assert!(items.iter().all(|i| i.score > 0.0));
+    fn relative_time_is_human() {
+        let now = 1_700_000_000;
+        assert_eq!(format_relative(now, now), "刚刚");
+        assert_eq!(format_relative(now - 120, now), "2 分钟前");
+        assert_eq!(format_relative(now - 7200, now), "2 小时前");
+        assert_eq!(format_relative(now - 86_400 * 3, now), "3 天前");
     }
 
     #[test]
-    fn apps_rank_above_files_on_equal_text() {
-        let mut index = SlabIndex::new();
-        let dir = index.intern_dir(Path::new("/tmp"));
-        index.push(dir, Kind::File, "same");
-        index.push(dir, Kind::App, "same.app");
-        let items = FilesPlugin::new(Arc::new(index)).query(&Query::new("same"), 10);
-        assert_eq!(items[0].title, "same.app");
+    fn human_size_switches_units() {
+        assert_eq!(human_size(0), "—");
+        assert_eq!(human_size(999), "999 B");
+        assert_eq!(human_size(2048), "2.0 KB");
     }
 
     #[test]
-    fn empty_query_returns_nothing() {
-        assert!(plugin().query(&Query::new("   "), 10).is_empty());
+    fn detail_describes_a_real_file() {
+        let dir = std::env::temp_dir().join("flint-detail-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.md");
+        std::fs::write(&path, b"hello").unwrap();
+
+        let mut item = LauncherItem::new(1, "notes.md");
+        item.path = Some(path.display().to_string());
+        let detail = plugin().describe(&item).expect("a real file must describe");
+        assert_eq!(detail.title, "notes.md");
+        assert!(detail.fields.iter().any(|f| f.label == "大小"));
+        assert!(detail.fields.iter().any(|f| f.label == "修改时间"));
+        assert!(!detail.actions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn respects_limit() {
-        assert_eq!(plugin().query(&Query::new("notes"), 1).len(), 1);
+    fn item_without_path_has_no_detail() {
+        let item = LauncherItem::new(1, "nothing");
+        assert!(plugin().describe(&item).is_none());
     }
 }

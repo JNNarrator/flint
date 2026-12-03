@@ -5,9 +5,11 @@
 //! contract that keeps the shell replaceable.
 
 pub mod capability;
+pub mod detail;
 pub mod item;
 pub mod query;
 
 pub use capability::{Capability, Risk};
+pub use detail::{Detail, Field};
 pub use item::{Action, ActionKind, Icon, ItemId, LauncherItem};
 pub use query::{Query, QueryResult};

@@ -33,6 +33,7 @@ const FOOTER_HEIGHT: f32 = 34.0;
 /// reads as broken rather than as "waiting".
 const IDLE_BODY_HEIGHT: f32 = 132.0;
 const ICON_SIZE: f32 = 26.0;
+const DETAIL_WIDTH: f32 = 360.0;
 
 pub struct LauncherView {
     state: LauncherState,
@@ -107,12 +108,34 @@ impl LauncherView {
 
     /// Keep the window exactly as tall as the panel. Without this the system
     /// window keeps the size it was opened at and the content is clipped.
+    /// Height only. Resizing the *width* from inside `render` re-enters layout
+    /// and GPUI panics with "RefCell already borrowed", so width is applied
+    /// from the key handler instead (see `sync_width`).
     fn sync_window_size(&self, window: &mut Window) {
         let height = px(self.panel_height());
         let current = window.viewport_size();
-        let delta = current.height - height;
-        if delta.abs() > px(1.0) {
-            window.resize(size(px(PANEL_WIDTH), height));
+        if (current.height - height).abs() > px(1.0) {
+            window.resize(size(px(self.panel_width()), height));
+        }
+    }
+
+    /// Apply the width change that the detail pane implies. Called after the
+    /// pane opens or closes, never during render.
+    fn sync_width(&self, window: &mut Window) {
+        let width = px(self.panel_width());
+        let current = window.viewport_size();
+        if (current.width - width).abs() > px(1.0) {
+            window.resize(size(width, current.height));
+        }
+    }
+
+    /// The detail pane widens the window instead of shrinking the list: a list
+    /// that reflows every time the pane opens is disorienting.
+    fn panel_width(&self) -> f32 {
+        if self.state.detail_open() {
+            PANEL_WIDTH + DETAIL_WIDTH
+        } else {
+            PANEL_WIDTH
         }
     }
 
@@ -220,6 +243,30 @@ impl Render for LauncherView {
             }
         }
 
+        // The list keeps a fixed width whether or not the detail pane is open,
+        // so opening a detail never reflows the rows the user is looking at.
+        let list_column = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(PANEL_WIDTH))
+            .child(input)
+            .child(div().h(px(1.0)).bg(color(theme.separator)))
+            .child(list);
+
+        let detail_pane = self.state.detail.clone().map(|detail| {
+            let icon = detail
+                .path
+                .as_deref()
+                .and_then(|path| self.icons.peek(std::path::Path::new(path)));
+            detail_pane(detail, icon, theme)
+        });
+
+        let body_row = match detail_pane {
+            Some(pane) => div().flex().flex_row().child(list_column).child(pane),
+            None => div().flex().flex_row().child(list_column),
+        };
+
         div()
             .id("launcher")
             .track_focus(&self.focus_handle)
@@ -230,7 +277,7 @@ impl Render for LauncherView {
             )
             .flex()
             .flex_col()
-            .w(px(PANEL_WIDTH))
+            .w(px(self.panel_width()))
             .h(px(self.panel_height()))
             .bg(color(theme.panel))
             .rounded(px(14.0))
@@ -238,11 +285,99 @@ impl Render for LauncherView {
             .border_color(color(theme.panel_border))
             .shadow_2xl()
             .overflow_hidden()
-            .child(input)
-            .child(div().h(px(1.0)).bg(color(theme.separator)))
-            .child(list)
+            .child(body_row)
             .child(footer(theme, &self.keymap))
     }
+}
+
+/// The second-level pane: a plugin's `Detail` rendered as data.
+///
+/// The plugin supplies title, fields and actions; everything about how that
+/// looks is decided here, which is what keeps a plugin from breaking the
+/// launcher's visual language.
+/// Takes the detail by value: under Rust 2024's `impl Trait` lifetime rules a
+/// borrowed parameter would tie the returned element to a temporary.
+fn detail_pane(
+    detail: flint_protocol::Detail,
+    icon: Option<Arc<Image>>,
+    theme: Theme,
+) -> impl IntoElement {
+    let mut fields = div().flex().flex_col().gap_3().mt(px(18.0));
+    for field in &detail.fields {
+        fields = fields.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from(field.label.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(color(theme.item_text))
+                        .text_ellipsis()
+                        .child(SharedString::from(field.value.clone())),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(DETAIL_WIDTH))
+        .h_full()
+        .px(px(20.0))
+        .py(px(18.0))
+        .border_l_1()
+        .border_color(color(theme.separator))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(icon, |el, image| {
+                            el.child(img(image).w(px(44.0)).h(px(44.0)))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .text_color(color(theme.item_selected_text))
+                                .text_ellipsis()
+                                .child(SharedString::from(detail.title.clone())),
+                        )
+                        .when_some(detail.subtitle.clone(), |el, subtitle| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(color(theme.item_subtitle))
+                                    .text_ellipsis()
+                                    .child(SharedString::from(subtitle)),
+                            )
+                        }),
+                ),
+        )
+        .child(fields)
 }
 
 impl LauncherView {
@@ -309,11 +444,13 @@ impl LauncherView {
             Some(Action::MoveUp) => self.state.move_selection(-1),
             Some(Action::MoveDown) => self.state.move_selection(1),
             Some(Action::Dismiss) => {
-                // First press clears the query, second one dismisses.
+                // Escape closes the innermost layer: detail, then query, then
+                // the window itself.
                 if self.state.escape() {
                     crate::mac_window::hide(window);
                     return;
                 }
+                self.sync_width(window);
             }
             Some(Action::ToggleAppearance) => self.state.toggle_appearance(),
             Some(Action::CycleGlass) => self.state.cycle_glass(),
@@ -323,9 +460,20 @@ impl LauncherView {
             }
             Some(Action::Open) => self.activate_selected(ActionKind::Open, cx),
             Some(Action::OpenSecondary) => {
-                // Placeholder until the view stack lands: entering a
-                // plugin-provided second level needs somewhere to push to.
-                tracing::info!(target: "flint", "open_secondary: view stack not implemented yet");
+                let detail = self
+                    .state
+                    .selected_item()
+                    .and_then(|item| self.engine.detail(item));
+                match detail {
+                    Some(detail) => {
+                        self.state.open_detail(detail);
+                        self.sync_width(window);
+                    }
+                    None => tracing::info!(
+                        target: "flint",
+                        "selected item has no second-level page"
+                    ),
+                }
             }
             Some(Action::Reveal) => self.activate_selected(ActionKind::Reveal, cx),
             Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),

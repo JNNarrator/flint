@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use flint_protocol::{Query, QueryResult};
+use flint_protocol::{Detail, LauncherItem, Query, QueryResult};
 
 use crate::provider::ProviderRegistry;
 
@@ -25,6 +25,19 @@ impl Engine {
 
     pub fn registry(&self) -> &ProviderRegistry {
         &self.registry
+    }
+
+    /// Ask the provider that produced this item to describe it.
+    ///
+    /// Routed by `source` rather than by asking everyone: a plugin should only
+    /// ever see its own items.
+    pub fn detail(&self, item: &LauncherItem) -> Option<Detail> {
+        let source = item.source.as_deref()?;
+        self.registry
+            .providers()
+            .iter()
+            .find(|provider| provider.id() == source)
+            .and_then(|provider| provider.detail(item))
     }
 
     pub fn search(&self, query: &Query) -> QueryResult {

@@ -146,15 +146,27 @@ impl Default for RawKeymap {
 }
 
 impl RawKeymap {
+    /// Build the live keymap.
+    ///
+    /// Starts from the defaults and lets the file override them. That ordering
+    /// matters: when a new action is added to Flint, an existing config file
+    /// will not mention it, and starting from the file alone would leave the
+    /// new feature silently unbound.
     pub fn to_keymap(&self) -> (Keymap, Vec<String>) {
-        let mut pairs = Vec::new();
+        let mut pairs: Vec<(Action, String)> = default_pairs();
         let mut problems = Vec::new();
+
         for (name, text) in &self.0 {
             match Action::parse(name) {
-                Some(action) => pairs.push((action, text.clone())),
+                Some(action) => {
+                    // Override rather than append: one binding per action.
+                    pairs.retain(|(existing, _)| *existing != action);
+                    pairs.push((action, text.clone()));
+                }
                 None => problems.push(format!("unknown action {name:?}")),
             }
         }
+
         let (keymap, mut parse_problems) = Keymap::from_pairs(pairs);
         problems.append(&mut parse_problems);
         (keymap, problems)
@@ -227,6 +239,19 @@ mod tests {
         let (_, problems) = raw.to_keymap();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("dismiss"));
+    }
+
+    #[test]
+    fn actions_missing_from_the_file_keep_their_default() {
+        // A config written before `open_secondary` existed must still bind it.
+        let raw = RawKeymap(
+            [("dismiss".to_string(), "cmd+w".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let (keymap, _) = raw.to_keymap();
+        assert!(keymap.chord_for(Action::OpenSecondary).is_some());
+        assert_eq!(keymap.resolve("w", Modifiers::CMD), Some(Action::Dismiss));
     }
 
     #[test]

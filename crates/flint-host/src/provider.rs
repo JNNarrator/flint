@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use flint_protocol::{ItemId, LauncherItem, Query};
+use flint_protocol::{Detail, ItemId, LauncherItem, Query};
 
 /// A source of launcher items.
 ///
@@ -13,6 +13,15 @@ pub trait Provider: Send + Sync {
     /// Produce candidates. Implementations must be cheap: this is called on
     /// every keystroke and must not do IO that can be done at startup.
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem>;
+
+    /// Describe one item in depth, for the second-level pane.
+    ///
+    /// Returning `None` means "this provider has nothing more to say", which is
+    /// the common case: a plugin only implements this when it has real detail
+    /// to show.
+    fn detail(&self, _item: &LauncherItem) -> Option<Detail> {
+        None
+    }
 }
 
 #[derive(Default)]
