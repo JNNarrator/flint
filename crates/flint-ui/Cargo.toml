@@ -10,6 +10,7 @@ flint-core.workspace = true
 flint-host.workspace = true
 flint-plugin-files.workspace = true
 flint-platform.workspace = true
+flint-config.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }

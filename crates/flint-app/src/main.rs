@@ -275,7 +275,21 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
 
 #[cfg(feature = "gui")]
 fn cmd_gui() -> Result<()> {
-    flint_ui::run(load_index()?)
+    let config_path = platform::config_path();
+    let (config, error) = flint_config::Config::load_or_default(&config_path);
+    if let Some(error) = error {
+        // A broken config must not stop the launcher: it is the thing you use
+        // to fix the config.
+        eprintln!(
+            "config: {error}\nusing defaults ({})",
+            config_path.display()
+        );
+    }
+    if !config_path.exists() {
+        let _ = config.save(&config_path);
+        eprintln!("wrote default config to {}", config_path.display());
+    }
+    flint_ui::run(load_index()?, config)
 }
 
 fn truncate(value: &str, max: usize) -> String {

@@ -287,3 +287,7 @@ pub fn index_path() -> PathBuf {
 pub fn frecency_path() -> PathBuf {
     data_dir().join("frecency.json")
 }
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("config.toml")
+}

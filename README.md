@@ -94,6 +94,33 @@ plugins/
 - 分块扫描要**先按 node 去重再截断**，否则返回的行数少于请求数
 - 打分函数里"跳过的字符数上限"在有了子串预筛之后只会造成漏检
 
+## 配置
+
+首次运行会生成 `~/Library/Application Support/Flint/config.toml`（Windows 为 `%APPDATA%\Flint\config.toml`）：
+
+```toml
+appearance = "auto"          # auto | light | dark
+glass      = "frosted"       # solid | frosted | glass
+hotkey     = "cmd+shift+space"
+roots      = []              # 空 = 平台默认
+exclude    = []
+
+[keys]
+open              = "enter"
+reveal            = "cmd+enter"
+copy_path         = "cmd+shift+c"
+move_up           = "up"
+move_down         = "down"
+dismiss           = "escape"
+quit              = "cmd+q"
+toggle_appearance = "tab"
+cycle_glass       = "cmd+g"
+```
+
+**所有按键都可改**，UI 里没有任何硬编码的键。页脚显示的是**你实际绑定的键**，不是源码里写死的。
+
+绑定写错不会让程序起不来——错误的绑定会被报告并跳过，其余照常工作。这条是刻意的：启动器是你用来修配置的工具，它不能因为配置错了就打不开。
+
 ## 许可
 
 MIT。见 [LICENSE](LICENSE)。

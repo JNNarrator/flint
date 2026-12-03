@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use flint_config::{Action, Keymap};
 use flint_core::SlabIndex;
 use flint_host::{Engine, ProviderRegistry};
 use flint_plugin_files::FilesPlugin;
@@ -17,15 +18,15 @@ use gpui::{
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
-use crate::theme::{Appearance, Theme, rgba};
+use crate::theme::{Theme, rgba};
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
-const INPUT_HEIGHT: f32 = 60.0;
-/// macOS draws the close/minimise/zoom buttons over the window at the position
-/// GPUI is given, so the input row has to reserve that space or the buttons sit
-/// on top of the wordmark. Keep this in sync with `TRAFFIC_LIGHTS`.
-const TRAFFIC_LIGHT_WIDTH: f32 = 78.0;
+const INPUT_HEIGHT: f32 = 66.0;
+const INPUT_PADDING_X: f32 = 20.0;
+/// The buttons are hidden (see `mac_window::hide_traffic_lights`), but GPUI
+/// still parks them at this position. Keeping the value here documents the fact
+/// and lets a future "show them again" toggle work without re-deriving it.
 const TRAFFIC_LIGHTS: (f32, f32) = (18.0, 18.0);
 const FOOTER_HEIGHT: f32 = 34.0;
 /// Room for the empty-state prompt. An idle launcher sized to its input row
@@ -36,6 +37,10 @@ pub struct LauncherView {
     state: LauncherState,
     engine: Arc<Engine>,
     focus_handle: FocusHandle,
+    /// Every key the shell reacts to is looked up here. Nothing in this file
+    /// names a key directly, which is what makes a settings panel possible
+    /// without touching input handling.
+    keymap: Keymap,
     /// The window is hidden until it has been active at least once. Without
     /// this, the activation observer fires during startup (the window is not
     /// yet active) and the launcher hides itself before the user sees it.
@@ -43,7 +48,7 @@ pub struct LauncherView {
 }
 
 impl LauncherView {
-    pub fn new(index: Arc<SlabIndex>, cx: &mut Context<Self>) -> Self {
+    pub fn new(index: Arc<SlabIndex>, keymap: Keymap, cx: &mut Context<Self>) -> Self {
         let mut registry = ProviderRegistry::new();
         registry.register(Arc::new(FilesPlugin::new(index)));
         let engine = Arc::new(Engine::new(registry));
@@ -52,6 +57,7 @@ impl LauncherView {
             state: LauncherState::default(),
             engine,
             focus_handle: cx.focus_handle(),
+            keymap,
             has_been_active: false,
         }
     }
@@ -102,23 +108,28 @@ impl Render for LauncherView {
         let theme = self.state.theme();
         self.sync_window_size(window);
 
+        // The search row is now the topmost element of the panel - there is no
+        // titlebar above it any more - so it carries the visual weight: more
+        // vertical room, a larger type ramp, and even gutters. The timing readout
+        // only appears once a query has actually run, otherwise it is a "0.00 ms"
+        // sitting in the corner looking broken.
         let input = div()
             .flex()
             .items_center()
             .h(px(INPUT_HEIGHT))
-            .pl(px(TRAFFIC_LIGHT_WIDTH))
-            .pr(px(22.0))
-            .gap_2()
+            .pl(px(INPUT_PADDING_X))
+            .pr(px(INPUT_PADDING_X))
+            .gap_3()
             .child(
                 div()
-                    .text_size(px(22.0))
+                    .text_size(px(19.0))
                     .text_color(color(theme.accent))
                     .child(SharedString::from("燧")),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(21.0))
+                    .text_size(px(19.0))
                     .text_color(color(if self.state.input.is_empty() {
                         theme.input_placeholder
                     } else {
@@ -132,12 +143,13 @@ impl Render for LauncherView {
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(10.5))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from(format!(
-                        "{:.2} ms",
-                        self.state.took_us as f64 / 1000.0
-                    ))),
+                    .child(SharedString::from(if self.state.took_us == 0 {
+                        String::new()
+                    } else {
+                        format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
+                    })),
             );
 
         let rows = self.state.visible().len().min(WINDOW_ROWS);
@@ -195,56 +207,90 @@ impl Render for LauncherView {
             .child(input)
             .child(div().h(px(1.0)).bg(color(theme.separator)))
             .child(list)
-            .child(footer(theme))
+            .child(footer(theme, &self.keymap))
     }
 }
 
 impl LauncherView {
-    fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        match keystroke.key.as_str() {
-            "up" => self.state.move_selection(-1),
-            "down" => self.state.move_selection(1),
-            "backspace" => {
-                self.state.backspace();
-                self.run_query(cx);
-                return;
+    /// Run an action against the selected row. `Open` falls back to the item's
+    /// own primary action so a plugin can define what Enter means for it.
+    fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
+        let Some(item) = self.state.selected_item() else {
+            return;
+        };
+        let Some(path) = item.path.clone().map(std::path::PathBuf::from) else {
+            tracing::warn!(target: "flint", "item {} has no path", item.title);
+            return;
+        };
+        let kind = if requested == ActionKind::Open {
+            item.primary_action().map(|a| a.kind).unwrap_or(requested)
+        } else {
+            requested
+        };
+
+        match kind {
+            ActionKind::Open => {
+                if let Err(error) = flint_platform::open_path(&path) {
+                    tracing::error!(target: "flint", %error, "open failed");
+                }
+                cx.quit();
             }
-            "escape" => {
-                // First Escape clears the query, second one dismisses.
+            ActionKind::Reveal => {
+                if let Err(error) = flint_platform::reveal_path(&path) {
+                    tracing::error!(target: "flint", %error, "reveal failed");
+                }
+                cx.quit();
+            }
+            ActionKind::CopyPath | ActionKind::Copy => {
+                if let Err(error) = flint_platform::copy_to_clipboard(&path.display().to_string()) {
+                    tracing::error!(target: "flint", %error, "copy failed");
+                }
+            }
+            ActionKind::Custom => {
+                tracing::warn!(target: "flint", "custom action not implemented yet");
+            }
+        }
+    }
+
+    fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // Text input is decided first: a printable character with no command
+        // modifier is always text, even if some action happens to be bound to
+        // that letter with a modifier.
+        let modifiers = flint_config::Modifiers {
+            cmd: keystroke.modifiers.platform,
+            ctrl: keystroke.modifiers.control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+        };
+
+        // Backspace is editing, not an action: it deletes from the query even
+        // when it is also bound to "dismiss" somewhere else.
+        if keystroke.key == "backspace" && modifiers == flint_config::Modifiers::NONE {
+            self.state.backspace();
+            self.run_query(cx);
+            return;
+        }
+
+        match self.keymap.resolve(&keystroke.key, modifiers) {
+            Some(Action::MoveUp) => self.state.move_selection(-1),
+            Some(Action::MoveDown) => self.state.move_selection(1),
+            Some(Action::Dismiss) => {
+                // First press clears the query, second one dismisses.
                 if self.state.escape() {
                     crate::mac_window::hide(window);
                     return;
                 }
             }
-            "tab" => {
-                self.state.toggle_appearance();
+            Some(Action::ToggleAppearance) => self.state.toggle_appearance(),
+            Some(Action::CycleGlass) => self.state.cycle_glass(),
+            Some(Action::Quit) => {
+                cx.quit();
+                return;
             }
-            "g" if keystroke.modifiers.platform || keystroke.modifiers.control => {
-                self.state.cycle_glass();
-            }
-            "enter" => {
-                if let Some(item) = self.state.selected_item() {
-                    let path = item.path.clone().map(std::path::PathBuf::from);
-                    let kind = item.primary_action().map(|a| a.kind);
-                    match (kind, path) {
-                        (Some(ActionKind::Open), Some(path)) => {
-                            let _ = flint_platform::open_path(&path);
-                            cx.quit();
-                        }
-                        (Some(ActionKind::Reveal), Some(path)) => {
-                            let _ = flint_platform::reveal_path(&path);
-                            cx.quit();
-                        }
-                        (Some(ActionKind::CopyPath), Some(path)) => {
-                            let _ = flint_platform::copy_to_clipboard(&path.display().to_string());
-                        }
-                        _ => {
-                            tracing::warn!(target: "flint", "no runnable action for {}", item.title)
-                        }
-                    }
-                }
-            }
-            _ => {
+            Some(Action::Open) => self.activate_selected(ActionKind::Open, cx),
+            Some(Action::Reveal) => self.activate_selected(ActionKind::Reveal, cx),
+            Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),
+            None => {
                 // Control keys can still carry a `key_char` (`Tab` arrives as
                 // "\t", `Escape` as "\u{1b}"). Only printable characters are
                 // text; anything else would be typed into the query.
@@ -285,29 +331,43 @@ fn row(title: String, subtitle: Option<String>, selected: bool, theme: Theme) ->
         .gap_3()
         .h(px(ROW_HEIGHT))
         .px(px(18.0))
+        // Without `overflow_hidden` a long path paints straight past the panel
+        // edge: flex children default to min-width auto, so the text refuses to
+        // shrink below its intrinsic width.
+        .overflow_hidden()
         .when(selected, |el| el.bg(color(theme.item_selected_bg)))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .overflow_hidden()
                 .child(
                     div()
                         .text_size(px(15.0))
                         .text_color(color(text))
+                        .text_ellipsis()
                         .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(color(theme.item_subtitle))
-                        .truncate()
+                        .text_ellipsis()
                         .child(subtitle.unwrap_or_default()),
                 ),
         )
 }
 
-fn footer(theme: Theme) -> impl IntoElement {
+/// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
+/// keep lying after the user edits their config.
+fn footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
+    let hint = |action: Action, fallback: &str| {
+        keymap
+            .chord_for(action)
+            .map(|c| c.display())
+            .unwrap_or_else(|| fallback.to_string())
+    };
     div()
         .flex()
         .items_center()
@@ -317,8 +377,13 @@ fn footer(theme: Theme) -> impl IntoElement {
         .text_size(px(11.0))
         .text_color(color(theme.hint_text))
         .child(SharedString::from(format!(
-            "↑ ↓ 选择 · ⏎ 打开 · Tab 明暗 · ⌘G {} · Esc 隐藏",
-            theme.glass.label()
+            "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
+            hint(Action::MoveDown, "↓"),
+            hint(Action::Open, "⏎"),
+            hint(Action::ToggleAppearance, "Tab"),
+            hint(Action::CycleGlass, "⌘G"),
+            theme.glass.label(),
+            hint(Action::Dismiss, "Esc"),
         )))
         .child(SharedString::from("Flint 0.1"))
 }
@@ -334,16 +399,30 @@ fn color(packed: u32) -> gpui::Rgba {
 }
 
 /// Open the launcher window. Blocks until the app quits.
-pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
+pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Result<()> {
+    let (keymap, problems) = config.keymap();
+    for problem in &problems {
+        // Reported, not fatal: a launcher that refuses to open because one
+        // binding is wrong is worse than a launcher with one dead key.
+        tracing::warn!(target: "flint", "keybinding: {problem}");
+    }
+
+    let hotkey_chord = match config.hotkey.parse::<flint_config::Chord>() {
+        Ok(chord) => chord,
+        Err(error) => {
+            tracing::warn!(target: "flint", %error, "bad hotkey, using default");
+            crate::hotkey::default_chord()
+        }
+    };
+
     Application::new().run(move |cx: &mut App| {
-        let appearance = Appearance::Dark;
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
 
         // Registered before the window so a failure is visible in the log rather
         // than presenting as "the hotkey just doesn't work".
-        let hotkeys = match crate::hotkey::HotkeyManager::new() {
+        let hotkeys = match crate::hotkey::HotkeyManager::new(hotkey_chord.clone()) {
             Ok(manager) => {
-                tracing::info!(target: "flint", "hotkey registered: {}", manager.hotkey());
+                tracing::info!(target: "flint", "hotkey registered: {}", manager.chord());
                 Some(manager)
             }
             Err(error) => {
@@ -378,10 +457,7 @@ pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
                 },
                 move |window, cx| {
                     let index = index.clone();
-                    let view = cx.new(move |cx| {
-                        let _ = appearance;
-                        LauncherView::new(index, cx)
-                    });
+                    let view = cx.new(move |cx| LauncherView::new(index, keymap.clone(), cx));
 
                     // Hide when the window loses focus: click anywhere else and
                     // the launcher is gone. Registered here rather than in

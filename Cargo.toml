@@ -7,6 +7,7 @@ members = [
     "crates/flint-host",
     "crates/flint-ui",
     "crates/flint-app",
+    "crates/flint-config",
     "plugins/flint-plugin-files",
 ]
 
@@ -27,6 +28,7 @@ flint-core = { path = "crates/flint-core" }
 flint-platform = { path = "crates/flint-platform" }
 flint-host = { path = "crates/flint-host" }
 flint-ui = { path = "crates/flint-ui" }
+flint-config = { path = "crates/flint-config" }
 flint-plugin-files = { path = "plugins/flint-plugin-files" }
 
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +41,7 @@ rustc-hash = "2"
 memchr = "2"
 clap = { version = "4", features = ["derive"] }
 global-hotkey = "0.8"
+toml = "0.8"
 
 # Faster indexing in debug builds; the walker is the hot path.
 [profile.dev.package."*"]
