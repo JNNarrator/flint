@@ -9,6 +9,7 @@ use std::sync::Arc;
 use flint_core::SlabIndex;
 use flint_host::{Engine, ProviderRegistry};
 use flint_plugin_files::FilesPlugin;
+use flint_protocol::ActionKind;
 use gpui::{
     App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Keystroke,
     Render, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
@@ -21,7 +22,15 @@ use crate::theme::{Appearance, Theme, rgba};
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
 const INPUT_HEIGHT: f32 = 60.0;
+/// macOS draws the close/minimise/zoom buttons over the window at the position
+/// GPUI is given, so the input row has to reserve that space or the buttons sit
+/// on top of the wordmark. Keep this in sync with `TRAFFIC_LIGHTS`.
+const TRAFFIC_LIGHT_WIDTH: f32 = 78.0;
+const TRAFFIC_LIGHTS: (f32, f32) = (18.0, 18.0);
 const FOOTER_HEIGHT: f32 = 34.0;
+/// Room for the empty-state prompt. An idle launcher sized to its input row
+/// reads as broken rather than as "waiting".
+const IDLE_BODY_HEIGHT: f32 = 132.0;
 
 pub struct LauncherView {
     state: LauncherState,
@@ -59,7 +68,7 @@ impl LauncherView {
         let height = px(self.panel_height());
         let current = window.viewport_size();
         let delta = current.height - height;
-        if delta.abs() > px(0.5) {
+        if delta.abs() > px(1.0) {
             window.resize(size(px(PANEL_WIDTH), height));
         }
     }
@@ -69,7 +78,7 @@ impl LauncherView {
     fn panel_height(&self) -> f32 {
         let rows = self.state.visible().len().min(WINDOW_ROWS);
         let body = if rows == 0 {
-            88.0
+            IDLE_BODY_HEIGHT
         } else {
             rows as f32 * ROW_HEIGHT
         };
@@ -92,7 +101,8 @@ impl Render for LauncherView {
             .flex()
             .items_center()
             .h(px(INPUT_HEIGHT))
-            .px(px(22.0))
+            .pl(px(TRAFFIC_LIGHT_WIDTH))
+            .pr(px(22.0))
             .gap_2()
             .child(
                 div()
@@ -127,7 +137,7 @@ impl Render for LauncherView {
 
         let rows = self.state.visible().len().min(WINDOW_ROWS);
         let body = if rows == 0 {
-            88.0
+            IDLE_BODY_HEIGHT
         } else {
             rows as f32 * ROW_HEIGHT
         };
@@ -207,17 +217,49 @@ impl LauncherView {
             }
             "enter" => {
                 if let Some(item) = self.state.selected_item() {
-                    tracing::info!(target: "flint", "activate {}", item.title);
+                    let path = item.path.clone().map(std::path::PathBuf::from);
+                    let kind = item.primary_action().map(|a| a.kind);
+                    match (kind, path) {
+                        (Some(ActionKind::Open), Some(path)) => {
+                            let _ = flint_platform::open_path(&path);
+                            cx.quit();
+                        }
+                        (Some(ActionKind::Reveal), Some(path)) => {
+                            let _ = flint_platform::reveal_path(&path);
+                            cx.quit();
+                        }
+                        (Some(ActionKind::CopyPath), Some(path)) => {
+                            let _ = flint_platform::copy_to_clipboard(&path.display().to_string());
+                        }
+                        _ => {
+                            tracing::warn!(target: "flint", "no runnable action for {}", item.title)
+                        }
+                    }
                 }
             }
             _ => {
-                if let Some(ch) = keystroke.key_char.as_ref().filter(|c| !c.is_empty()) {
-                    for c in ch.chars() {
+                // Control keys can still carry a `key_char` (`Tab` arrives as
+                // "\t", `Escape` as "\u{1b}"). Only printable characters are
+                // text; anything else would be typed into the query.
+                let typed: Vec<char> = keystroke
+                    .key_char
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if !typed.is_empty() {
+                    for c in typed {
                         self.state.push_char(c);
                     }
                     self.run_query(cx);
                     return;
                 }
+                tracing::debug!(
+                    target: "flint",
+                    key = %keystroke.key,
+                    "unhandled key"
+                );
             }
         }
         cx.notify();
@@ -287,14 +329,14 @@ fn color(packed: u32) -> gpui::Rgba {
 pub fn run(index: Arc<SlabIndex>) -> anyhow::Result<()> {
     Application::new().run(move |cx: &mut App| {
         let appearance = Appearance::Dark;
-        let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(260.0)), cx);
+        let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("Flint")),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                    traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
                 }),
                 kind: WindowKind::PopUp,
                 focus: true,

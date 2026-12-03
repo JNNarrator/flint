@@ -1852,6 +1852,7 @@ dependencies = [
  "anyhow",
  "flint-core",
  "flint-host",
+ "flint-platform",
  "flint-plugin-files",
  "flint-protocol",
  "gpui",

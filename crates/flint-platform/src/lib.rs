@@ -191,6 +191,73 @@ pub fn full_disk_roots() -> Vec<Root> {
     vec![Root::new("/", 96)]
 }
 
+/// Open a path with the OS default handler.
+///
+/// This is deliberately the *only* place Flint shells out for a normal user
+/// action, and it opens rather than executes: no arguments are passed through,
+/// so a file called `; rm -rf ~` is just a file name.
+#[cfg(target_os = "macos")]
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .status()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .status()
+        .map(|_| ())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .status()
+        .map(|_| ())
+}
+
+/// Reveal a path in the file manager.
+#[cfg(target_os = "macos")]
+pub fn reveal_path(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reveal_path(path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or(path);
+    open_path(parent)
+}
+
+/// Write text to the system clipboard.
+#[cfg(target_os = "macos")]
+pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    child.wait().map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_to_clipboard(_text: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "clipboard not wired yet",
+    ))
+}
+
 /// Expand a leading `~` against the home directory.
 pub fn expand(path: &str) -> Option<PathBuf> {
     if let Some(rest) = path.strip_prefix("~/") {
