@@ -58,6 +58,11 @@ pub struct LauncherView {
     /// this, the activation observer fires during startup (the window is not
     /// yet active) and the launcher hides itself before the user sees it.
     has_been_active: bool,
+    /// Suppresses hide-on-blur for a moment after the hotkey asks for the
+    /// window. Activation is not atomic: the window can report "inactive"
+    /// between `orderFront` and the app becoming active, and the observer would
+    /// hide it again - a race that made the launcher vanish intermittently.
+    suppress_hide_until: Option<std::time::Instant>,
 }
 
 impl LauncherView {
@@ -75,6 +80,7 @@ impl LauncherView {
             row_icons: Vec::new(),
             source_count: 0,
             has_been_active: false,
+            suppress_hide_until: None,
         }
     }
 
@@ -726,10 +732,21 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                         cx.observe_window_activation(window, |view, window, _cx| {
                             if window.is_window_active() {
                                 view.has_been_active = true;
-                            } else if view.has_been_active {
-                                view.state.reset();
-                                crate::mac_window::hide(window);
+                                return;
                             }
+                            if !view.has_been_active {
+                                return;
+                            }
+                            // Give activation a moment to settle before treating
+                            // a blur as a real dismissal.
+                            let settled = view
+                                .suppress_hide_until
+                                .is_none_or(|until| std::time::Instant::now() >= until);
+                            if !settled {
+                                return;
+                            }
+                            view.state.reset();
+                            crate::mac_window::hide(window);
                         })
                         .detach();
                     });
@@ -766,23 +783,28 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                     // Use the handle captured at creation: `active_window` is
                     // None once the window loses focus, which is exactly the
                     // state a launcher is in when the hotkey is pressed.
-                    let result = window_handle.update(cx, |_view, window, _cx| {
-                        // Two levels are needed and only doing one silently
+                    let result = window_handle.update(cx, |view, window, _cx| {
+                        view.suppress_hide_until =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+                        // Two levels are needed and doing only one silently
                         // fails: `activate_window` orders the window front
                         // *within* the app, `cx.activate` brings the app itself
                         // forward. A launcher that does only the first stays
                         // behind whatever the user was looking at.
-                        // After a hide the window is ordered out, so it has to
-                        // be ordered back in before activation means anything.
+                        //
+                        // Known issue: `orderFront` fires NSWindow delegate
+                        // callbacks synchronously, and GPUI's callback can
+                        // borrow the app while we are inside `update`, which
+                        // logs "RefCell already borrowed". It is noisy rather
+                        // than fatal, but it needs a proper fix - see the
+                        // validation report.
                         crate::mac_window::show(window);
                         window.activate_window();
                         window.refresh();
                     });
                     if result.is_ok() {
-                        // App-level activation happens *outside* the window
-                        // update: `App::activate` re-enters app state, and
-                        // calling it while the app is already borrowed panics
-                        // with "RefCell already borrowed".
+                        // App-level activation outside the window update: it
+                        // re-enters app state and would otherwise nest borrows.
                         let _ = cx.update(|cx| cx.activate(true));
                         tracing::info!(
                             target: "flint",
