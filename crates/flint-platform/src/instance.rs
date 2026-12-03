@@ -22,6 +22,23 @@ use std::path::{Path, PathBuf};
 pub struct InstanceGuard {
     _file: File,
     path: PathBuf,
+    /// The named mutex handle on Windows. Kept for the life of the guard: the
+    /// OS releases the mutex when this handle closes, which is what makes the
+    /// lock crash-safe. Zero means "not held".
+    #[cfg(windows)]
+    mutex: usize,
+}
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if self.mutex != 0 {
+            // Closing the last handle destroys the mutex; a crashed process gets
+            // the same treatment from the kernel, so no stale lock can survive.
+            platform::close_handle(self.mutex);
+            self.mutex = 0;
+        }
+    }
 }
 
 impl InstanceGuard {
@@ -107,16 +124,85 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    //! Named kernel objects, not files.
+    //!
+    //! Windows has no advisory `flock`, and a lock file alone cannot tell "the
+    //! owner is alive" from "the owner crashed and left the file behind". A
+    //! named mutex can: the kernel destroys it when the last handle closes,
+    //! including when the process is killed. A named event is the wake-up call
+    //! the second launch sends to the first.
+
     use super::*;
+
+    type Handle = *mut std::ffi::c_void;
+
+    /// `CreateMutexW` reports a pre-existing object through `GetLastError`
+    /// rather than through a null handle.
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            attributes: *const std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn CreateEventW(
+            attributes: *const std::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+        fn SetEvent(handle: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Kernel object names are machine-wide, so the data directory is folded
+    /// into the name: two profiles (or a portable copy on another drive) get
+    /// their own instance rather than blocking each other.
+    fn object_tag(dir: &Path) -> u64 {
+        // FNV-1a: no dependency, and the value never leaves this process.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in dir.to_string_lossy().to_lowercase().bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    fn mutex_name(dir: &Path) -> String {
+        format!("Local\\Flint.Instance.{:016x}", object_tag(dir))
+    }
+
+    fn event_name(dir: &Path) -> String {
+        format!("Local\\Flint.Show.{:016x}", object_tag(dir))
+    }
+
+    /// Close a handle captured as a `usize`.
+    pub fn close_handle(handle: usize) {
+        unsafe {
+            CloseHandle(handle as Handle);
+        }
+    }
 
     pub fn lock_path(dir: &Path) -> PathBuf {
         dir.join("flint.lock")
     }
 
-    /// Windows has no advisory `flock`. A named mutex or `LockFileEx` is the
-    /// real answer; until this is verified on a machine, refusing to start a
-    /// second instance cannot be guaranteed, so the guard reports that
-    /// honestly rather than pretending.
+    /// Take the single-instance mutex.
+    ///
+    /// The file is still created: it gives a human something to look at when
+    /// diagnosing a stuck instance, but the mutex - not the file - decides who
+    /// owns the launcher.
     pub fn acquire(dir: &Path) -> io::Result<InstanceGuard> {
         fs::create_dir_all(dir)?;
         let path = lock_path(dir);
@@ -126,21 +212,89 @@ mod platform {
             .write(true)
             .truncate(false)
             .open(&path)?;
-        Ok(InstanceGuard { _file: file, path })
+
+        let name = wide(&mutex_name(dir));
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // We opened the existing object, so it is ours to close, but we do
+            // not own the launcher.
+            unsafe { CloseHandle(handle) };
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another Flint instance holds the lock",
+            ));
+        }
+
+        let _ = file.set_len(0);
+        let mut writer = &file;
+        let _ =
+            std::io::Write::write_all(&mut writer, format!("{}\n", std::process::id()).as_bytes());
+
+        Ok(InstanceGuard {
+            _file: file,
+            path,
+            mutex: handle as usize,
+        })
     }
 
-    pub fn notify_existing(_dir: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "IPC not implemented on Windows yet",
-        ))
+    /// Ask the running instance to show itself.
+    ///
+    /// Retried briefly: the second process can get here before the first one
+    /// has created the event, and "no event yet" is a race, not a failure.
+    pub fn notify_existing(dir: &Path) -> io::Result<()> {
+        let name = wide(&event_name(dir));
+        let mut last = io::Error::new(
+            io::ErrorKind::NotFound,
+            "the running instance has not opened its wake-up event yet",
+        );
+        for attempt in 0..20 {
+            let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+            if !handle.is_null() {
+                let ok = unsafe { SetEvent(handle) };
+                unsafe { CloseHandle(handle) };
+                return if ok == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                };
+            }
+            last = io::Error::last_os_error();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = attempt;
+        }
+        Err(last)
     }
 
-    pub fn serve(_dir: &Path, _on_show: impl Fn() + Send + 'static) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "IPC not implemented on Windows yet",
-        ))
+    /// Serve "show" requests until the process exits.
+    ///
+    /// The handle is deliberately leaked into the thread: it has to stay open
+    /// for as long as the launcher runs, and closing it would make the next
+    /// launch unable to signal.
+    pub fn serve(dir: &Path, on_show: impl Fn() + Send + 'static) -> io::Result<()> {
+        let name = wide(&event_name(dir));
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let raw = handle as usize;
+        std::thread::Builder::new()
+            .name("flint-ipc".to_string())
+            .spawn(move || {
+                loop {
+                    let rc = unsafe { WaitForSingleObject(raw as Handle, INFINITE) };
+                    if rc != 0 {
+                        // WAIT_FAILED or the object went away: stop rather than
+                        // spin on a handle that will never signal again.
+                        break;
+                    }
+                    on_show();
+                }
+            })
+            .ok();
+        Ok(())
     }
 }
 

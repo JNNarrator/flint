@@ -15,6 +15,9 @@ anyhow.workspace = true
 tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 global-hotkey = { workspace = true, optional = true }
+# Needed by both native-window modules: macOS reads the NSView, Windows reads
+# the HWND. It is the one cross-platform handle GPUI hands out.
+raw-window-handle = "0.6"
 
 # Not optional and not in the `gui` feature: Cargo resolves feature names
 # against the whole manifest, so referencing a macOS-only optional dependency
@@ -22,7 +25,6 @@ global-hotkey = { workspace = true, optional = true }
 # As plain target-specific dependencies they are simply absent elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-raw-window-handle = "0.6"
 
 [features]
 default = []

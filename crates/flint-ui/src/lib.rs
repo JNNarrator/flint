@@ -7,6 +7,8 @@ pub mod state;
 pub mod theme;
 
 #[cfg(feature = "gui")]
+pub mod double_shift;
+#[cfg(feature = "gui")]
 pub mod gpui_window;
 #[cfg(feature = "gui")]
 pub mod hotkey;

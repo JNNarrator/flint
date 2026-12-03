@@ -113,19 +113,34 @@ impl Default for Keymap {
     }
 }
 
+/// The platform's primary modifier, spelled the way the config file spells it.
+///
+/// Two sets of bindings, one source: macOS gets the Command key it expects,
+/// Windows gets Control. Writing `cmd` on Windows would bind the Windows key,
+/// which is a system-level modifier no launcher should claim.
+pub fn primary_modifier() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    }
+}
+
 fn default_pairs() -> Vec<(Action, String)> {
+    let p = primary_modifier();
     vec![
         (Action::Open, "enter".into()),
-        (Action::OpenSecondary, "cmd+enter".into()),
-        // Reveal moved off cmd+enter, which now means "go deeper".
+        (Action::OpenSecondary, format!("{p}+enter")),
+        // Reveal moved off the primary+enter binding, which now means "go
+        // deeper"; alt+enter is free on both platforms.
         (Action::Reveal, "alt+enter".into()),
-        (Action::CopyPath, "cmd+shift+c".into()),
+        (Action::CopyPath, format!("{p}+shift+c")),
         (Action::MoveUp, "up".into()),
         (Action::MoveDown, "down".into()),
         (Action::Dismiss, "escape".into()),
-        (Action::Quit, "cmd+q".into()),
+        (Action::Quit, format!("{p}+q")),
         (Action::ToggleAppearance, "tab".into()),
-        (Action::CycleGlass, "cmd+g".into()),
+        (Action::CycleGlass, format!("{p}+g")),
     ]
 }
 
@@ -184,7 +199,7 @@ mod tests {
         assert_eq!(keymap.resolve("enter", Modifiers::NONE), Some(Action::Open));
         // Enter always opens; going deeper is a separate key by design.
         assert_eq!(
-            keymap.resolve("enter", Modifiers::CMD),
+            keymap.resolve("enter", Modifiers::PRIMARY),
             Some(Action::OpenSecondary)
         );
         assert_eq!(
@@ -196,7 +211,7 @@ mod tests {
             Some(Action::Dismiss)
         );
         assert_eq!(
-            keymap.resolve("g", Modifiers::CMD),
+            keymap.resolve("g", Modifiers::PRIMARY),
             Some(Action::CycleGlass)
         );
     }
@@ -220,13 +235,13 @@ mod tests {
     #[test]
     fn custom_binding_replaces_the_default() {
         let raw = RawKeymap(
-            [("dismiss".to_string(), "cmd+w".to_string())]
+            [("dismiss".to_string(), "alt+w".to_string())]
                 .into_iter()
                 .collect(),
         );
         let (keymap, problems) = raw.to_keymap();
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(keymap.resolve("w", Modifiers::CMD), Some(Action::Dismiss));
+        assert_eq!(keymap.resolve("w", Modifiers::ALT), Some(Action::Dismiss));
     }
 
     #[test]
@@ -245,13 +260,13 @@ mod tests {
     fn actions_missing_from_the_file_keep_their_default() {
         // A config written before `open_secondary` existed must still bind it.
         let raw = RawKeymap(
-            [("dismiss".to_string(), "cmd+w".to_string())]
+            [("dismiss".to_string(), "alt+w".to_string())]
                 .into_iter()
                 .collect(),
         );
         let (keymap, _) = raw.to_keymap();
         assert!(keymap.chord_for(Action::OpenSecondary).is_some());
-        assert_eq!(keymap.resolve("w", Modifiers::CMD), Some(Action::Dismiss));
+        assert_eq!(keymap.resolve("w", Modifiers::ALT), Some(Action::Dismiss));
     }
 
     #[test]

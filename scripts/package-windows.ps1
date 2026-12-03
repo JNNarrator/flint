@@ -4,7 +4,7 @@
 # who want a single executable with no footprint, the installer is for people
 # who expect Flint to appear in the Start menu and be uninstallable.
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "1.0.0",
     [string]$TargetDir = "target/release",
     [string]$OutDir = "dist"
 )

@@ -7,7 +7,7 @@
 # Gatekeeper will not sign or notarise a loose executable.
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-1.0.0}"
 TARGET_DIR="${2:-target/release}"
 OUT_DIR="${3:-dist}"
 

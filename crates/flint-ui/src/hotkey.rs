@@ -16,12 +16,66 @@ use flint_config::{Chord, Modifiers};
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-/// Cmd+Shift+Space. Cmd+Space is Spotlight's and must not be taken.
+/// The platform's primary modifier plus Shift and Space.
+///
+/// Cmd+Space is Spotlight's and must not be taken; Win+Shift+Space is the same
+/// kind of mistake on Windows, where the Windows key belongs to the shell. So
+/// the primary modifier is Command on macOS and Control on Windows.
 pub fn default_chord() -> Chord {
     Chord {
-        modifiers: Modifiers::CMD_SHIFT,
+        modifiers: if cfg!(target_os = "macos") {
+            Modifiers::CMD_SHIFT
+        } else {
+            Modifiers::CTRL_SHIFT
+        },
         key: "space".to_string(),
     }
+}
+
+/// Combinations to try when the configured hotkey is refused.
+///
+/// `RegisterHotKey` fails outright when another program already owns the
+/// combination - which is exactly what happened on the first Windows run, where
+/// Win+Shift+Space was taken and the launcher ended up with no way to open at
+/// all. A launcher whose only door is jammed is worse than one that opens on a
+/// slightly different key, so registration walks a short list and reports the
+/// one that worked.
+pub fn fallbacks() -> Vec<Chord> {
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::CMD
+    } else {
+        Modifiers::CTRL
+    };
+    let mut out = Vec::new();
+    for (modifiers, key) in [
+        (
+            Modifiers {
+                shift: true,
+                ..primary
+            },
+            "space",
+        ),
+        (
+            Modifiers {
+                alt: true,
+                ..primary
+            },
+            "space",
+        ),
+        (
+            Modifiers {
+                shift: true,
+                ..primary
+            },
+            "f1",
+        ),
+    ] {
+        out.push(Chord {
+            modifiers,
+            key: key.to_string(),
+        });
+    }
+    out
 }
 
 /// Translate a config chord into a system hotkey.
@@ -140,9 +194,8 @@ impl HotkeyManager {
     /// Must be called on the main thread: the handler is installed on the
     /// application event target, which lives there.
     pub fn new(chord: Chord) -> anyhow::Result<Self> {
-        let hotkey = to_hotkey(&chord).ok_or_else(|| {
-            anyhow::anyhow!("unsupported hotkey {chord}; falling back is not attempted")
-        })?;
+        let hotkey =
+            to_hotkey(&chord).ok_or_else(|| anyhow::anyhow!("unsupported hotkey {chord}"))?;
         let manager = GlobalHotKeyManager::new()?;
         manager.register(hotkey)?;
         Ok(Self {
@@ -150,6 +203,26 @@ impl HotkeyManager {
             hotkey,
             chord,
         })
+    }
+
+    /// Register the preferred chord, falling back to the first combination the
+    /// system will actually give us.
+    ///
+    /// Returns the manager along with the chord that was registered, which may
+    /// differ from `preferred`; the caller reports that rather than silently
+    /// binding something the user did not ask for.
+    pub fn register(preferred: Chord, fallbacks: Vec<Chord>) -> anyhow::Result<Self> {
+        let mut last_error = None;
+        for candidate in std::iter::once(preferred).chain(fallbacks) {
+            match Self::new(candidate.clone()) {
+                Ok(manager) => return Ok(manager),
+                Err(error) => {
+                    tracing::warn!(target: "flint", %candidate, %error, "hotkey rejected");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no hotkey candidates")))
     }
 
     pub fn chord(&self) -> &Chord {

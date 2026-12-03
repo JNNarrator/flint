@@ -52,7 +52,10 @@ impl Default for Config {
         Self {
             appearance: AppearancePref::default(),
             glass: GlassPref::default(),
-            hotkey: "cmd+shift+space".to_string(),
+            // Platform-specific: Command+Shift+Space on macOS,
+            // Control+Shift+Space on Windows. The Windows key belongs to the
+            // system, and a launcher that grabs it fights the OS.
+            hotkey: format!("{}+shift+space", keymap::primary_modifier()),
             roots: Vec::new(),
             exclude: Vec::new(),
             keys: keymap::RawKeymap::default(),
@@ -141,7 +144,7 @@ mod tests {
         let (config, error) =
             Config::load_or_default(std::path::Path::new("/nope/flint/config.toml"));
         assert!(error.is_none());
-        assert_eq!(config.hotkey, "cmd+shift+space");
+        assert_eq!(config.hotkey, Config::default().hotkey);
     }
 
     #[test]
@@ -153,7 +156,8 @@ mod tests {
         let (config, error) = Config::load_or_default(&path);
         assert!(error.is_some(), "a broken config must be reported");
         assert_eq!(
-            config.hotkey, "cmd+shift+space",
+            config.hotkey,
+            Config::default().hotkey,
             "but must not block startup"
         );
         let _ = std::fs::remove_dir_all(&dir);

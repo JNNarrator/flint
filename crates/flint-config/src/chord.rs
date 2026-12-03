@@ -35,6 +35,12 @@ impl Modifiers {
         alt: true,
         shift: false,
     };
+    pub const CTRL: Self = Self {
+        cmd: false,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
     pub const CMD: Self = Self {
         cmd: true,
         ctrl: false,
@@ -47,6 +53,21 @@ impl Modifiers {
         alt: false,
         shift: true,
     };
+    pub const CTRL_SHIFT: Self = Self {
+        cmd: false,
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
+
+    /// The modifier that means "the launcher's primary key" on this platform:
+    /// Command on macOS, Control on Windows. Defaults and tests are written
+    /// against this rather than against a symbol, so one keymap source produces
+    /// the right bindings on both platforms.
+    #[cfg(target_os = "macos")]
+    pub const PRIMARY: Self = Self::CMD;
+    #[cfg(not(target_os = "macos"))]
+    pub const PRIMARY: Self = Self::CTRL;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,24 +202,65 @@ impl Chord {
     /// key, so it asks the chord rather than the source code.
     pub fn display(&self) -> String {
         let mut out = String::new();
-        if self.modifiers.ctrl {
-            out.push('⌃');
+        // Two presentations, chosen by platform rather than by preference: a Mac
+        // user reads "⌘⇧Space" instantly and would find "Cmd+Shift+Space" noisy;
+        // a Windows user has no ⌘ key and expects words. The footer shows what
+        // is actually bound, so it has to be legible where it is rendered.
+        #[cfg(target_os = "macos")]
+        {
+            if self.modifiers.ctrl {
+                out.push('⌃');
+            }
+            if self.modifiers.alt {
+                out.push('⌥');
+            }
+            if self.modifiers.shift {
+                out.push('⇧');
+            }
+            if self.modifiers.cmd {
+                out.push('⌘');
+            }
+            out.push_str(&self.key_label(true));
         }
-        if self.modifiers.alt {
-            out.push('⌥');
+        #[cfg(not(target_os = "macos"))]
+        {
+            if self.modifiers.ctrl {
+                out.push_str("Ctrl+");
+            }
+            if self.modifiers.alt {
+                out.push_str("Alt+");
+            }
+            if self.modifiers.shift {
+                out.push_str("Shift+");
+            }
+            if self.modifiers.cmd {
+                out.push_str("Win+");
+            }
+            out.push_str(&self.key_label(false));
         }
-        if self.modifiers.shift {
-            out.push('⇧');
-        }
-        if self.modifiers.cmd {
-            out.push('⌘');
-        }
-        let key = match self.key.as_str() {
+        out
+    }
+
+    /// The key half of display: symbols on macOS, words elsewhere.
+    fn key_label(&self, symbols: bool) -> String {
+        match self.key.as_str() {
             "space" => "Space".to_string(),
-            "enter" => "⏎".to_string(),
+            "enter" => {
+                if symbols {
+                    "⏎".to_string()
+                } else {
+                    "Enter".to_string()
+                }
+            }
             "escape" => "Esc".to_string(),
             "tab" => "Tab".to_string(),
-            "backspace" => "⌫".to_string(),
+            "backspace" => {
+                if symbols {
+                    "⌫".to_string()
+                } else {
+                    "Backspace".to_string()
+                }
+            }
             "up" => "↑".to_string(),
             "down" => "↓".to_string(),
             "left" => "←".to_string(),
@@ -211,9 +273,7 @@ impl Chord {
                     None => String::new(),
                 }
             }
-        };
-        out.push_str(&key);
-        out
+        }
     }
 
     /// Does this chord describe the given keystroke? Modifiers must match
@@ -282,11 +342,23 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn display_uses_symbols() {
         assert_eq!(parse("cmd+g").display(), "⌘G");
         // Apple's HIG order is ⌃⌥⇧⌘ - shift sits before command.
         assert_eq!(parse("cmd+shift+space").display(), "⇧⌘Space");
+        assert_eq!(parse("escape").display(), "Esc");
+        assert_eq!(parse("up").display(), "↑");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn display_uses_words_off_macos() {
+        // There is no ⌘ key on Windows, so the footer must not print one.
+        assert_eq!(parse("ctrl+g").display(), "Ctrl+G");
+        assert_eq!(parse("ctrl+shift+space").display(), "Ctrl+Shift+Space");
+        assert_eq!(parse("alt+enter").display(), "Alt+Enter");
         assert_eq!(parse("escape").display(), "Esc");
         assert_eq!(parse("up").display(), "↑");
     }

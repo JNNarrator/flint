@@ -688,7 +688,12 @@ fn footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
             theme.glass.label(),
             hint(Action::Dismiss, "Esc"),
         )))
-        .child(SharedString::from("Flint 0.1"))
+        // Stamped from the crate version so a release never ships a footer
+        // that disagrees with `flint --version`.
+        .child(SharedString::from(concat!(
+            "Flint ",
+            env!("CARGO_PKG_VERSION")
+        )))
 }
 
 fn color(packed: u32) -> gpui::Rgba {
@@ -723,8 +728,23 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
 
         // Registered before the window so a failure is visible in the log rather
         // than presenting as "the hotkey just doesn't work".
-        let hotkeys = match crate::hotkey::HotkeyManager::new(hotkey_chord.clone()) {
+        // A refused hotkey must not leave the launcher unreachable: the first
+        // Windows run bound Win+Shift+Space, lost it to the system, and had no
+        // way to open at all. Registration walks a fallback list and reports
+        // the combination that actually won.
+        let hotkeys = match crate::hotkey::HotkeyManager::register(
+            hotkey_chord.clone(),
+            crate::hotkey::fallbacks(),
+        ) {
             Ok(manager) => {
+                if manager.chord() != &hotkey_chord {
+                    tracing::warn!(
+                        target: "flint",
+                        requested = %hotkey_chord,
+                        registered = %manager.chord(),
+                        "configured hotkey was taken; using a fallback"
+                    );
+                }
                 tracing::info!(target: "flint", "hotkey registered: {}", manager.chord());
                 Some(manager)
             }
@@ -823,6 +843,18 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
 
         // "Show me" requests from a second launch arrive on this channel.
         let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+
+        // Double-tap Shift is a second door to the same room: it pushes onto
+        // the same channel a second launch uses, so there is one show path.
+        {
+            let summon_tx = show_tx.clone();
+            if crate::double_shift::start(move || {
+                let _ = summon_tx.send(());
+            }) {
+                tracing::info!(target: "flint", "double-tap Shift armed");
+            }
+        }
+
         if let Err(error) =
             flint_platform::instance::serve(&flint_platform::data_dir(), move || {
                 let _ = show_tx.send(());

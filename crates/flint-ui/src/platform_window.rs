@@ -1,12 +1,65 @@
-//! Placeholder for platforms without a native hide implementation yet.
+//! Native window show/hide on Windows.
 //!
-//! Windows will need `ShowWindow(SW_HIDE)` / `SW_SHOW`; until there is a machine
-//! to test on, these are honest no-ops rather than untested FFI.
+//! GPUI 0.2.2 has no `hide()`: on macOS a launcher calls `orderOut:`, on
+//! Windows `ShowWindow(SW_HIDE)`. The interface mirrors `mac_window.rs` on
+//! purpose - the controller loop asks for "hide" and "show" and does not need
+//! to know which platform answered.
+//!
+//! # Why there are `_raw` variants
+//!
+//! On macOS the native calls re-enter GPUI's app state, so they must happen
+//! outside a borrow. The same discipline is kept here: `_raw` functions take a
+//! cached `HWND` and are called from the controller loop, never from a render
+//! pass or an event listener.
+
+use std::ffi::c_void;
 
 use gpui::Window;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-/// Windows will use an `HWND`; until there is a machine to verify on, this is
-/// an inert placeholder with the same shape as the macOS version.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ShowWindow(hwnd: *mut c_void, command: i32) -> i32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut c_void,
+        insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
+const HWND_NOTOPMOST: *mut c_void = -2isize as *mut c_void;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+
+/// The HWND behind a GPUI window.
+fn hwnd(window: &Window) -> *mut c_void {
+    // GPUI's inherent `Window::window_handle` returns its own handle type, so
+    // the trait method has to be named explicitly.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return std::ptr::null_mut();
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => win32.hwnd.get() as *mut c_void,
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// A cached HWND.
+///
+/// Deliberately not a reference: it outlives any single GPUI borrow, which is
+/// the whole point. Only valid on the main thread, and only while the window
+/// exists (Flint hides its window, it never closes it).
 #[derive(Debug, Clone, Copy)]
 pub struct NativeWindow(usize);
 
@@ -20,42 +73,108 @@ impl NativeWindow {
     }
 }
 
-pub fn native_handle(_window: &Window) -> NativeWindow {
-    NativeWindow(0)
+/// Capture the HWND once, while a `&Window` is available.
+pub fn native_handle(window: &Window) -> NativeWindow {
+    NativeWindow(hwnd(window) as usize)
 }
 
-pub fn hide_raw(_native: NativeWindow) -> bool {
-    false
-}
-
-pub fn show_raw(_native: NativeWindow) -> bool {
-    false
-}
-
-pub fn order_front_raw(_native: NativeWindow) -> bool {
-    false
-}
-
-pub fn hide(_window: &Window) -> bool {
-    false
-}
-
-pub fn show(_window: &Window) -> bool {
-    false
-}
-
-pub fn is_visible(_window: &Window) -> bool {
+/// Hide without closing or minimising. Call outside any GPUI borrow.
+pub fn hide_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        ShowWindow(native.0 as *mut c_void, SW_HIDE);
+    }
     true
 }
 
-/// Windows will need `ShowWindow`/`SetWindowLong` to drop the caption buttons.
-/// A no-op until there is a machine to verify on.
+/// Show the window and put it in front of whatever the user was doing.
+///
+/// Showing a previously hidden window does not make it the foreground window:
+/// the foreground lock leaves it behind the app the user just left. The
+/// topmost round-trip is the standard way to defeat that without stealing focus
+/// permanently.
+pub fn show_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    let handle = native.0 as *mut c_void;
+    unsafe {
+        ShowWindow(handle, SW_SHOW);
+        SetWindowPos(
+            handle,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        SetWindowPos(handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(handle);
+        BringWindowToTop(handle);
+    }
+    true
+}
+
+/// Order front without taking key focus.
+pub fn order_front_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        SetWindowPos(
+            native.0 as *mut c_void,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        SetWindowPos(
+            native.0 as *mut c_void,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    true
+}
+
+/// Convenience for call sites that hold a `&Window` outside a borrow.
+pub fn hide(window: &Window) -> bool {
+    hide_raw(native_handle(window))
+}
+
+/// Convenience for call sites that hold a `&Window` outside a borrow.
+pub fn show(window: &Window) -> bool {
+    show_raw(native_handle(window))
+}
+
+/// Whether the window is currently visible on screen.
+pub fn is_visible(window: &Window) -> bool {
+    let handle = hwnd(window);
+    if handle.is_null() {
+        return false;
+    }
+    unsafe { IsWindowVisible(handle) != 0 }
+}
+
+/// Windows has no traffic lights to hide: a `WindowKind::PopUp` window is
+/// created without caption buttons in the first place. The macOS call site
+/// stays unconditional, so this reports "nothing to do" rather than lying.
 pub fn hide_traffic_lights(_window: &Window) -> bool {
     false
 }
 
-/// Windows has no equivalent: a hidden taskbar entry is a per-window style,
-/// not an application-wide policy.
+/// Windows has no accessory activation policy; "not in the Dock" has no
+/// equivalent, because a window's taskbar presence is per-window style, not an
+/// application-wide setting.
 pub fn set_accessory_policy() -> bool {
     false
 }
