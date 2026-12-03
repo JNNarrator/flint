@@ -34,6 +34,7 @@ const FOOTER_HEIGHT: f32 = 34.0;
 const IDLE_BODY_HEIGHT: f32 = 132.0;
 const ICON_SIZE: f32 = 26.0;
 const DETAIL_WIDTH: f32 = 360.0;
+const SCOPE_ROW_HEIGHT: f32 = 24.0;
 
 pub struct LauncherView {
     state: LauncherState,
@@ -54,6 +55,8 @@ pub struct LauncherView {
     /// How many plugins contributed to the current results. Section headers
     /// are pointless with one source, so this decides whether to draw them.
     source_count: usize,
+    /// The plugin the query is currently narrowed to, if any.
+    scope: Option<flint_host::Scope>,
     /// The window is hidden until it has been active at least once. Without
     /// this, the activation observer fires during startup (the window is not
     /// yet active) and the launcher hides itself before the user sees it.
@@ -79,6 +82,7 @@ impl LauncherView {
             icons: crate::icons::IconCache::new(),
             row_icons: Vec::new(),
             source_count: 0,
+            scope: None,
             has_been_active: false,
             suppress_hide_until: None,
         }
@@ -91,6 +95,7 @@ impl LauncherView {
             return;
         };
         let result = self.engine.search(&query);
+        self.scope = self.engine.scope_for(&self.state.input);
         self.source_count = self.engine.source_count(&result.items);
         self.state.apply(result);
         self.refresh_icons();
@@ -166,7 +171,12 @@ impl LauncherView {
         } else {
             rows as f32 * ROW_HEIGHT
         };
-        INPUT_HEIGHT + 1.0 + body + FOOTER_HEIGHT
+        let scope = if self.scope.is_some() {
+            SCOPE_ROW_HEIGHT
+        } else {
+            0.0
+        };
+        INPUT_HEIGHT + 1.0 + scope + body + FOOTER_HEIGHT
     }
 }
 
@@ -287,14 +297,36 @@ impl Render for LauncherView {
 
         // The list keeps a fixed width whether or not the detail pane is open,
         // so opening a detail never reflows the rows the user is looking at.
-        let list_column = div()
+        // Scope hint: which plugin the keyword narrowed to. One line, only
+        // while a keyword is active - it is orientation, not chrome.
+        let scope_row = self.scope.clone().map(|scope| {
+            div()
+                .flex()
+                .items_center()
+                .h(px(24.0))
+                .px(px(INPUT_PADDING_X))
+                .gap_2()
+                .text_size(px(10.5))
+                .text_color(color(theme.hint_text))
+                .child(
+                    div()
+                        .text_color(color(theme.accent))
+                        .child(SharedString::from(scope.display.to_string())),
+                )
+                .child(SharedString::from(format!("› {} · Esc 退出", scope.text)))
+        });
+
+        let mut list_column = div()
             .flex()
             .flex_col()
             .flex_none()
             .w(px(PANEL_WIDTH))
             .child(input)
-            .child(div().h(px(1.0)).bg(color(theme.separator)))
-            .child(list);
+            .child(div().h(px(1.0)).bg(color(theme.separator)));
+        if let Some(scope_row) = scope_row {
+            list_column = list_column.child(scope_row);
+        }
+        let list_column = list_column.child(list);
 
         let detail_pane = self.state.detail.clone().map(|detail| {
             let icon = detail

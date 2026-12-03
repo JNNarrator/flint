@@ -16,6 +16,14 @@ pub trait Provider: Send + Sync {
         self.id()
     }
 
+    /// Prefix that narrows the launcher to this provider, e.g. `"f "`.
+    ///
+    /// A keyword is how a user says "I mean this plugin" without a menu. It is
+    /// optional: most providers only want to contribute to the global list.
+    fn keyword(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Produce candidates. Implementations must be cheap: this is called on
     /// every keystroke and must not do IO that can be done at startup.
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem>;

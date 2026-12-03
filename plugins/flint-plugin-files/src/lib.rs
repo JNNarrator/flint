@@ -92,6 +92,10 @@ impl Provider for FilesPlugin {
         "文件与应用"
     }
 
+    fn keyword(&self) -> Option<&'static str> {
+        Some("f")
+    }
+
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem> {
         let needle = query.normalized();
         if needle.is_empty() {

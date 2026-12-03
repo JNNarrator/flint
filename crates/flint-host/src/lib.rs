@@ -10,6 +10,6 @@ pub mod gate;
 pub mod provider;
 
 pub use audit::{AuditLog, AuditRecord};
-pub use engine::Engine;
+pub use engine::{Engine, Scope};
 pub use gate::{CapabilityGate, Denial};
 pub use provider::{Provider, ProviderRegistry};
