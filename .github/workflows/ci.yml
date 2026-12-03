@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
     strategy:
@@ -15,10 +18,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: matrix.os == 'macos-latest'
+        run: cargo fmt --all -- --check
+
+      # The gui feature is included on purpose: it is the code path that ships,
+      # and leaving it out of CI is how a platform-specific break reaches users.
       - name: Build
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --features flint-app/gui
+
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --features flint-app/gui
+
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
+
+  # A bare build is not proof the thing runs. This checks the packaged macOS
+  # app actually launches from its bundle, which is where the "double-click
+  # runs stats and exits" class of bug lives.
+  smoke-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        run: |
+          cargo build --release --features flint-app/gui
+          ./scripts/package-macos.sh 0.0.0 target/release dist
+      - name: Bundle is well formed
+        run: |
+          plutil -lint dist/Flint.app/Contents/Info.plist
+          test -x dist/Flint.app/Contents/MacOS/flint
+          test -f dist/Flint-0.0.0.dmg
+      - name: Binary starts and reports its version
+        run: ./dist/Flint.app/Contents/MacOS/flint --version

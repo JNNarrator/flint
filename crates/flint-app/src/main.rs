@@ -81,7 +81,20 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Stats) {
+    // A double-clicked .app passes no arguments. Falling back to `stats` there
+    // would print to a console nobody can see and quit, so the graphical
+    // launcher is the default whenever it is compiled in.
+    let default_command = {
+        #[cfg(feature = "gui")]
+        {
+            Command::Gui
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            Command::Stats
+        }
+    };
+    match cli.command.unwrap_or(default_command) {
         Command::Index {
             root,
             depth,

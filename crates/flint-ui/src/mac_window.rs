@@ -92,6 +92,25 @@ pub fn hide_traffic_lights(window: &Window) -> bool {
     true
 }
 
+/// Run as an accessory app: no Dock icon, no app switcher entry.
+///
+/// `LSUIElement` in Info.plist asks for this, but GPUI overrides it by calling
+/// `setActivationPolicy(NSApplicationActivationPolicyRegular)` during startup.
+/// A launcher that sits in the Dock and the app switcher is in the way, so the
+/// policy is set again after the app has initialised.
+///
+/// `NSApplicationActivationPolicyAccessory = 1`.
+pub fn set_accessory_policy() -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let ok: bool = msg_send![app, setActivationPolicy: 1isize];
+        ok
+    }
+}
+
 /// Whether the window is currently ordered in (visible on screen).
 pub fn is_visible(window: &Window) -> bool {
     let native = ns_window(window);

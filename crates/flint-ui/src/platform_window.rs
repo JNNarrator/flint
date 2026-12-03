@@ -22,3 +22,9 @@ pub fn is_visible(_window: &Window) -> bool {
 pub fn hide_traffic_lights(_window: &Window) -> bool {
     false
 }
+
+/// Windows has no equivalent: a hidden taskbar entry is a per-window style,
+/// not an application-wide policy.
+pub fn set_accessory_policy() -> bool {
+    false
+}

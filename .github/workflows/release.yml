@@ -1,0 +1,115 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to stamp (without the leading v)"
+        required: false
+        default: "0.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Universal binary: one download that runs natively on Intel and Apple
+      # silicon, rather than asking users to know which Mac they have.
+      - name: Build both architectures
+        run: |
+          cargo build --release --features flint-app/gui --target aarch64-apple-darwin
+          cargo build --release --features flint-app/gui --target x86_64-apple-darwin
+          mkdir -p target/release
+          lipo -create -output target/release/flint \
+            target/aarch64-apple-darwin/release/flint \
+            target/x86_64-apple-darwin/release/flint
+          file target/release/flint
+
+      - name: Package
+        run: ./scripts/package-macos.sh "${{ steps.version.outputs.value }}" target/release dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-macos-universal
+          path: |
+            dist/Flint-*.dmg
+            dist/Flint.app
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install NSIS
+        run: choco install nsis --no-progress -y
+
+      - name: Build
+        run: cargo build --release --features flint-app/gui
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Version "${{ steps.version.outputs.value }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-windows-x64
+          path: |
+            dist/*.zip
+            dist/*setup.exe
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect
+        run: |
+          mkdir -p release
+          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' \) \
+            -exec cp {} release/ \;
+          ls -la release
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
+          draft: true

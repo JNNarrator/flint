@@ -637,6 +637,10 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                 None
             }
         };
+        // GPUI sets a Regular activation policy during startup, which puts the
+        // launcher in the Dock. Re-apply the accessory policy afterwards.
+        crate::mac_window::set_accessory_policy();
+
         let window_handle = cx
             .open_window(
                 WindowOptions {

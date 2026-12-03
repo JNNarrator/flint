@@ -16,10 +16,14 @@ tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 global-hotkey = { workspace = true, optional = true }
 
+# Not optional and not in the `gui` feature: Cargo resolves feature names
+# against the whole manifest, so referencing a macOS-only optional dependency
+# from a feature breaks the Windows build ("dep:objc2" does not exist there).
+# As plain target-specific dependencies they are simply absent elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
+objc2 = "0.6"
+raw-window-handle = "0.6"
 
 [features]
 default = []
-gui = ["dep:gpui", "dep:global-hotkey", "dep:objc2", "dep:raw-window-handle"]
+gui = ["dep:gpui", "dep:global-hotkey"]
