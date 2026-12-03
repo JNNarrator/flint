@@ -66,6 +66,11 @@ pub struct LauncherView {
     /// between `orderFront` and the app becoming active, and the observer would
     /// hide it again - a race that made the launcher vanish intermittently.
     suppress_hide_until: Option<std::time::Instant>,
+    /// Native window work is requested here and performed by the controller
+    /// loop, outside any GPUI borrow. Calling AppKit from inside a render or an
+    /// event listener re-enters the app state and panics.
+    pending_hide: bool,
+    pending_show: bool,
 }
 
 impl LauncherView {
@@ -85,6 +90,8 @@ impl LauncherView {
             scope: None,
             has_been_active: false,
             suppress_hide_until: None,
+            pending_hide: false,
+            pending_show: false,
         }
     }
 
@@ -532,9 +539,11 @@ impl LauncherView {
             Some(Action::MoveDown) => self.state.move_selection(1),
             Some(Action::Dismiss) => {
                 // Escape closes the innermost layer: detail, then query, then
-                // the window itself.
+                // the window itself. The hide is deferred to the controller
+                // loop - calling AppKit from inside a key listener re-enters
+                // the app state.
                 if self.state.escape() {
-                    crate::mac_window::hide(window);
+                    self.pending_hide = true;
                     return;
                 }
                 self.sync_width(window);
@@ -728,6 +737,12 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
         // launcher in the Dock. Re-apply the accessory policy afterwards.
         crate::mac_window::set_accessory_policy();
 
+        // Carries the NSWindow handle out of the window-creation closure, which
+        // runs before the controller loop is set up.
+        let native_slot = std::rc::Rc::new(std::cell::Cell::new(
+            crate::mac_window::NativeWindow::invalid(),
+        ));
+
         let window_handle = cx
             .open_window(
                 WindowOptions {
@@ -753,91 +768,116 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                     window_min_size: None,
                     ..Default::default()
                 },
-                move |window, cx| {
-                    let index = index.clone();
-                    let view = cx.new(move |cx| LauncherView::new(index, keymap.clone(), cx));
+                {
+                    let native_slot = native_slot.clone();
+                    move |window, cx| {
+                        let index = index.clone();
+                        let view = cx.new(move |cx| LauncherView::new(index, keymap.clone(), cx));
 
-                    // Hide when the window loses focus: click anywhere else and
-                    // the launcher is gone. Registered here rather than in
-                    // `new` because the observer needs the window handle.
-                    view.update(cx, |_view, cx| {
-                        cx.observe_window_activation(window, |view, window, _cx| {
-                            if window.is_window_active() {
-                                view.has_been_active = true;
-                                return;
-                            }
-                            if !view.has_been_active {
-                                return;
-                            }
-                            // Give activation a moment to settle before treating
-                            // a blur as a real dismissal.
-                            let settled = view
-                                .suppress_hide_until
-                                .is_none_or(|until| std::time::Instant::now() >= until);
-                            if !settled {
-                                return;
-                            }
-                            view.state.reset();
-                            crate::mac_window::hide(window);
-                        })
-                        .detach();
-                    });
-                    // The launcher must be typeable the instant it appears: no
-                    // "click the box first" step. This is the single most common
-                    // way launchers feel slow.
-                    // A launcher is a transient panel: the buttons are
-                    // redundant and they crowd the search field.
-                    crate::mac_window::hide_traffic_lights(window);
+                        // Hide when the window loses focus: click anywhere else and
+                        // the launcher is gone. Registered here rather than in
+                        // `new` because the observer needs the window handle.
+                        view.update(cx, |_view, cx| {
+                            cx.observe_window_activation(window, |view, window, _cx| {
+                                if window.is_window_active() {
+                                    view.has_been_active = true;
+                                    return;
+                                }
+                                if !view.has_been_active {
+                                    return;
+                                }
+                                // Give activation a moment to settle before treating
+                                // a blur as a real dismissal.
+                                let settled = view
+                                    .suppress_hide_until
+                                    .is_none_or(|until| std::time::Instant::now() >= until);
+                                if !settled {
+                                    return;
+                                }
+                                view.state.reset();
+                                // Defer: hiding fires delegate callbacks that
+                                // re-enter the app state, and we are inside an
+                                // observer right now.
+                                view.pending_hide = true;
+                            })
+                            .detach();
+                        });
+                        // The launcher must be typeable the instant it appears: no
+                        // "click the box first" step. This is the single most common
+                        // way launchers feel slow.
+                        // A launcher is a transient panel: the buttons are
+                        // redundant and they crowd the search field.
+                        crate::mac_window::hide_traffic_lights(window);
 
-                    let handle = view.read(cx).focus_handle(cx);
-                    window.focus(&handle);
-                    view
+                        let handle = view.read(cx).focus_handle(cx);
+                        window.focus(&handle);
+                        // Captured here, while a `&Window` is in hand; the
+                        // controller loop uses it without needing a borrow.
+                        native_slot.set(crate::mac_window::native_handle(window));
+                        view
+                    }
                 },
             )
             .expect("failed to open launcher window");
         cx.activate(true);
 
-        // Poll the hotkey receiver on the foreground executor. The events
-        // themselves are delivered by the main run loop; this only drains the
-        // channel, so the poll interval bounds reaction time, not correctness.
-        if let Some(hotkeys) = hotkeys {
+        // One controller loop does two jobs: drain the hotkey channel, and
+        // apply pending show/hide requests.
+        //
+        // The native calls happen *outside* `handle.update`. That is the whole
+        // point: `orderOut:` and `makeKeyAndOrderFront:` fire NSWindow delegate
+        // callbacks synchronously, GPUI's callbacks re-enter the app state, and
+        // doing that while a borrow is held logs "RefCell already borrowed".
+        {
+            let native = native_slot.get();
             cx.spawn(async move |cx: &mut gpui::AsyncApp| {
                 loop {
-                    // 10 ms: the poll interval is pure added latency, and at
-                    // 40 ms it was a visible fraction of the budget.
+                    // 16 ms: the poll interval is pure added latency.
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(10))
+                        .timer(std::time::Duration::from_millis(16))
                         .await;
-                    if !hotkeys.poll_pressed() {
-                        continue;
+
+                    if hotkeys
+                        .as_ref()
+                        .is_some_and(|hotkeys| hotkeys.poll_pressed())
+                    {
+                        let _ = window_handle.update(cx, |view, _window, _cx| {
+                            view.pending_show = true;
+                            view.suppress_hide_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(400),
+                            );
+                        });
                     }
-                    let detected = std::time::Instant::now();
-                    // Use the handle captured at creation: `active_window` is
-                    // None once the window loses focus, which is exactly the
-                    // state a launcher is in when the hotkey is pressed.
-                    let result = window_handle.update(cx, |view, window, _cx| {
-                        view.suppress_hide_until =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
-                        // Two levels are needed and doing only one silently
-                        // fails: `activate_window` orders the window front
-                        // *within* the app, `cx.activate` brings the app itself
-                        // forward. A launcher that does only the first stays
-                        // behind whatever the user was looking at.
-                        //
-                        // Known issue: `orderFront` fires NSWindow delegate
-                        // callbacks synchronously, and GPUI's callback can
-                        // borrow the app while we are inside `update`, which
-                        // logs "RefCell already borrowed". It is noisy rather
-                        // than fatal, but it needs a proper fix - see the
-                        // validation report.
-                        crate::mac_window::show(window);
-                        window.activate_window();
-                        window.refresh();
-                    });
-                    if result.is_ok() {
-                        // App-level activation outside the window update: it
-                        // re-enters app state and would otherwise nest borrows.
+
+                    let Some((show, hide)) = window_handle
+                        .update(cx, |view, _window, _cx| {
+                            let show = std::mem::take(&mut view.pending_show);
+                            let hide = std::mem::take(&mut view.pending_hide);
+                            (show, hide)
+                        })
+                        .ok()
+                    else {
+                        continue;
+                    };
+
+                    // Borrow released - safe to touch AppKit now.
+                    if hide {
+                        crate::mac_window::hide_raw(native);
+                    }
+                    if show {
+                        let detected = std::time::Instant::now();
+                        // Order the window in first, then activate the app.
+                        // Activating first makes the still-hidden window report
+                        // itself inactive, which the blur observer treats as a
+                        // dismissal and hides it again.
+                        crate::mac_window::show_raw(native);
                         let _ = cx.update(|cx| cx.activate(true));
+                        let _ = window_handle.update(cx, |view, window, _cx| {
+                            window.activate_window();
+                            let handle = view.focus_handle.clone();
+                            window.focus(&handle);
+                            window.refresh();
+                        });
                         tracing::info!(
                             target: "flint",
                             activate_us = detected.elapsed().as_micros() as u64,

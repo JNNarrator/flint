@@ -21,6 +21,9 @@ pub mod mac_window;
 #[path = "platform_window.rs"]
 pub mod mac_window;
 
+#[cfg(feature = "gui")]
+pub use mac_window::NativeWindow;
+
 pub use state::{LauncherState, WINDOW_ROWS};
 pub use theme::{Appearance, GlassMode, Theme, rgba};
 

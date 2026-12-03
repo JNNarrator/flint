@@ -8,6 +8,18 @@
 //! This is the one place where platform code leaks into the UI crate. It is
 //! kept to a single module with a narrow interface so that swapping the shell
 //! means rewriting this file and nothing else.
+//!
+//! # Why there are `_raw` variants
+//!
+//! `orderOut:` and `makeKeyAndOrderFront:` fire NSWindow delegate callbacks
+//! *synchronously*. GPUI installs those callbacks, and they re-enter the app
+//! state - so calling these methods while GPUI holds a borrow (inside a
+//! `window.update`, a render, or an event listener) panics with
+//! "RefCell already borrowed".
+//!
+//! The `_raw` functions take a cached `NativeWindow` and are meant to be called
+//! from a task that is *not* inside a borrow. `NativeWindow` is only valid on
+//! the main thread, which is where GPUI runs its foreground executor.
 
 use gpui::Window;
 use objc2::msg_send;
@@ -35,26 +47,67 @@ fn ns_window(window: &Window) -> *mut AnyObject {
     }
 }
 
-/// Hide the window without closing or minimising it.
-pub fn hide(window: &Window) -> bool {
-    let native = ns_window(window);
-    if native.is_null() {
+/// A cached NSWindow pointer.
+///
+/// Deliberately not a reference: it outlives any single GPUI borrow, which is
+/// the whole point. Only valid on the main thread, and only while the window
+/// exists (Flint never closes its window, it hides it).
+#[derive(Debug, Clone, Copy)]
+pub struct NativeWindow(usize);
+
+impl NativeWindow {
+    /// Placeholder used before the window exists.
+    pub fn invalid() -> Self {
+        Self(0)
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Capture the NSWindow once, while a `&Window` is available.
+pub fn native_handle(window: &Window) -> NativeWindow {
+    NativeWindow(ns_window(window) as usize)
+}
+
+/// Hide without closing or minimising. Call outside any GPUI borrow.
+pub fn hide_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
         return false;
     }
     unsafe {
-        let _: () = msg_send![native, orderOut: std::ptr::null_mut::<AnyObject>()];
+        let _: () =
+            msg_send![native.0 as *mut AnyObject, orderOut: std::ptr::null_mut::<AnyObject>()];
     }
     true
 }
 
-/// Bring the window back and make it key.
-pub fn show(window: &Window) -> bool {
-    let native = ns_window(window);
-    if native.is_null() {
+/// Order the window back in. Call outside any GPUI borrow.
+pub fn show_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
         return false;
     }
     unsafe {
-        let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+        let _: () = msg_send![
+            native.0 as *mut AnyObject,
+            makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()
+        ];
+    }
+    true
+}
+
+/// Order front without taking key focus - used before the app itself is
+/// activated, to avoid an activation round-trip.
+pub fn order_front_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        let _: () = msg_send![
+            native.0 as *mut AnyObject,
+            orderFront: std::ptr::null_mut::<AnyObject>()
+        ];
     }
     true
 }
@@ -109,6 +162,16 @@ pub fn set_accessory_policy() -> bool {
         let ok: bool = msg_send![app, setActivationPolicy: 1isize];
         ok
     }
+}
+
+/// Convenience for call sites that hold a `&Window` outside a borrow.
+pub fn hide(window: &Window) -> bool {
+    hide_raw(native_handle(window))
+}
+
+/// Convenience for call sites that hold a `&Window` outside a borrow.
+pub fn show(window: &Window) -> bool {
+    show_raw(native_handle(window))
 }
 
 /// Whether the window is currently ordered in (visible on screen).
