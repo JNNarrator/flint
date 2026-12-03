@@ -10,6 +10,9 @@ dirs = "6"
 [target.'cfg(not(windows))'.dependencies]
 dirs = "6"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dependencies]
 flint-core.workspace = true
 rustc-hash.workspace = true

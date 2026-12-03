@@ -288,6 +288,22 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
 
 #[cfg(feature = "gui")]
 fn cmd_gui() -> Result<()> {
+    // A launcher must exist exactly once: two processes would fight over the
+    // global hotkey and each hold a full copy of the index. If an instance is
+    // already running, ask it to show itself and exit quietly - that is what
+    // "open the app again" should mean.
+    let data_dir = platform::data_dir();
+    let _guard = match platform::instance::acquire(&data_dir) {
+        Ok(guard) => guard,
+        Err(_) => {
+            match platform::instance::notify_existing(&data_dir) {
+                Ok(()) => eprintln!("Flint is already running; asked it to show its window"),
+                Err(error) => eprintln!("Flint is already running (could not signal it: {error})"),
+            }
+            return Ok(());
+        }
+    };
+
     let config_path = platform::config_path();
     let (config, error) = flint_config::Config::load_or_default(&config_path);
     if let Some(error) = error {

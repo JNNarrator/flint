@@ -821,6 +821,28 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
             .expect("failed to open launcher window");
         cx.activate(true);
 
+        // "Show me" requests from a second launch arrive on this channel.
+        let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+        if let Err(error) =
+            flint_platform::instance::serve(&flint_platform::data_dir(), move || {
+                let _ = show_tx.send(());
+            })
+        {
+            tracing::warn!(target: "flint", %error, "could not listen for other launches");
+        }
+        let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
+
+        // "Show me" requests from a second launch arrive on this channel.
+        let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+        if let Err(error) =
+            flint_platform::instance::serve(&flint_platform::data_dir(), move || {
+                let _ = show_tx.send(());
+            })
+        {
+            tracing::warn!(target: "flint", %error, "could not listen for other launches");
+        }
+        let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
+
         // One controller loop does two jobs: drain the hotkey channel, and
         // apply pending show/hide requests.
         //
@@ -837,14 +859,28 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                         .timer(std::time::Duration::from_millis(16))
                         .await;
 
-                    if hotkeys
-                        .as_ref()
-                        .is_some_and(|hotkeys| hotkeys.poll_pressed())
+                    // A second launch asks the running instance to come
+                    // forward, exactly like the hotkey does.
+                    let external_show = show_rx
+                        .lock()
+                        .map(|rx| rx.try_iter().count() > 0)
+                        .unwrap_or(false);
+
+                    if external_show
+                        || hotkeys
+                            .as_ref()
+                            .is_some_and(|hotkeys| hotkeys.poll_pressed())
                     {
+                        // A launch-triggered show needs a longer guard than a
+                        // hotkey: the second process exits moments later, and
+                        // the focus hand-off that follows would otherwise be
+                        // read as "the user clicked away" and hide the window
+                        // we were just asked to show.
+                        let guard = if external_show { 1200 } else { 400 };
                         let _ = window_handle.update(cx, |view, _window, _cx| {
                             view.pending_show = true;
                             view.suppress_hide_until = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(400),
+                                std::time::Instant::now() + std::time::Duration::from_millis(guard),
                             );
                         });
                     }

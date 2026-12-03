@@ -4,6 +4,8 @@
 //! this crate. The rule from the architecture doc: the core never touches an OS
 //! API directly, and this crate never knows about UI.
 
+pub mod instance;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
