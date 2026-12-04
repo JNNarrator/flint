@@ -38,6 +38,12 @@ pub struct WindowSpec {
     pub view: View,
     /// Palette to draw with, resolved by the caller from the user's preference.
     pub appearance: crate::theme::Appearance,
+    /// Set to false when the window goes away.
+    ///
+    /// The launcher keeps a handle to every detached window so the strip can
+    /// list them. Without a flag it would keep offering windows that no longer
+    /// exist, because GPUI gives no "this handle is dead" query.
+    pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct PluginWindowView {
@@ -59,6 +65,8 @@ pub struct PluginWindowView {
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
+    /// Flipped off in `Drop`, which is what tells the launcher to forget it.
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PluginWindowView {
@@ -71,6 +79,7 @@ impl PluginWindowView {
             input,
             view,
             appearance,
+            alive,
         } = spec;
         let _ = appearance;
         let (tx, request_rx) = std::sync::mpsc::channel::<String>();
@@ -115,6 +124,7 @@ impl PluginWindowView {
             tx,
             rx,
             close_requested: false,
+            alive,
         };
         view.start_timers(cx);
         view
@@ -200,6 +210,8 @@ impl PluginWindowView {
 
 impl Drop for PluginWindowView {
     fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // The window is going away: let the plugin release its per-window state.
         self.engine.close_window(&self.source, self.window);
     }
@@ -299,7 +311,11 @@ impl Render for PluginWindowView {
 }
 
 /// Open a detached plugin window.
-pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) -> anyhow::Result<()> {
+pub fn open(
+    cx: &mut App,
+    engine: Arc<Engine>,
+    spec: WindowSpec,
+) -> anyhow::Result<gpui::AnyWindowHandle> {
     let bounds = gpui::Bounds::centered(None, gpui::size(px(WINDOW_WIDTH), px(360.0)), cx);
     let spec_for_view = spec.clone();
     cx.open_window(
@@ -328,6 +344,6 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) -> anyhow::Resu
             view
         },
     )
-    .map(|_| ())
+    .map(gpui::AnyWindowHandle::from)
     .map_err(|error| anyhow::anyhow!("{error:?}"))
 }

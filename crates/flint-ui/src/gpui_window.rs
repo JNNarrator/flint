@@ -135,12 +135,36 @@ pub struct LauncherView {
     next_detached_id: u64,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
+    /// Plugin windows that live in their own OS window.
+    ///
+    /// They are not pages: their content is not rendered here, and the strip
+    /// only needs enough to list and focus them.
+    detached: Vec<DetachedWindow>,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
     /// every one is a round trip to another process. Replaced rather than
     /// queued: only the newest text matters.
     pending_page_event: Option<(std::time::Instant, PageEventRequest)>,
+}
+
+/// A plugin window that lives on its own.
+struct DetachedWindow {
+    title: String,
+    /// Flipped off by the window itself when it goes away.
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: gpui::AnyWindowHandle,
+}
+
+/// One entry in the window strip.
+///
+/// Pages and detached windows sit in the same row because to the user they are
+/// the same thing - "something I opened" - even though only one of them lives
+/// inside this window.
+#[derive(Debug, Clone)]
+enum StripEntry {
+    Page { title: String },
+    Detached { title: String },
 }
 
 /// One event on its way to a plugin.
@@ -212,6 +236,7 @@ impl LauncherView {
             plugin_window_mode: settings.plugin_windows,
             next_detached_id: 1000,
             notice_until: None,
+            detached: Vec::new(),
             pending_page_event: None,
         };
 
@@ -664,7 +689,12 @@ impl Render for LauncherView {
                 .overflow_hidden()
                 .child(input)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(page_strip(&self.state, theme))
+                .child(page_strip(
+                    &self.strip_entries(),
+                    self.state.active_strip_slot(),
+                    theme,
+                    cx,
+                ))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
                 .child({
@@ -712,7 +742,12 @@ impl Render for LauncherView {
                 .overflow_hidden()
                 .child(input)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(page_strip(&self.state, theme))
+                .child(page_strip(
+                    &self.strip_entries(),
+                    self.state.active_strip_slot(),
+                    theme,
+                    cx,
+                ))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(page_input_row(&input_label, &text, caret_on, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
@@ -759,9 +794,11 @@ impl Render for LauncherView {
 
         // Only when something is open: an empty strip would be a permanent
         // band of nothing under the search box.
-        if !self.state.strip_pages().is_empty() {
+        let entries = self.strip_entries();
+        let active_slot = self.state.active_strip_slot();
+        if !entries.is_empty() {
             list_column = list_column
-                .child(page_strip(&self.state, theme))
+                .child(page_strip(&entries, active_slot, theme, cx))
                 .child(div().h(px(1.0)).bg(color(theme.separator)));
         }
 
@@ -818,13 +855,14 @@ impl Render for LauncherView {
 ///
 /// Deliberately thin: it is orientation, not content. Only the pages other than
 /// home appear, because home is where you already are.
-fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
-    let active_slot = state.active_strip_slot();
+fn page_strip(
+    entries: &[StripEntry],
+    active_slot: Option<usize>,
+    theme: Theme,
+    cx: &mut Context<LauncherView>,
+) -> impl IntoElement {
     let mut strip = div()
         .flex()
-        // Bottom-aligned with a little padding: the tab underline then sits a
-        // few pixels above the hairline instead of merging into it, which is
-        // what made the strip look like it was bleeding into the list.
         .items_end()
         .gap(px(18.0))
         .h(px(PAGE_STRIP_HEIGHT))
@@ -832,25 +870,45 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
         .px(px(INPUT_PADDING_X))
         .overflow_hidden();
 
-    for (slot, page) in state.strip_pages().iter().enumerate() {
+    for (slot, entry) in entries.iter().enumerate() {
         let active = active_slot == Some(slot);
+        let title = match entry {
+            StripEntry::Page { title } | StripEntry::Detached { title } => title.clone(),
+        };
+        // A detached window is not "here" even when it is the one you are
+        // looking at, so it never takes the active underline - but it is
+        // still clickable.
+        let detached = matches!(entry, StripEntry::Detached { .. });
 
-        // A tab, not a button. A filled chip in the accent colour reads as a
-        // call to action, which is wrong for something you switch between.
-        // The underline is the smallest mark that still says "you are here".
-        let mut tab = div().flex().flex_col().items_center().gap(px(2.0)).child(
-            div()
-                .text_size(px(11.5))
-                // Brighter than a section header on purpose: an inactive tab
-                // and the "最近" header below it are otherwise the same grey,
-                // and the strip reads as two stacked headers.
-                .text_color(color(if active {
-                    theme.item_text
-                } else {
-                    theme.item_subtitle
-                }))
-                .child(SharedString::from(page.title.clone())),
-        );
+        let mut tab = div()
+            .id(("strip", slot))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                    if view.activate_strip_slot(slot, cx) {
+                        view.refresh_idle();
+                        view.sync_window_size(window);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(color(if active {
+                        theme.item_text
+                    } else if detached {
+                        theme.item_subtitle
+                    } else {
+                        theme.item_subtitle
+                    }))
+                    .child(SharedString::from(title)),
+            );
         if active {
             tab = tab.child(
                 div()
@@ -1197,6 +1255,48 @@ impl LauncherView {
         self.save_pages();
     }
 
+    /// Every strip entry, in display order: attached pages, then detached
+    /// windows.
+    fn strip_entries(&self) -> Vec<StripEntry> {
+        let mut entries: Vec<StripEntry> = self
+            .state
+            .strip_pages()
+            .iter()
+            .map(|page| StripEntry::Page {
+                title: page.title.clone(),
+            })
+            .collect();
+        entries.extend(self.detached.iter().map(|window| StripEntry::Detached {
+            title: window.title.clone(),
+        }));
+        entries
+    }
+
+    /// Switch to a strip slot, whichever kind of window it holds.
+    fn activate_strip_slot(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
+        let pages = self.state.strip_pages().len();
+        if slot < pages {
+            // +1: the strip excludes home, which is always index 0.
+            return self.state.activate_page(slot + 1);
+        }
+        let Some(window) = self.detached.get(slot - pages) else {
+            return false;
+        };
+        // Focusing a window is a window operation, not a page one: the launcher
+        // does not own its content.
+        let handle = window.handle;
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        true
+    }
+
+    /// Forget detached windows that have closed.
+    fn prune_detached(&mut self) -> bool {
+        let before = self.detached.len();
+        self.detached
+            .retain(|window| window.alive.load(std::sync::atomic::Ordering::Relaxed));
+        self.detached.len() != before
+    }
+
     /// Ask the item's plugin for a window and open it as a page.
     ///
     /// A plugin that does not answer gets a log line, not an empty window:
@@ -1220,6 +1320,8 @@ impl LauncherView {
         if self.plugin_window_mode == flint_config::PluginWindowMode::Detached {
             let window_id = self.next_detached_id;
             self.next_detached_id += 1;
+            let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let title = request.title.clone();
             let opened = crate::plugin_window::open(
                 cx,
                 self.engine.clone(),
@@ -1231,10 +1333,23 @@ impl LauncherView {
                     input: request.input,
                     view: request.view,
                     appearance: self.state.appearance,
+                    alive: alive.clone(),
                 },
             );
-            if let Err(error) = opened {
-                tracing::warn!(target: "flint", %error, "could not open a plugin window");
+            match opened {
+                Ok(handle) => {
+                    // Listed in the same strip as pages: to the user it is one
+                    // more thing they opened.
+                    self.detached.push(DetachedWindow {
+                        title,
+                        alive,
+                        handle,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(target: "flint", %error, "could not open a plugin window");
+                    self.notify("插件窗口打不开，看日志");
+                }
             }
             return;
         }
@@ -1665,7 +1780,7 @@ impl LauncherView {
             && keystroke.key.len() == 1
             && let Some(digit) = keystroke.key.chars().next().and_then(|c| c.to_digit(10))
             && digit > 0
-            && self.state.activate_page(digit as usize)
+            && self.activate_strip_slot(digit as usize - 1, cx)
         {
             self.sync_window_size(window);
             cx.notify();
@@ -2222,6 +2337,16 @@ pub fn run(
                             }
                         });
                     }
+
+                    // Forget windows that have closed since the last tick.
+                    let pruned = window_handle
+                        .update(cx, |view, _window, cx| {
+                            if view.prune_detached() {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    let _ = pruned;
 
                     // Let a notice expire on its own.
                     let expired = window_handle
