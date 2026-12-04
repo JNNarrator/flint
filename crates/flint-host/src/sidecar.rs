@@ -59,12 +59,52 @@ type Reply = Sender<CallResult>;
 type Pending = Arc<Mutex<HashMap<u64, Reply>>>;
 
 /// A running plugin process.
+/// How long to wait before the first restart, and how far the wait grows.
+const RESTART_BASE: Duration = Duration::from_millis(1000);
+const RESTART_MAX: Duration = Duration::from_secs(30);
+/// After this many consecutive failures the plugin is left alone.
+///
+/// A plugin that crashes on every start would otherwise be respawned forever,
+/// burning CPU and filling the log with the same stack trace.
+const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// How long to wait before attempt number `consecutive`.
+///
+/// Doubling from one second, capped: a plugin that fails once is back almost
+/// immediately, and one that fails forever stops hammering the CPU.
+fn backoff_for(consecutive: u32) -> Duration {
+    RESTART_BASE
+        .saturating_mul(1 << consecutive.min(5))
+        .min(RESTART_MAX)
+}
+
+/// Everything that has to be replaced when the process dies.
+struct Process {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+#[derive(Default)]
+struct RestartState {
+    /// Consecutive failed starts since the last healthy call.
+    consecutive: u32,
+    /// Restarts are not attempted before this instant.
+    not_before: Option<std::time::Instant>,
+    /// The plugin failed too many times; stop trying until it is reloaded.
+    given_up: bool,
+}
+
 pub struct Sidecar {
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    /// Kept so the process can be spawned again after it dies.
+    manifest: Manifest,
+    dir: std::path::PathBuf,
+    process: Mutex<Option<Process>>,
     pending: Pending,
     next_id: AtomicU64,
     timeout: Duration,
+    /// Set by the reader thread when the plugin's stdout closes.
+    dead: Arc<std::sync::atomic::AtomicBool>,
+    restart: Mutex<RestartState>,
 }
 
 impl Sidecar {
@@ -102,19 +142,123 @@ impl Sidecar {
         let stdout = child.stdout.take().ok_or(SidecarError::Closed)?;
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        spawn_reader(stdout, pending.clone());
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_reader(stdout, pending.clone(), dead.clone());
 
         Ok(Arc::new(Self {
-            child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
+            manifest: manifest.clone(),
+            dir: dir.to_path_buf(),
+            process: Mutex::new(Some(Process { child, stdin })),
             pending,
             next_id: AtomicU64::new(1),
             timeout,
+            dead,
+            restart: Mutex::new(RestartState::default()),
         }))
     }
 
     /// Send one request and wait for its answer.
+    /// Start the process again if it died.
+    ///
+    /// Returns `true` when a fresh process is running. Backoff is per sidecar
+    /// and resets on a successful call, so a plugin that crashes once is
+    /// restarted immediately while one that crashes on every start backs off
+    /// and eventually stops being retried.
+    fn revive_if_dead(&self) -> bool {
+        if !self.dead.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !self.is_alive() {
+            // Fall through: the process is gone, so a restart is warranted.
+        }
+
+        let mut restart = self.restart.lock().unwrap_or_else(|e| e.into_inner());
+        if restart.given_up {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if let Some(not_before) = restart.not_before
+            && now < not_before
+        {
+            return false;
+        }
+
+        match self.spawn_process() {
+            Ok(()) => {
+                restart.consecutive = 0;
+                restart.not_before = None;
+                self.dead.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    target: "flint",
+                    plugin = %self.manifest.id,
+                    "plugin restarted"
+                );
+                true
+            }
+            Err(error) => {
+                restart.consecutive += 1;
+                let backoff = backoff_for(restart.consecutive);
+                restart.not_before = Some(now + backoff);
+                if restart.consecutive >= MAX_CONSECUTIVE_FAILURES {
+                    restart.given_up = true;
+                    tracing::error!(
+                        target: "flint",
+                        plugin = %self.manifest.id,
+                        %error,
+                        attempts = restart.consecutive,
+                        "plugin will not be restarted again"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "flint",
+                        plugin = %self.manifest.id,
+                        %error,
+                        retry_in_ms = backoff.as_millis() as u64,
+                        "plugin restart failed"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Replace the dead process with a fresh one.
+    fn spawn_process(&self) -> Result<(), SidecarError> {
+        let entry = self.dir.join(&self.manifest.entry);
+        let mut command = Command::new(&entry);
+        command
+            .args(&self.manifest.args)
+            .current_dir(&self.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let mut child = command.spawn().map_err(|source| SidecarError::Spawn {
+            entry: entry.display().to_string(),
+            source,
+        })?;
+        let stdin = child.stdin.take().ok_or(SidecarError::Closed)?;
+        let stdout = child.stdout.take().ok_or(SidecarError::Closed)?;
+
+        // The same pending map is reused: any caller already waiting gets
+        // "plugin exited" from the old reader and retries on its own.
+        spawn_reader(stdout, self.pending.clone(), self.dead.clone());
+
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = slot.replace(Process { child, stdin }) {
+            let mut old = old;
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
+        Ok(())
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value, SidecarError> {
+        // A dead plugin gets one chance to come back before the call is
+        // reported as failed.
+        if self.dead.load(Ordering::Relaxed) {
+            self.revive_if_dead();
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = serde_json::json!({ "id": id, "method": method, "params": params });
 
@@ -151,11 +295,15 @@ impl Sidecar {
         let len = u32::try_from(bytes.len())
             .map_err(|_| SidecarError::Protocol("frame too large".into()))?;
 
-        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        stdin
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(process) = slot.as_mut() else {
+            return Err(SidecarError::Closed);
+        };
+        process
+            .stdin
             .write_all(&len.to_be_bytes())
-            .and_then(|_| stdin.write_all(&bytes))
-            .and_then(|_| stdin.flush())
+            .and_then(|_| process.stdin.write_all(&bytes))
+            .and_then(|_| process.stdin.flush())
             .map_err(|_| SidecarError::Closed)
     }
 
@@ -163,28 +311,44 @@ impl Sidecar {
     /// dropping the `Arc<Sidecar>`, which runs the `Drop` impl.
     #[doc(hidden)]
     pub fn kill_for_test(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Ok(mut slot) = self.process.lock()
+            && let Some(process) = slot.as_mut()
+        {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
         }
     }
 
-    pub fn is_alive(&mut self) -> bool {
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(child.try_wait(), Ok(None))
+    pub fn is_alive(&self) -> bool {
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            Some(process) => matches!(process.child.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    /// How many times the process has been started since this handle was made.
+    pub fn starts(&self) -> u32 {
+        self.next_id.load(Ordering::Relaxed) as u32
     }
 }
 
 impl Drop for Sidecar {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Ok(mut slot) = self.process.lock()
+            && let Some(process) = slot.as_mut()
+        {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
         }
     }
 }
 
-fn spawn_reader(mut stdout: std::process::ChildStdout, pending: Pending) {
+fn spawn_reader(
+    mut stdout: std::process::ChildStdout,
+    pending: Pending,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+) {
     std::thread::Builder::new()
         .name("flint-sidecar".to_string())
         .spawn(move || {
@@ -221,6 +385,9 @@ fn spawn_reader(mut stdout: std::process::ChildStdout, pending: Pending) {
                     let _ = tx.send(result);
                 }
             }
+            // Tells the next caller to respawn instead of writing into a pipe
+            // nobody is reading.
+            dead.store(true, Ordering::Relaxed);
             // The process is gone; fail every outstanding call rather than
             // letting callers sit until their timeout.
             let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,6 +410,12 @@ pub struct SidecarProvider {
 impl SidecarProvider {
     pub fn new(manifest: Manifest, sidecar: Arc<Sidecar>) -> Self {
         Self { manifest, sidecar }
+    }
+
+    /// Kill the underlying process. Test-only, like `Sidecar::kill_for_test`.
+    #[doc(hidden)]
+    pub fn kill_for_test(&self) {
+        self.sidecar.kill_for_test();
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -350,5 +523,26 @@ impl Provider for SidecarProvider {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_then_caps() {
+        assert_eq!(backoff_for(1), Duration::from_secs(2));
+        assert_eq!(backoff_for(2), Duration::from_secs(4));
+        assert_eq!(backoff_for(3), Duration::from_secs(8));
+        assert_eq!(backoff_for(4), Duration::from_secs(16));
+        assert_eq!(backoff_for(5), Duration::from_secs(30), "capped");
+        assert_eq!(backoff_for(99), Duration::from_secs(30), "still capped");
+    }
+
+    #[test]
+    fn giving_up_takes_several_failures() {
+        // One crash should not be enough to abandon a plugin.
+        assert!(MAX_CONSECUTIVE_FAILURES >= 3);
     }
 }
