@@ -52,6 +52,21 @@ impl PageBody {
         Self::all().iter().copied().find(|body| body.key() == key)
     }
 
+    /// How long this page's state lives.
+    ///
+    /// Default is `Session`: a page keeps its content while the launcher runs
+    /// and forgets it on quit. Persisting across restarts is opt-in because a
+    /// resumed "confirm uninstall" page with yesterday's ticks would be worse
+    /// than an empty one.
+    pub fn retention(&self) -> PageRetention {
+        match self {
+            // The search box always starts empty.
+            PageBody::Home => PageRetention::Session,
+            // Built-in settings: worth resuming, and harmless as a tab.
+            PageBody::Settings => PageRetention::Persistent,
+        }
+    }
+
     /// Deterministic item id, so selection survives a rebuild of the list.
     pub fn item_id(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -59,6 +74,17 @@ impl PageBody {
         self.key().hash(&mut hasher);
         hasher.finish()
     }
+}
+
+/// How long a page's state survives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageRetention {
+    /// Lives as long as the process. Default.
+    Session,
+    /// Written to disk and restored on the next launch.
+    Persistent,
+    /// Dropped as soon as the page loses focus.
+    Ephemeral,
 }
 
 /// Per-page state that must survive switching away and back.
@@ -82,6 +108,18 @@ impl Page {
     pub fn title(&self) -> &'static str {
         self.body.title()
     }
+}
+
+/// One page as written to `pages.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedPage {
+    pub body: PageBody,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub selection: usize,
+    #[serde(default)]
+    pub scroll: usize,
 }
 
 /// The open pages, with the active one selected.
@@ -215,6 +253,70 @@ impl PageStack {
         let index = self.active;
         self.close(index)
     }
+
+    /// Pages that should be written to disk.
+    pub fn saved_pages(&self) -> Vec<SavedPage> {
+        self.pages
+            .iter()
+            .filter(|page| page.body.retention() == PageRetention::Persistent)
+            .map(|page| SavedPage {
+                body: page.body,
+                input: truncate(&page.state.input, MAX_SAVED_INPUT),
+                selection: page.state.selection,
+                scroll: page.state.scroll,
+            })
+            .collect()
+    }
+
+    /// Rebuild the stack from disk.
+    ///
+    /// Restored pages are **not** activated: the launcher always opens on its
+    /// search box, with yesterday's work waiting in the strip. Opening straight
+    /// into whatever was on screen when the app quit would be surprising every
+    /// single launch.
+    pub fn restore(&mut self, saved: Vec<SavedPage>) {
+        for entry in saved {
+            if entry.body == PageBody::Home || entry.body.retention() != PageRetention::Persistent {
+                continue;
+            }
+            if self.is_full() {
+                break;
+            }
+            if self.pages.iter().any(|page| page.body == entry.body) {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.pages.push(Page {
+                id,
+                body: entry.body,
+                state: PageState {
+                    input: entry.input,
+                    selection: entry.selection,
+                    scroll: entry.scroll,
+                },
+            });
+        }
+        self.active = 0;
+    }
+}
+
+/// Cap on a single page's saved input.
+///
+/// A plugin could otherwise write megabytes into the config directory one
+/// keystroke at a time.
+pub const MAX_SAVED_INPUT: usize = 64 * 1024;
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    // Cut on a character boundary so the saved file stays valid UTF-8.
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

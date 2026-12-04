@@ -102,6 +102,8 @@ pub struct LauncherView {
     autostart: flint_platform::autostart::AutostartState,
     /// Recently opened pages, shown when the query is empty.
     recents: crate::recents::Recents,
+    /// Where open pages are saved.
+    pages_path: std::path::PathBuf,
 }
 
 impl LauncherView {
@@ -144,7 +146,12 @@ impl LauncherView {
             pending_show: false,
             autostart: flint_platform::autostart::AutostartState::Disabled,
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
+            pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
         };
+
+        // Pages left open last time come back as tabs, with home active.
+        let snapshot = crate::page_store::load(&view.pages_path);
+        view.state.pages.restore(snapshot.pages);
 
         // The idle list is the first thing a user sees, so it has to be built
         // before the first render rather than waiting for a keystroke.
@@ -231,7 +238,8 @@ impl LauncherView {
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
-            PAGE_STRIP_HEIGHT
+            // The strip and its hairline.
+            PAGE_STRIP_HEIGHT + 1.0
         };
         INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
     }
@@ -257,7 +265,8 @@ impl LauncherView {
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
-            PAGE_STRIP_HEIGHT
+            // The strip and its hairline.
+            PAGE_STRIP_HEIGHT + 1.0
         };
         let recents_header = if self.showing_recents() { 26.0 } else { 0.0 };
         INPUT_HEIGHT + 1.0 + strip + scope + body + recents_header + FOOTER_HEIGHT
@@ -425,6 +434,7 @@ impl Render for LauncherView {
                 .child(input)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(page_strip(&self.state, theme))
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
                 .child(footer(
                     theme,
@@ -466,7 +476,9 @@ impl Render for LauncherView {
         // Only when something is open: an empty strip would be a permanent
         // band of nothing under the search box.
         if !self.state.strip_pages().is_empty() {
-            list_column = list_column.child(page_strip(&self.state, theme));
+            list_column = list_column
+                .child(page_strip(&self.state, theme))
+                .child(div().h(px(1.0)).bg(color(theme.separator)));
         }
         if let Some(scope_row) = scope_row {
             list_column = list_column.child(scope_row);
@@ -537,10 +549,13 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
         let mut tab = div().flex().flex_col().items_center().gap(px(2.0)).child(
             div()
                 .text_size(px(11.5))
+                // Brighter than a section header on purpose: an inactive tab
+                // and the "最近" header below it are otherwise the same grey,
+                // and the strip reads as two stacked headers.
                 .text_color(color(if active {
                     theme.item_text
                 } else {
-                    theme.hint_text
+                    theme.item_subtitle
                 }))
                 .child(SharedString::from(page.title().to_string())),
         );
@@ -727,6 +742,16 @@ impl LauncherView {
         if body == crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
         }
+        self.save_pages();
+    }
+
+    /// Write the persistent pages.
+    ///
+    /// Called on every structural change and on hide, so the file is never more
+    /// than one interaction out of date. A crash costs at most the keystrokes
+    /// since the last page switch.
+    fn save_pages(&self) {
+        crate::page_store::save(&self.pages_path, &self.state.pages);
     }
 
     /// The idle list: recent pages as ordinary result rows, so selection,
@@ -947,6 +972,7 @@ impl LauncherView {
             }
             Some(Action::ClosePage) => {
                 if self.state.close_active_page() {
+                    self.save_pages();
                     self.refresh_idle();
                     self.sync_window_size(window);
                 }
@@ -1257,6 +1283,10 @@ pub fn run(
                                 // query all survive. Only ⌘W throws anything
                                 // away.
                                 //
+                                // Persist before hiding: leaving is the most
+                                // likely moment for the process to end, and the
+                                // page state is what the user would miss.
+                                view.save_pages();
                                 // Defer the hide: it fires delegate callbacks
                                 // that re-enter the app state, and we are
                                 // inside an observer right now.
