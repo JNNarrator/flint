@@ -240,6 +240,25 @@ impl LauncherView {
         }
     }
 
+    /// Height of the result area, section header included.
+    ///
+    /// Both the renderer and the window sizing go through here. Computing it
+    /// twice is what clipped the last row: the renderer sized the list for its
+    /// rows only, while the window had already reserved space for the header.
+    fn list_body_height(&self) -> f32 {
+        let rows = self.state.visible().len().min(WINDOW_ROWS);
+        let rows_height = if rows == 0 {
+            IDLE_BODY_HEIGHT
+        } else {
+            rows as f32 * ROW_HEIGHT
+        };
+        if self.showing_recents() {
+            rows_height + SECTION_HEADER_HEIGHT
+        } else {
+            rows_height
+        }
+    }
+
     /// Settings page height: input, separator, one row per setting, footer.
     fn settings_height(&self, rows: usize) -> f32 {
         let strip = if self.state.strip_pages().is_empty() {
@@ -258,12 +277,7 @@ impl LauncherView {
         if self.state.active_body() == crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
         }
-        let rows = self.state.visible().len().min(WINDOW_ROWS);
-        let body = if rows == 0 {
-            IDLE_BODY_HEIGHT
-        } else {
-            rows as f32 * ROW_HEIGHT
-        };
+        let body = self.list_body_height();
         let scope = if self.scope.is_some() {
             SCOPE_ROW_HEIGHT
         } else {
@@ -275,12 +289,7 @@ impl LauncherView {
             // The strip and its hairline.
             PAGE_STRIP_HEIGHT + 1.0
         };
-        let recents_header = if self.showing_recents() {
-            SECTION_HEADER_HEIGHT
-        } else {
-            0.0
-        };
-        INPUT_HEIGHT + 1.0 + strip + scope + body + recents_header + FOOTER_HEIGHT
+        INPUT_HEIGHT + 1.0 + strip + scope + body + FOOTER_HEIGHT
     }
 }
 
@@ -381,11 +390,7 @@ impl Render for LauncherView {
             );
 
         let rows = self.state.visible().len().min(WINDOW_ROWS);
-        let body = if rows == 0 {
-            IDLE_BODY_HEIGHT
-        } else {
-            rows as f32 * ROW_HEIGHT
-        };
+        let body = self.list_body_height();
         let mut list = div().flex().flex_col().h(px(body));
         let visible = self.state.visible().to_vec();
 
