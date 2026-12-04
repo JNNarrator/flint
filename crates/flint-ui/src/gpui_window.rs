@@ -36,7 +36,7 @@ const ICON_SIZE: f32 = 26.0;
 const DETAIL_WIDTH: f32 = 360.0;
 const SCOPE_ROW_HEIGHT: f32 = 24.0;
 /// As thin as the 11px label allows while still being comfortably clickable.
-const PAGE_STRIP_HEIGHT: f32 = 22.0;
+const PAGE_STRIP_HEIGHT: f32 = 26.0;
 /// Autostart, appearance, glass.
 const SETTINGS_ROWS: usize = 3;
 
@@ -499,38 +499,37 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
     let mut strip = div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(18.0))
         .h(px(PAGE_STRIP_HEIGHT))
         .px(px(INPUT_PADDING_X))
         .overflow_hidden();
 
     for (slot, page) in state.strip_pages().iter().enumerate() {
         let active = active_slot == Some(slot);
-        strip = strip.child(
+
+        // A tab, not a button. A filled chip in the accent colour reads as a
+        // call to action, which is wrong for something you switch between.
+        // The underline is the smallest mark that still says "you are here".
+        let mut tab = div().flex().flex_col().items_center().gap(px(2.0)).child(
             div()
-                .flex()
-                .items_center()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                // Every chip has a surface, not just the active one: without it
-                // an inactive chip reads as a group header.
-                .bg(color(if active {
-                    theme.item_selected_bg
+                .text_size(px(11.5))
+                .text_color(color(if active {
+                    theme.item_text
                 } else {
-                    theme.separator
+                    theme.hint_text
                 }))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(if active {
-                            theme.accent
-                        } else {
-                            theme.hint_text
-                        }))
-                        .child(SharedString::from(page.title().to_string())),
-                ),
+                .child(SharedString::from(page.title().to_string())),
         );
+        if active {
+            tab = tab.child(
+                div()
+                    .h(px(2.0))
+                    .w_full()
+                    .rounded(px(1.0))
+                    .bg(color(theme.accent)),
+            );
+        }
+        strip = strip.child(tab);
     }
     strip
 }
@@ -755,12 +754,17 @@ impl LauncherView {
         cx.notify();
     }
 
+    /// Keys the settings page interprets itself.
+    ///
+    /// Everything else falls through to the normal keymap: swallowing every key
+    /// here would make ⌘W, ⌘Q and ⌘1..9 stop working the moment settings is
+    /// open, which is exactly what happened before.
     fn on_settings_key(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let rows = self.settings_rows().len();
         match keystroke.key.as_str() {
             "up" => self.state.move_settings_selection(-1, rows),
@@ -769,21 +773,27 @@ impl LauncherView {
                 let selected = self.state.settings_selection();
                 self.activate_setting(selected, cx);
             }
-            "escape" => {
-                // First escape closes settings; a second one dismisses.
-                self.state.escape();
+            // Plain keys are not text on the settings page: there is nothing to
+            // type into. Modifier combinations are left for the keymap.
+            _ if keystroke.modifiers.platform
+                || keystroke.modifiers.control
+                || keystroke.modifiers.alt =>
+            {
+                return false;
             }
-            _ => return,
+            _ => return false,
         }
-        // The settings page can change the panel height.
         self.sync_window_size(window);
         cx.notify();
+        true
     }
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings is modal: typing must not reach the search box behind it.
-        if self.state.active_body() == crate::page::PageBody::Settings {
-            self.on_settings_key(keystroke, window, cx);
+        // Settings interprets a few keys itself; the rest still go through the
+        // keymap so ⌘W, ⌘Q and page switching keep working.
+        if self.state.active_body() == crate::page::PageBody::Settings
+            && self.on_settings_key(keystroke, window, cx)
+        {
             return;
         }
 
@@ -1147,10 +1157,14 @@ pub fn run(
                                 if !settled {
                                     return;
                                 }
-                                view.state.reset();
-                                // Defer: hiding fires delegate callbacks that
-                                // re-enter the app state, and we are inside an
-                                // observer right now.
+                                // Losing focus is a temporary leave, not a
+                                // discard: open pages, their input and the
+                                // query all survive. Only ⌘W throws anything
+                                // away.
+                                //
+                                // Defer the hide: it fires delegate callbacks
+                                // that re-enter the app state, and we are
+                                // inside an observer right now.
                                 view.pending_hide = true;
                             })
                             .detach();
