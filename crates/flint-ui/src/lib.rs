@@ -14,6 +14,8 @@ pub mod gpui_window;
 pub mod hotkey;
 #[cfg(feature = "gui")]
 pub mod icons;
+#[cfg(feature = "gui")]
+pub mod tray;
 
 /// Native show/hide. GPUI 0.2.2 lacks a hide API, so this is the one file that
 /// reaches past it. Kept separate so a future GPUI release makes it deletable.

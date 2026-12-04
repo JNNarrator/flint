@@ -755,6 +755,16 @@ pub fn run(
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
 
+        // The menu bar icon. Created on the main thread, before the window, so a
+        // failure is reported at startup rather than appearing as "no icon".
+        let tray = match crate::tray::Tray::new() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                tracing::warn!(target: "flint", %error, "tray icon unavailable");
+                None
+            }
+        };
+
         // Registered before the window so a failure is visible in the log rather
         // than presenting as "the hotkey just doesn't work".
         // A refused hotkey must not leave the launcher unreachable: the first
@@ -928,6 +938,30 @@ pub fn run(
                         .lock()
                         .map(|rx| rx.try_iter().count() > 0)
                         .unwrap_or(false);
+
+                    // Tray clicks go through the same path: "show me" is one
+                    // action however it was triggered.
+                    let mut tray_quit = false;
+                    if let Some(tray) = &tray {
+                        while let Some(action) = tray.poll() {
+                            match action {
+                                crate::tray::TrayAction::Show => {
+                                    let _ = window_handle.update(cx, |view, _window, _cx| {
+                                        view.pending_show = true;
+                                        view.suppress_hide_until = Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_millis(400),
+                                        );
+                                    });
+                                }
+                                crate::tray::TrayAction::Quit => tray_quit = true,
+                            }
+                        }
+                    }
+                    if tray_quit {
+                        let _ = cx.update(|cx| cx.quit());
+                        return;
+                    }
 
                     if external_show
                         || hotkeys

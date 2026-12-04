@@ -15,6 +15,7 @@ anyhow.workspace = true
 tracing.workspace = true
 gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 global-hotkey = { workspace = true, optional = true }
+tray-icon = { version = "0.24", optional = true }
 # Needed by both native-window modules: macOS reads the NSView, Windows reads
 # the HWND. It is the one cross-platform handle GPUI hands out.
 raw-window-handle = "0.6"
@@ -28,4 +29,4 @@ objc2 = "0.6"
 
 [features]
 default = []
-gui = ["dep:gpui", "dep:global-hotkey"]
+gui = ["dep:gpui", "dep:global-hotkey", "dep:tray-icon"]
