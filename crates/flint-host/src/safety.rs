@@ -191,7 +191,12 @@ mod tests {
 
     #[test]
     fn refuses_the_filesystem_root() {
-        let root = Path::new(std::path::MAIN_SEPARATOR_STR);
+        // The root of whichever filesystem this is. On Unix that is "/", on
+        // Windows "C:\" - deriving it beats hard-coding either, which is what
+        // made this test fail on Windows for two rounds.
+        let here = std::env::current_dir().expect("a working directory");
+        let root = here.ancestors().last().expect("a filesystem root");
+
         assert!(matches!(
             guard().check(root),
             Err(Refusal::FilesystemRoot(_))
