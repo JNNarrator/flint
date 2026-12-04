@@ -4,6 +4,7 @@
 //! `gpui_window` is the only file that knows a UI toolkit exists.
 
 pub mod page;
+pub mod recents;
 pub mod settings_provider;
 pub mod state;
 pub mod theme;

@@ -16,7 +16,10 @@ pub const MAX_PAGES: usize = 9;
 pub type PageId = u64;
 
 /// What a page renders.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialised by `key` rather than by variant order, so the recents file keeps
+/// working when a variant is added or reordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PageBody {
     /// The launcher's own search surface.
     Home,
@@ -30,6 +33,31 @@ impl PageBody {
             PageBody::Home => "首页",
             PageBody::Settings => "设置",
         }
+    }
+
+    /// Stable identifier used in the recents file and for item ids.
+    pub fn key(&self) -> &'static str {
+        match self {
+            PageBody::Home => "home",
+            PageBody::Settings => "settings",
+        }
+    }
+
+    /// Every page that can appear in recents.
+    pub fn all() -> &'static [PageBody] {
+        &[PageBody::Settings]
+    }
+
+    pub fn from_key(key: &str) -> Option<PageBody> {
+        Self::all().iter().copied().find(|body| body.key() == key)
+    }
+
+    /// Deterministic item id, so selection survives a rebuild of the list.
+    pub fn item_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.key().hash(&mut hasher);
+        hasher.finish()
     }
 }
 

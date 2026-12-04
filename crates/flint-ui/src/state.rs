@@ -179,7 +179,7 @@ impl LauncherState {
     }
 
     pub fn active_body(&self) -> crate::page::PageBody {
-        self.pages.active().body.clone()
+        self.pages.active().body
     }
 
     pub fn is_home(&self) -> bool {

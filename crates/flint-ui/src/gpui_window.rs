@@ -39,6 +39,15 @@ const SCOPE_ROW_HEIGHT: f32 = 24.0;
 const PAGE_STRIP_HEIGHT: f32 = 26.0;
 /// Autostart, appearance, glass.
 const SETTINGS_ROWS: usize = 3;
+/// Source id for the idle "recently opened" rows.
+const RECENTS_SOURCE: &str = "dev.flint.recents";
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 pub struct LauncherView {
     state: LauncherState,
@@ -91,6 +100,8 @@ pub struct LauncherView {
     /// and after a toggle, which are the only moments it can change while the
     /// launcher is on screen.
     autostart: flint_platform::autostart::AutostartState,
+    /// Recently opened pages, shown when the query is empty.
+    recents: crate::recents::Recents,
 }
 
 impl LauncherView {
@@ -116,7 +127,7 @@ impl LauncherView {
             "host ready"
         );
 
-        Self {
+        let mut view = Self {
             state: LauncherState::default(),
             engine,
             host,
@@ -132,12 +143,18 @@ impl LauncherView {
             pending_hide: false,
             pending_show: false,
             autostart: flint_platform::autostart::AutostartState::Disabled,
-        }
+            recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
+        };
+
+        // The idle list is the first thing a user sees, so it has to be built
+        // before the first render rather than waiting for a keystroke.
+        view.refresh_idle();
+        view
     }
 
     fn run_query(&mut self, cx: &mut Context<Self>) {
         let Some(query) = self.state.query() else {
-            self.state.results.clear();
+            self.refresh_idle();
             cx.notify();
             return;
         };
@@ -242,7 +259,8 @@ impl LauncherView {
         } else {
             PAGE_STRIP_HEIGHT
         };
-        INPUT_HEIGHT + 1.0 + strip + scope + body + FOOTER_HEIGHT
+        let recents_header = if self.showing_recents() { 26.0 } else { 0.0 };
+        INPUT_HEIGHT + 1.0 + strip + scope + body + recents_header + FOOTER_HEIGHT
     }
 }
 
@@ -316,6 +334,12 @@ impl Render for LauncherView {
         };
         let mut list = div().flex().flex_col().h(px(body));
         let visible = self.state.visible().to_vec();
+
+        // The idle list needs to say why it is showing pages rather than
+        // results. Without a label it reads as "these are your search results".
+        if self.showing_recents() {
+            list = list.child(section_header("最近".to_string(), theme));
+        }
         let scroll = self.state.scroll;
 
         if visible.is_empty() {
@@ -669,6 +693,65 @@ fn detail_pane(
 }
 
 impl LauncherView {
+    /// Is the list currently showing the idle recents rather than results?
+    fn showing_recents(&self) -> bool {
+        self.state.is_home() && self.state.input.trim().is_empty() && !self.state.results.is_empty()
+    }
+
+    /// Fill the list with recent pages, or empty it.
+    ///
+    /// Only on home: a page with an empty input shows its own content, not the
+    /// launcher's recents.
+    fn refresh_idle(&mut self) {
+        if self.state.is_home() && self.state.input.trim().is_empty() {
+            self.state.results = self.recent_items();
+            // One synthetic source, so no section header is drawn. Leaving the
+            // previous count in place rendered a "dev.flint.recents" header and
+            // squeezed the single row it was meant to introduce.
+            self.source_count = 1;
+        } else {
+            self.state.results.clear();
+            self.source_count = 0;
+        }
+        self.state.selected = 0;
+        self.state.scroll = 0;
+    }
+
+    /// Open a page and record it in recents.
+    ///
+    /// Every entry point goes through here - search, ⌘, and the idle list -
+    /// so "recently opened" means the same thing however the page was reached.
+    fn open_page(&mut self, body: crate::page::PageBody) {
+        self.state.open_page(body);
+        self.recents.record(body, now_ms());
+        if body == crate::page::PageBody::Settings {
+            self.autostart = flint_platform::autostart::state();
+        }
+    }
+
+    /// The idle list: recent pages as ordinary result rows, so selection,
+    /// Enter and the existing list renderer all work unchanged.
+    fn recent_items(&self) -> Vec<flint_protocol::LauncherItem> {
+        let now = now_ms();
+        self.recents
+            .list()
+            .iter()
+            .map(|entry| {
+                let mut item =
+                    flint_protocol::LauncherItem::new(entry.body.item_id(), entry.body.title())
+                        .subtitle(crate::recents::relative_time(entry.opened_ms, now))
+                        .source(RECENTS_SOURCE);
+                item.score = 0.0;
+                item.actions.push(flint_protocol::Action::primary(
+                    "open",
+                    "打开",
+                    flint_protocol::ActionKind::Open,
+                ));
+                item
+            })
+            .collect()
+    }
+
     /// Run an action against the selected row. `Open` falls back to the item's
     /// own primary action so a plugin can define what Enter means for it.
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
@@ -680,8 +763,19 @@ impl LauncherView {
         // grows an `OpenPage` action this branch becomes generic; today there
         // is exactly one such provider.
         if item.source.as_deref() == Some(crate::settings_provider::PLUGIN_ID) {
-            self.state.open_page(crate::page::PageBody::Settings);
-            self.autostart = flint_platform::autostart::state();
+            self.open_page(crate::page::PageBody::Settings);
+            return;
+        }
+
+        // The idle list is made of pages, not files.
+        if item.source.as_deref() == Some(RECENTS_SOURCE) {
+            if let Some(body) = crate::page::PageBody::all()
+                .iter()
+                .copied()
+                .find(|body| body.item_id() == item.id)
+            {
+                self.open_page(body);
+            }
             return;
         }
 
@@ -843,16 +937,17 @@ impl LauncherView {
                     self.pending_hide = true;
                     return;
                 }
+                // Returning home should show recents again, not a stale list.
+                self.refresh_idle();
                 self.sync_width(window);
             }
             Some(Action::OpenSettings) => {
-                self.state.open_page(crate::page::PageBody::Settings);
-                // Refresh once, here, rather than on every frame.
-                self.autostart = flint_platform::autostart::state();
+                self.open_page(crate::page::PageBody::Settings);
                 self.sync_window_size(window);
             }
             Some(Action::ClosePage) => {
                 if self.state.close_active_page() {
+                    self.refresh_idle();
                     self.sync_window_size(window);
                 }
             }
