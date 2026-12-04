@@ -875,11 +875,6 @@ fn page_strip(
         let title = match entry {
             StripEntry::Page { title } | StripEntry::Detached { title } => title.clone(),
         };
-        // A detached window is not "here" even when it is the one you are
-        // looking at, so it never takes the active underline - but it is
-        // still clickable.
-        let detached = matches!(entry, StripEntry::Detached { .. });
-
         let mut tab = div()
             .id(("strip", slot))
             .flex()
@@ -902,9 +897,10 @@ fn page_strip(
                     .text_size(px(11.5))
                     .text_color(color(if active {
                         theme.item_text
-                    } else if detached {
-                        theme.item_subtitle
                     } else {
+                        // A detached window is not "here" even when it is the
+                        // one you are looking at, so it never takes the active
+                        // underline - it is listed and clickable instead.
                         theme.item_subtitle
                     }))
                     .child(SharedString::from(title)),
