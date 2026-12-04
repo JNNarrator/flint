@@ -35,6 +35,8 @@ const IDLE_BODY_HEIGHT: f32 = 132.0;
 const ICON_SIZE: f32 = 26.0;
 const DETAIL_WIDTH: f32 = 360.0;
 const SCOPE_ROW_HEIGHT: f32 = 24.0;
+/// As thin as the 11px label allows while still being comfortably clickable.
+const PAGE_STRIP_HEIGHT: f32 = 22.0;
 /// Autostart, appearance, glass.
 const SETTINGS_ROWS: usize = 3;
 
@@ -103,6 +105,8 @@ impl LauncherView {
             Some(flint_platform::data_dir()),
         );
         host.registry().register(Arc::new(FilesPlugin::new(index)));
+        host.registry()
+            .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.discover();
         host.start_watcher();
         let engine = host.engine();
@@ -207,14 +211,19 @@ impl LauncherView {
 
     /// Settings page height: input, separator, one row per setting, footer.
     fn settings_height(&self, rows: usize) -> f32 {
-        INPUT_HEIGHT + 1.0 + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
+        let strip = if self.state.strip_pages().is_empty() {
+            0.0
+        } else {
+            PAGE_STRIP_HEIGHT
+        };
+        INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
     }
 
     /// The panel grows and shrinks with the result count instead of leaving a
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
         // Settings has a fixed row count; the result list does not.
-        if self.state.settings_open() {
+        if self.state.active_body() == crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
         }
         let rows = self.state.visible().len().min(WINDOW_ROWS);
@@ -228,7 +237,12 @@ impl LauncherView {
         } else {
             0.0
         };
-        INPUT_HEIGHT + 1.0 + scope + body + FOOTER_HEIGHT
+        let strip = if self.state.strip_pages().is_empty() {
+            0.0
+        } else {
+            PAGE_STRIP_HEIGHT
+        };
+        INPUT_HEIGHT + 1.0 + strip + scope + body + FOOTER_HEIGHT
     }
 }
 
@@ -273,13 +287,15 @@ impl Render for LauncherView {
                     } else {
                         theme.input_text
                     }))
-                    .child(SharedString::from(if self.state.settings_open() {
-                        "设置".to_string()
-                    } else if self.state.input.is_empty() {
-                        "搜索应用与文件…".to_string()
-                    } else {
-                        self.state.input.clone()
-                    })),
+                    .child(SharedString::from(
+                        if self.state.active_body() == crate::page::PageBody::Settings {
+                            "设置".to_string()
+                        } else if self.state.input.is_empty() {
+                            "搜索应用与文件…".to_string()
+                        } else {
+                            self.state.input.clone()
+                        },
+                    )),
             )
             .child(
                 div()
@@ -355,9 +371,9 @@ impl Render for LauncherView {
         // Settings replaces the list rather than floating over it: a modal over
         // the results would need its own focus rules, and there is nothing
         // behind it worth reading.
-        if self.state.settings_open() {
+        if self.state.active_body() == crate::page::PageBody::Settings {
             let rows = self.settings_rows();
-            let selected = self.state.settings.unwrap_or(0);
+            let selected = self.state.settings_selection();
 
             let mut body = div().flex().flex_col().py(px(6.0));
             for (index, (label, value)) in rows.iter().enumerate() {
@@ -384,8 +400,13 @@ impl Render for LauncherView {
                 .overflow_hidden()
                 .child(input)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(page_strip(&self.state, theme))
                 .child(body)
-                .child(footer(theme, &self.keymap, self.state.settings_open()))
+                .child(footer(
+                    theme,
+                    &self.keymap,
+                    self.state.active_body() == crate::page::PageBody::Settings,
+                ))
                 .into_any_element();
         }
 
@@ -417,6 +438,12 @@ impl Render for LauncherView {
             .w(px(PANEL_WIDTH))
             .child(input)
             .child(div().h(px(1.0)).bg(color(theme.separator)));
+
+        // Only when something is open: an empty strip would be a permanent
+        // band of nothing under the search box.
+        if !self.state.strip_pages().is_empty() {
+            list_column = list_column.child(page_strip(&self.state, theme));
+        }
         if let Some(scope_row) = scope_row {
             list_column = list_column.child(scope_row);
         }
@@ -454,9 +481,58 @@ impl Render for LauncherView {
             .shadow_2xl()
             .overflow_hidden()
             .child(body_row)
-            .child(footer(theme, &self.keymap, self.state.settings_open()))
+            .child(footer(
+                theme,
+                &self.keymap,
+                self.state.active_body() == crate::page::PageBody::Settings,
+            ))
             .into_any_element()
     }
+}
+
+/// The strip of open pages under the search box.
+///
+/// Deliberately thin: it is orientation, not content. Only the pages other than
+/// home appear, because home is where you already are.
+fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
+    let active_slot = state.active_strip_slot();
+    let mut strip = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(PAGE_STRIP_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .overflow_hidden();
+
+    for (slot, page) in state.strip_pages().iter().enumerate() {
+        let active = active_slot == Some(slot);
+        strip = strip.child(
+            div()
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                // Every chip has a surface, not just the active one: without it
+                // an inactive chip reads as a group header.
+                .bg(color(if active {
+                    theme.item_selected_bg
+                } else {
+                    theme.separator
+                }))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(if active {
+                            theme.accent
+                        } else {
+                            theme.hint_text
+                        }))
+                        .child(SharedString::from(page.title().to_string())),
+                ),
+        );
+    }
+    strip
 }
 
 /// One settings row: label on the left, current value on the right.
@@ -600,6 +676,16 @@ impl LauncherView {
         let Some(item) = self.state.selected_item() else {
             return;
         };
+
+        // A settings entry opens a page rather than a file. Once the protocol
+        // grows an `OpenPage` action this branch becomes generic; today there
+        // is exactly one such provider.
+        if item.source.as_deref() == Some(crate::settings_provider::PLUGIN_ID) {
+            self.state.open_page(crate::page::PageBody::Settings);
+            self.autostart = flint_platform::autostart::state();
+            return;
+        }
+
         let Some(path) = item.path.clone().map(std::path::PathBuf::from) else {
             tracing::warn!(target: "flint", "item {} has no path", item.title);
             return;
@@ -677,12 +763,11 @@ impl LauncherView {
     ) {
         let rows = self.settings_rows().len();
         match keystroke.key.as_str() {
-            "up" => self.state.move_settings(-1, rows),
-            "down" => self.state.move_settings(1, rows),
+            "up" => self.state.move_settings_selection(-1, rows),
+            "down" => self.state.move_settings_selection(1, rows),
             "enter" => {
-                if let Some(selected) = self.state.settings {
-                    self.activate_setting(selected, cx);
-                }
+                let selected = self.state.settings_selection();
+                self.activate_setting(selected, cx);
             }
             "escape" => {
                 // First escape closes settings; a second one dismisses.
@@ -697,7 +782,7 @@ impl LauncherView {
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         // Settings is modal: typing must not reach the search box behind it.
-        if self.state.settings_open() {
+        if self.state.active_body() == crate::page::PageBody::Settings {
             self.on_settings_key(keystroke, window, cx);
             return;
         }
@@ -711,6 +796,22 @@ impl LauncherView {
             alt: keystroke.modifiers.alt,
             shift: keystroke.modifiers.shift,
         };
+
+        // ⌘1..⌘9 switch pages by position. This is a key family, not nine
+        // separate bindings: putting them in the config file would mean nine
+        // entries that must stay consistent with the page cap.
+        if modifiers.cmd
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && keystroke.key.len() == 1
+            && let Some(digit) = keystroke.key.chars().next().and_then(|c| c.to_digit(10))
+            && digit > 0
+            && self.state.activate_page(digit as usize)
+        {
+            self.sync_window_size(window);
+            cx.notify();
+            return;
+        }
 
         // Backspace is editing, not an action: it deletes from the query even
         // when it is also bound to "dismiss" somewhere else.
@@ -735,8 +836,15 @@ impl LauncherView {
                 self.sync_width(window);
             }
             Some(Action::OpenSettings) => {
-                self.state.open_settings();
+                self.state.open_page(crate::page::PageBody::Settings);
+                // Refresh once, here, rather than on every frame.
+                self.autostart = flint_platform::autostart::state();
                 self.sync_window_size(window);
+            }
+            Some(Action::ClosePage) => {
+                if self.state.close_active_page() {
+                    self.sync_window_size(window);
+                }
             }
             Some(Action::ToggleAppearance) => self.state.toggle_appearance(),
             Some(Action::CycleGlass) => self.state.cycle_glass(),

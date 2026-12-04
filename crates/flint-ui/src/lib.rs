@@ -3,6 +3,8 @@
 //! Kept deliberately thin: `state` owns behaviour, `theme` owns appearance, and
 //! `gpui_window` is the only file that knows a UI toolkit exists.
 
+pub mod page;
+pub mod settings_provider;
 pub mod state;
 pub mod theme;
 

@@ -32,11 +32,12 @@ pub struct LauncherState {
     /// enough for a launcher: the list stays visible beside it, so there is
     /// never more than one pane deep.
     pub detail: Option<Detail>,
-    /// Which settings row is selected, when the settings page is open.
+    /// Every surface the launcher can show, including home itself.
     ///
-    /// The rows themselves are derived from live state at render time - the
-    /// autostart row must reflect the OS, not a cached boolean.
-    pub settings: Option<usize>,
+    /// `input` is always the *active* page's buffer: switching saves the current
+    /// text into the page and loads the target's. That is why a page keeps what
+    /// was typed into it - nobody cleared it, it was just parked.
+    pub pages: crate::page::PageStack,
 }
 
 impl Default for LauncherState {
@@ -52,7 +53,7 @@ impl Default for LauncherState {
             took_us: 0,
             composing: false,
             detail: None,
-            settings: None,
+            pages: crate::page::PageStack::default(),
         }
     }
 }
@@ -99,7 +100,7 @@ impl LauncherState {
         self.took_us = 0;
         self.composing = false;
         self.detail = None;
-        self.settings = None;
+        self.pages = crate::page::PageStack::default();
     }
 
     pub fn open_detail(&mut self, detail: Detail) {
@@ -114,29 +115,85 @@ impl LauncherState {
         self.detail.is_some()
     }
 
-    pub fn open_settings(&mut self) {
-        self.settings = Some(0);
+    /// Park the live input into the active page.
+    fn save_active_input(&mut self) {
+        self.pages.active_mut().state.input = self.input.clone();
     }
 
-    pub fn close_settings(&mut self) -> bool {
-        self.settings.take().is_some()
+    /// Adopt the active page's input as the live buffer.
+    fn load_active_input(&mut self) {
+        self.input = self.pages.active().state.input.clone();
     }
 
-    pub fn settings_open(&self) -> bool {
-        self.settings.is_some()
+    /// Open a page (or switch to it if already open).
+    ///
+    /// Returns false when the page limit is reached.
+    pub fn open_page(&mut self, body: crate::page::PageBody) -> bool {
+        self.save_active_input();
+        let opened = self.pages.open(body).is_ok();
+        self.load_active_input();
+        opened
     }
 
-    /// Move the settings selection, clamped to `rows`.
-    pub fn move_settings(&mut self, delta: i32, rows: usize) {
-        let Some(selected) = self.settings else {
-            return;
-        };
+    pub fn activate_page(&mut self, index: usize) -> bool {
+        self.save_active_input();
+        let switched = self.pages.activate(index);
+        self.load_active_input();
+        switched
+    }
+
+    /// Back to the search box, leaving pages open.
+    pub fn go_home(&mut self) -> bool {
+        if self.pages.is_home() {
+            return false;
+        }
+        self.save_active_input();
+        self.pages.activate_home();
+        self.load_active_input();
+        true
+    }
+
+    /// Close the active page. Falls back to home.
+    pub fn close_active_page(&mut self) -> bool {
+        self.save_active_input();
+        let closed = self.pages.close_active();
+        if closed {
+            self.load_active_input();
+        }
+        closed
+    }
+
+    /// Selected row on the settings page. Stored on the page, so leaving and
+    /// returning keeps the cursor where it was.
+    pub fn settings_selection(&self) -> usize {
+        self.pages.active().state.selection
+    }
+
+    pub fn move_settings_selection(&mut self, delta: i32, rows: usize) {
         if rows == 0 {
-            self.settings = Some(0);
             return;
         }
-        let next = selected as i32 + delta;
-        self.settings = Some(next.clamp(0, rows as i32 - 1) as usize);
+        let current = self.pages.active().state.selection;
+        let next = (current as i32 + delta).clamp(0, rows as i32 - 1) as usize;
+        self.pages.active_mut().state.selection = next;
+    }
+
+    pub fn active_body(&self) -> crate::page::PageBody {
+        self.pages.active().body.clone()
+    }
+
+    pub fn is_home(&self) -> bool {
+        self.pages.is_home()
+    }
+
+    /// Pages shown in the strip, i.e. everything except home.
+    pub fn strip_pages(&self) -> &[crate::page::Page] {
+        self.pages.open_pages()
+    }
+
+    pub fn active_strip_slot(&self) -> Option<usize> {
+        let index = self.pages.active_index();
+        index.checked_sub(1)
     }
 
     pub fn push_char(&mut self, ch: char) {
@@ -152,9 +209,9 @@ impl LauncherState {
     /// Order matters: the detail pane is the innermost layer, so Escape has to
     /// close it before touching the query.
     pub fn escape(&mut self) -> bool {
-        // Settings is a modal layer: it closes before the detail pane, the
-        // query and the window.
-        if self.close_settings() {
+        // Leaving a page is one layer, like closing the detail pane: the page
+        // stays open, the search box comes back.
+        if self.go_home() {
             return false;
         }
         if self.close_detail() {

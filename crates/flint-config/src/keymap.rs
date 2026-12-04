@@ -27,12 +27,14 @@ pub enum Action {
     Quit,
     /// Open the settings page.
     OpenSettings,
+    /// Close the page currently being shown.
+    ClosePage,
     ToggleAppearance,
     CycleGlass,
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 12] = [
         Action::Open,
         Action::OpenSecondary,
         Action::Reveal,
@@ -42,6 +44,7 @@ impl Action {
         Action::Dismiss,
         Action::Quit,
         Action::OpenSettings,
+        Action::ClosePage,
         Action::ToggleAppearance,
         Action::CycleGlass,
     ];
@@ -57,6 +60,7 @@ impl Action {
             Action::Dismiss => "dismiss",
             Action::Quit => "quit",
             Action::OpenSettings => "open_settings",
+            Action::ClosePage => "close_page",
             Action::ToggleAppearance => "toggle_appearance",
             Action::CycleGlass => "cycle_glass",
         }
@@ -144,6 +148,7 @@ fn default_pairs() -> Vec<(Action, String)> {
         (Action::Dismiss, "escape".into()),
         (Action::Quit, format!("{p}+q")),
         (Action::OpenSettings, format!("{p}+,")),
+        (Action::ClosePage, format!("{p}+w")),
         (Action::ToggleAppearance, "tab".into()),
         (Action::CycleGlass, format!("{p}+g")),
     ]
