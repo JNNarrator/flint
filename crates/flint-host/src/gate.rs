@@ -4,12 +4,12 @@ use flint_protocol::{Capability, Risk};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Denial {
-    #[error("plugin {plugin:?} did not declare capability {capability:?}")]
+    #[error("plugin {plugin:?} did not declare capability {capability}")]
     Undeclared {
         plugin: String,
         capability: Capability,
     },
-    #[error("plugin {plugin:?}: capability {capability:?} requires explicit user confirmation")]
+    #[error("plugin {plugin:?}: capability {capability} requires explicit user confirmation")]
     NeedsConfirmation {
         plugin: String,
         capability: Capability,

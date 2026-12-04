@@ -42,10 +42,10 @@ fn main() -> std::io::Result<()> {
                 "id": request.id,
                 "result": handle_open_window()
             }),
-            "window_event" => json!({
-                "id": request.id,
-                "result": handle_window_event(&request.params)
-            }),
+            "window_event" => {
+                let result = handle_window_event(&mut reader, &mut writer, &request.params)?;
+                json!({ "id": request.id, "result": result })
+            }
             "close_window" => {
                 open_windows().lock().unwrap().remove(
                     &request
@@ -218,22 +218,74 @@ fn handle_open_window() -> Value {
     })
 }
 
-fn handle_window_event(params: &Value) -> Value {
+fn handle_window_event(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    params: &Value,
+) -> std::io::Result<Value> {
     let window = params.get("window").and_then(Value::as_u64).unwrap_or(0);
     let text = params.get("text").and_then(Value::as_str).unwrap_or("");
 
     // Count events per window so the demo proves events actually arrive, rather
     // than merely that the window renders.
-    let mut windows = open_windows().lock().unwrap();
-    let count = windows.entry(window).or_insert(0);
-    *count += 1;
-    let count = *count;
+    let count = {
+        let mut windows = open_windows().lock().unwrap();
+        let count = windows.entry(window).or_insert(0);
+        *count += 1;
+        *count
+    };
 
-    // Three view kinds, chosen by what the user typed. The demo exists to prove
-    // all three render, not to be useful.
+    // "save <text>" and "load" exercise the reverse channel: the plugin cannot
+    // touch storage itself, it has to ask the host.
+    if let Some(rest) = text.trim().strip_prefix("save ") {
+        let reply = ask_host(
+            reader,
+            writer,
+            &json!({
+                "capability": "storage.kv",
+                "args": { "op": "set", "key": "last", "value": rest }
+            }),
+        )?;
+        let view = match reply.get("error") {
+            Some(error) => json!({ "Notice": { "level": "Error", "message": error } }),
+            None => {
+                json!({ "Notice": { "level": "Success", "message": format!("已记住：{rest}") } })
+            }
+        };
+        return Ok(json!({ "view": view }));
+    }
+
+    if text.trim() == "load" {
+        let reply = ask_host(
+            reader,
+            writer,
+            &json!({
+                "capability": "storage.kv",
+                "args": { "op": "get", "key": "last" }
+            }),
+        )?;
+        let stored = reply
+            .get("value")
+            .and_then(|value| value.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        // A stored string should read as the string, not as its JSON encoding.
+        let display = stored
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| stored.to_string());
+        let view = if stored.is_null() {
+            json!({ "Notice": { "level": "Warning", "message": "还没有存过东西" } })
+        } else {
+            json!({ "Text": { "content": format!("记住的是：{display}"), "mono": true } })
+        };
+        return Ok(json!({ "view": view }));
+    }
+
+    // Three view kinds, chosen by what the user typed.
     let view = if text.trim().is_empty() {
         json!({
-            "Notice": { "level": "Info", "message": format!("第 {count} 次事件 · 还没有输入") }
+            "Notice": { "level": "Info", "message": format!("第 {count} 次事件 · 试试 save 你好 / load") }
         })
     } else if text.trim() == "list" {
         json!({
@@ -253,7 +305,7 @@ fn handle_window_event(params: &Value) -> Value {
             }
         })
     };
-    json!({ "view": view })
+    Ok(json!({ "view": view }))
 }
 
 fn handle_detail(params: &Value) -> Value {
