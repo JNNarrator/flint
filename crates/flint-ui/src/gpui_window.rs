@@ -885,6 +885,15 @@ impl LauncherView {
                     tracing::error!(target: "flint", %error, "copy failed");
                 }
             }
+            ActionKind::OpenWindow => {
+                // Wired to the window manager in step 4.4. Until then a plugin
+                // that asks for a window gets a log line rather than silence.
+                tracing::warn!(
+                    target: "flint",
+                    plugin = item.source.as_deref().unwrap_or("?"),
+                    "plugin windows are not wired up yet"
+                );
+            }
             ActionKind::Custom => {
                 tracing::warn!(target: "flint", "custom action not implemented yet");
             }
