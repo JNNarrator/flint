@@ -116,7 +116,28 @@ pub struct LauncherView {
     /// Caret blink phase. Toggled by the controller loop; there is no real text
     /// input widget here, so the cursor is drawn by hand.
     caret_on: bool,
+    /// A keystroke that has not been sent to the plugin yet.
+    ///
+    /// Debounced because a fast typist produces a dozen of them a second and
+    /// every one is a round trip to another process. Replaced rather than
+    /// queued: only the newest text matters.
+    pending_page_event: Option<(std::time::Instant, PageEventRequest)>,
 }
+
+/// One event on its way to a plugin.
+#[derive(Debug, Clone)]
+pub struct PageEventRequest {
+    pub window: u64,
+    pub source: String,
+    pub text: String,
+    pub close: bool,
+}
+
+/// How long to wait after the last keystroke before asking the plugin.
+///
+/// Short enough to feel live, long enough that a burst of typing costs one
+/// round trip instead of ten.
+const PAGE_EVENT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 
 impl LauncherView {
     pub fn new(
@@ -160,6 +181,7 @@ impl LauncherView {
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
+            pending_page_event: None,
         };
 
         // Pages left open last time come back as tabs, with home active.
@@ -356,7 +378,8 @@ impl Render for LauncherView {
                     .child(SharedString::from("燧")),
             )
             .child({
-                let empty = self.state.input.is_empty();
+                let search = self.state.search_text().to_string();
+                let empty = search.is_empty();
                 let on_home = self.state.is_home();
                 // The caret always occupies its 2px of layout and only its
                 // colour changes. Appearing and disappearing would shove the
@@ -391,7 +414,7 @@ impl Render for LauncherView {
                         } else if empty {
                             "搜索应用与文件…".to_string()
                         } else {
-                            self.state.input.clone()
+                            search.clone()
                         },
                     ));
 
@@ -1033,6 +1056,63 @@ impl LauncherView {
         self.save_pages();
     }
 
+    /// Note that the active page's input changed.
+    ///
+    /// The text is already in the page buffer - this only schedules telling the
+    /// plugin, so typing never waits for a round trip.
+    fn queue_page_event(&mut self) {
+        let page = self.state.pages.active();
+        let crate::page::PageBody::Plugin { id } = &page.body else {
+            return;
+        };
+        let request = PageEventRequest {
+            window: page.id,
+            source: id.clone(),
+            text: page.state.input.clone(),
+            close: false,
+        };
+        self.pending_page_event = Some((std::time::Instant::now(), request));
+    }
+
+    /// Hand back the pending event if the debounce window has passed.
+    fn take_due_page_event(&mut self) -> Option<PageEventRequest> {
+        let (queued_at, _) = self.pending_page_event.as_ref()?;
+        if queued_at.elapsed() < PAGE_EVENT_DEBOUNCE {
+            return None;
+        }
+        self.pending_page_event.take().map(|(_, request)| request)
+    }
+
+    /// Show a view the plugin just returned.
+    fn apply_page_view(&mut self, window: u64, view: flint_protocol::View) -> bool {
+        let Some(index) = self
+            .state
+            .pages
+            .pages()
+            .iter()
+            .position(|page| page.id == window)
+        else {
+            // The page was closed while the reply was in flight. Dropping it is
+            // correct: nothing is waiting for it any more.
+            return false;
+        };
+        self.state.pages.pages_mut()[index].view = Some(view);
+        true
+    }
+
+    /// Tell the plugin a page is going away.
+    fn queue_page_close(&mut self, window: u64, source: String) {
+        self.pending_page_event = Some((
+            std::time::Instant::now(),
+            PageEventRequest {
+                window,
+                source,
+                text: String::new(),
+                close: true,
+            },
+        ));
+    }
+
     /// Write the persistent pages.
     ///
     /// Called on every structural change and on hide, so the file is never more
@@ -1254,6 +1334,7 @@ impl LauncherView {
         if keystroke.key == "backspace" {
             if self.state.page_owns_input() {
                 self.state.pages.active_mut().state.input.pop();
+                self.queue_page_event();
                 cx.notify();
                 return;
             }
@@ -1291,6 +1372,12 @@ impl LauncherView {
                 self.sync_window_size(window);
             }
             Some(Action::ClosePage) => {
+                // Tell the plugin before the page disappears, while its id and
+                // owner are still readable.
+                let closing = self.state.pages.active();
+                if let crate::page::PageBody::Plugin { id } = &closing.body {
+                    self.queue_page_close(closing.id, id.clone());
+                }
                 if self.state.close_active_page() {
                     self.save_pages();
                     self.refresh_idle();
@@ -1341,6 +1428,9 @@ impl LauncherView {
                         for c in typed {
                             page.state.input.push(c);
                         }
+                        // Text is on screen immediately; the plugin is asked
+                        // after the debounce window.
+                        self.queue_page_event();
                         cx.notify();
                         return;
                     }
@@ -1666,6 +1756,18 @@ pub fn run(
         }
         let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
 
+        // Plugin calls happen on their own thread.
+        //
+        // `window_event` can take up to the 400 ms timeout, and doing that on
+        // the UI thread would make typing stutter every time a plugin is slow.
+        // The controller loop only hands work over and picks results up.
+        // The engine lives inside the view, so the worker is started on the
+        // first tick rather than here. Until then the sender is absent and
+        // events simply queue in the view.
+        let mut page_tx: Option<std::sync::mpsc::Sender<PageEventRequest>> = None;
+        let (page_result_tx, page_result_rx) =
+            std::sync::mpsc::channel::<(u64, flint_protocol::View)>();
+
         // One controller loop does two jobs: drain the hotkey channel, and
         // apply pending show/hide requests.
         //
@@ -1686,6 +1788,66 @@ pub fn run(
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(16))
                         .await;
+
+                    // Start the plugin worker once the view (and its engine)
+                    // exists.
+                    if page_tx.is_none() {
+                        let results = page_result_tx.clone();
+                        let started = window_handle.update(cx, |view, _window, _cx| {
+                            let (tx, rx) = std::sync::mpsc::channel::<PageEventRequest>();
+                            let engine = view.engine.clone();
+                            let results = results;
+                            std::thread::Builder::new()
+                                .name("flint-plugin-window".to_string())
+                                .spawn(move || {
+                                    while let Ok(request) = rx.recv() {
+                                        if request.close {
+                                            engine.close_window(&request.source, request.window);
+                                            continue;
+                                        }
+                                        let event = flint_protocol::WindowEvent {
+                                            window: request.window,
+                                            kind: flint_protocol::WindowEventKind::Input,
+                                            text: request.text,
+                                        };
+                                        // `None` means "keep what is on screen",
+                                        // which is what a timeout should look like.
+                                        if let Some(response) = engine.window_event(
+                                            &request.source,
+                                            request.window,
+                                            &event,
+                                        ) && results
+                                            .send((request.window, response.view))
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .ok();
+                            tx
+                        });
+                        if let Ok(tx) = started {
+                            page_tx = Some(tx);
+                        }
+                    }
+
+                    // Hand a debounced keystroke to the plugin thread.
+                    if let Some(tx) = &page_tx
+                        && let Ok(Some(request)) = window_handle
+                            .update(cx, |view, _window, _cx| view.take_due_page_event())
+                    {
+                        let _ = tx.send(request);
+                    }
+
+                    // Pick up any views that came back.
+                    while let Ok((window, view)) = page_result_rx.try_recv() {
+                        let _ = window_handle.update(cx, |view_state, _window, cx| {
+                            if view_state.apply_page_view(window, view) {
+                                cx.notify();
+                            }
+                        });
+                    }
 
                     ticks += 1;
                     if ticks.is_multiple_of(31) {

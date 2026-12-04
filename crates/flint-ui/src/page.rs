@@ -188,6 +188,12 @@ impl PageStack {
         &self.pages
     }
 
+    /// Mutable access to every page, for updating a view that arrived from a
+    /// plugin while the user may already have switched away.
+    pub fn pages_mut(&mut self) -> &mut [Page] {
+        &mut self.pages
+    }
+
     pub fn active(&self) -> &Page {
         &self.pages[self.active]
     }

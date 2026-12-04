@@ -190,6 +190,19 @@ impl LauncherState {
         &self.pages.active().body
     }
 
+    /// The launcher's search text.
+    ///
+    /// While a plugin page owns the input, `input` belongs to that page. The
+    /// search box must keep showing what the user searched, or going back to
+    /// home would look like the query was thrown away.
+    pub fn search_text(&self) -> &str {
+        if self.page_owns_input() {
+            &self.pages.pages()[0].state.input
+        } else {
+            &self.input
+        }
+    }
+
     /// Does the active page draw its own input area?
     pub fn page_owns_input(&self) -> bool {
         self.pages.active().owns_input()
