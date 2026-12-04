@@ -8,6 +8,7 @@ pub mod capability;
 pub mod detail;
 pub mod item;
 pub mod query;
+pub mod window;
 
 pub use capability::{Capability, Risk};
 pub use detail::{Detail, Field};

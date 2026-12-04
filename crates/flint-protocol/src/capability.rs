@@ -51,6 +51,9 @@ pub enum Capability {
     UiDetail,
     #[serde(rename = "ui.form")]
     UiForm,
+    /// Open a window of the plugin's own, with its own input area.
+    #[serde(rename = "ui.window")]
+    UiWindow,
     #[serde(rename = "net.http")]
     NetHttp,
     #[serde(rename = "notify")]
@@ -79,6 +82,7 @@ pub const ALL: &[Capability] = &[
     Capability::StorageKv,
     Capability::UiDetail,
     Capability::UiForm,
+    Capability::UiWindow,
     Capability::NetHttp,
     Capability::Notify,
 ];
@@ -114,6 +118,7 @@ impl Capability {
             Capability::StorageKv => "storage.kv",
             Capability::UiDetail => "ui.detail",
             Capability::UiForm => "ui.form",
+            Capability::UiWindow => "ui.window",
             Capability::NetHttp => "net.http",
             Capability::Notify => "notify",
         }
@@ -123,7 +128,7 @@ impl Capability {
         use Capability::*;
         match self {
             FsRead | FsList | FsScan | FsHash | AppList | AppLaunch | ProcessList
-            | ClipboardRead | StorageKv | UiDetail | UiForm | Notify => Risk::Low,
+            | ClipboardRead | StorageKv | UiDetail | UiForm | UiWindow | Notify => Risk::Low,
 
             ProcessKill | ProcessSetPriority | ClipboardWrite | FsQuarantine | NetHttp
             | AppUninstall => Risk::Medium,
@@ -192,7 +197,8 @@ mod tests {
                 "duplicate in ALL: {capability}"
             );
         }
-        assert_eq!(seen.len(), 21);
+        assert_eq!(seen.len(), ALL.len(), "ALL must not contain duplicates");
+        assert_eq!(seen.len(), 22);
     }
 
     #[test]

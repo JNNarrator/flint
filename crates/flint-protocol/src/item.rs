@@ -24,10 +24,12 @@ pub enum ActionKind {
     Reveal,
     CopyPath,
     Copy,
+    /// Open the plugin's own window for this item.
+    OpenWindow,
     Custom,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Action {
     pub id: String,
     pub title: String,
@@ -58,7 +60,7 @@ impl Action {
 }
 
 /// A single row in the launcher. Plugins produce these; the UI only renders.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LauncherItem {
     pub id: ItemId,
     pub title: String,
