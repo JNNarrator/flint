@@ -36,7 +36,10 @@ const ICON_SIZE: f32 = 26.0;
 const DETAIL_WIDTH: f32 = 360.0;
 const SCOPE_ROW_HEIGHT: f32 = 24.0;
 /// As thin as the 11px label allows while still being comfortably clickable.
-const PAGE_STRIP_HEIGHT: f32 = 26.0;
+const PAGE_STRIP_HEIGHT: f32 = 28.0;
+/// Section headers need a little air above them, or they read as part of the
+/// band above rather than as the start of a new group.
+const SECTION_HEADER_HEIGHT: f32 = 30.0;
 /// Autostart, appearance, glass.
 const SETTINGS_ROWS: usize = 3;
 /// Source id for the idle "recently opened" rows.
@@ -104,6 +107,9 @@ pub struct LauncherView {
     recents: crate::recents::Recents,
     /// Where open pages are saved.
     pages_path: std::path::PathBuf,
+    /// Caret blink phase. Toggled by the controller loop; there is no real text
+    /// input widget here, so the cursor is drawn by hand.
+    caret_on: bool,
 }
 
 impl LauncherView {
@@ -147,6 +153,7 @@ impl LauncherView {
             autostart: flint_platform::autostart::AutostartState::Disabled,
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
+            caret_on: true,
         };
 
         // Pages left open last time come back as tabs, with home active.
@@ -268,7 +275,11 @@ impl LauncherView {
             // The strip and its hairline.
             PAGE_STRIP_HEIGHT + 1.0
         };
-        let recents_header = if self.showing_recents() { 26.0 } else { 0.0 };
+        let recents_header = if self.showing_recents() {
+            SECTION_HEADER_HEIGHT
+        } else {
+            0.0
+        };
         INPUT_HEIGHT + 1.0 + strip + scope + body + recents_header + FOOTER_HEIGHT
     }
 }
@@ -305,11 +316,32 @@ impl Render for LauncherView {
                     .text_color(color(theme.accent))
                     .child(SharedString::from("燧")),
             )
-            .child(
-                div()
-                    .flex_1()
+            .child({
+                let empty = self.state.input.is_empty();
+                let on_home = self.state.is_home();
+                // The caret always occupies its 2px of layout and only its
+                // colour changes. Appearing and disappearing would shove the
+                // text sideways twice a second, which is far more distracting
+                // than the blink itself.
+                // Only the search box takes typing; a caret on a page label
+                // would advertise an editable field that does not exist.
+                let caret_color = if self.caret_on && on_home {
+                    color(theme.input_text)
+                } else {
+                    gpui::rgba(0x00000000)
+                };
+                let caret = || {
+                    div()
+                        .w(px(1.5))
+                        .h(px(21.0))
+                        .mx(px(0.5))
+                        .rounded(px(1.0))
+                        .bg(caret_color)
+                };
+
+                let label = div()
                     .text_size(px(19.0))
-                    .text_color(color(if self.state.input.is_empty() {
+                    .text_color(color(if empty {
                         theme.input_placeholder
                     } else {
                         theme.input_text
@@ -317,13 +349,26 @@ impl Render for LauncherView {
                     .child(SharedString::from(
                         if self.state.active_body() == crate::page::PageBody::Settings {
                             "设置".to_string()
-                        } else if self.state.input.is_empty() {
+                        } else if empty {
                             "搜索应用与文件…".to_string()
                         } else {
                             self.state.input.clone()
                         },
-                    )),
-            )
+                    ));
+
+                // The text hugs its content so the caret can sit immediately
+                // beside it; the outer row still takes the remaining width.
+                //
+                // An empty box puts the caret *before* the placeholder: the
+                // caret marks where typing lands, and typing lands at the start.
+                let mut row = div().flex_1().flex().items_center();
+                if empty {
+                    row = row.child(caret()).child(label);
+                } else {
+                    row = row.child(label).child(caret());
+                }
+                row
+            })
             .child(
                 div()
                     .text_size(px(10.5))
@@ -534,9 +579,13 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
     let active_slot = state.active_strip_slot();
     let mut strip = div()
         .flex()
-        .items_center()
+        // Bottom-aligned with a little padding: the tab underline then sits a
+        // few pixels above the hairline instead of merging into it, which is
+        // what made the strip look like it was bleeding into the list.
+        .items_end()
         .gap(px(18.0))
         .h(px(PAGE_STRIP_HEIGHT))
+        .pb(px(3.0))
         .px(px(INPUT_PADDING_X))
         .overflow_hidden();
 
@@ -610,7 +659,7 @@ fn section_header(label: String, theme: Theme) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .h(px(26.0))
+        .h(px(SECTION_HEADER_HEIGHT))
         .px(px(18.0))
         .text_size(px(10.5))
         .text_color(color(theme.hint_text))
@@ -1346,11 +1395,24 @@ pub fn run(
         {
             let native = native_slot.get();
             cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                // The caret blinks on its own clock: 16 ms polls, toggled every
+                // ~500 ms (31 ticks). Driving it from the existing loop avoids a
+                // second timer thread for one boolean.
+                let mut ticks: u64 = 0;
+
                 loop {
                     // 16 ms: the poll interval is pure added latency.
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(16))
                         .await;
+
+                    ticks += 1;
+                    if ticks.is_multiple_of(31) {
+                        let _ = window_handle.update(cx, |view, _window, cx| {
+                            view.caret_on = !view.caret_on;
+                            cx.notify();
+                        });
+                    }
 
                     // A second launch asks the running instance to come
                     // forward, exactly like the hotkey does.
