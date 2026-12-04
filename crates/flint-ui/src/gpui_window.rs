@@ -23,7 +23,7 @@ use crate::theme::{Theme, rgba};
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
 const INPUT_HEIGHT: f32 = 66.0;
-const INPUT_PADDING_X: f32 = 20.0;
+pub(crate) const INPUT_PADDING_X: f32 = 20.0;
 /// The buttons are hidden (see `mac_window::hide_traffic_lights`), but GPUI
 /// still parks them at this position. Keeping the value here documents the fact
 /// and lets a future "show them again" toggle work without re-deriving it.
@@ -40,8 +40,8 @@ const PAGE_STRIP_HEIGHT: f32 = 28.0;
 /// Section headers need a little air above them, or they read as part of the
 /// band above rather than as the start of a new group.
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
-/// Autostart, appearance, glass.
-const SETTINGS_ROWS: usize = 3;
+/// Autostart, appearance, glass, plugin window mode.
+const SETTINGS_ROWS: usize = 4;
 /// The input area a plugin page owns.
 const PAGE_INPUT_HEIGHT: f32 = 56.0;
 /// Height given to a plugin's output area.
@@ -116,6 +116,11 @@ pub struct LauncherView {
     /// Caret blink phase. Toggled by the controller loop; there is no real text
     /// input widget here, so the cursor is drawn by hand.
     caret_on: bool,
+    /// Where plugin windows appear: inside this window or on their own.
+    plugin_window_mode: flint_config::PluginWindowMode,
+    /// Ids for detached windows. Separate from page ids so a plugin cannot tell
+    /// the two modes apart by looking at the number it is handed.
+    next_detached_id: u64,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
@@ -144,6 +149,7 @@ impl LauncherView {
         index: Arc<std::sync::RwLock<SlabIndex>>,
         keymap: Keymap,
         index_watcher: Option<flint_platform::index_watch::WatcherHandle>,
+        plugin_window_mode: flint_config::PluginWindowMode,
         cx: &mut Context<Self>,
     ) -> Self {
         let host = Host::new(
@@ -181,6 +187,8 @@ impl LauncherView {
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
+            plugin_window_mode,
+            next_detached_id: 1000,
             pending_page_event: None,
         };
 
@@ -723,7 +731,12 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
 /// Deliberately separate from the launcher's search box: one box cannot be both
 /// a search field and a JSON editor without making "what am I typing into"
 /// ambiguous, and losing the query on the way back.
-fn page_input_row(label: &str, text: &str, caret_on: bool, theme: Theme) -> impl IntoElement {
+pub(crate) fn page_input_row(
+    label: &str,
+    text: &str,
+    caret_on: bool,
+    theme: Theme,
+) -> impl IntoElement {
     let empty = text.is_empty();
     let caret = div()
         .w(px(1.5))
@@ -775,7 +788,7 @@ fn page_input_row(label: &str, text: &str, caret_on: bool, theme: Theme) -> impl
 }
 
 /// What the plugin asked the host to draw.
-fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> impl IntoElement {
+pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> impl IntoElement {
     let height = match view {
         Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
         _ => PAGE_VIEW_HEIGHT,
@@ -1031,7 +1044,7 @@ impl LauncherView {
     ///
     /// A plugin that does not answer gets a log line, not an empty window:
     /// a page that never fills in is worse than one that never appears.
-    fn open_plugin_page(&mut self, item: &flint_protocol::LauncherItem) {
+    fn open_plugin_page(&mut self, item: &flint_protocol::LauncherItem, cx: &mut Context<Self>) {
         let Some(request) = self.engine.open_window(item) else {
             tracing::warn!(
                 target: "flint",
@@ -1042,6 +1055,30 @@ impl LauncherView {
         };
 
         let owner = item.source.clone().unwrap_or_default();
+
+        // Detached mode hands the content to its own OS window. The launcher
+        // keeps its search box and its page stack untouched.
+        if self.plugin_window_mode == flint_config::PluginWindowMode::Detached {
+            let window_id = self.next_detached_id;
+            self.next_detached_id += 1;
+            let opened = crate::plugin_window::open(
+                cx,
+                self.engine.clone(),
+                crate::plugin_window::WindowSpec {
+                    source: owner,
+                    window: window_id,
+                    title: request.title,
+                    input_label: request.input_label,
+                    input: request.input,
+                    view: request.view,
+                },
+            );
+            if let Err(error) = opened {
+                tracing::warn!(target: "flint", %error, "could not open a plugin window");
+            }
+            return;
+        }
+
         let mut page = crate::page::Page::host(crate::page::PageBody::Plugin { id: owner });
         page.title = request.title;
         page.input_label = request.input_label;
@@ -1185,7 +1222,7 @@ impl LauncherView {
             requested
         };
         if kind == ActionKind::OpenWindow {
-            self.open_plugin_page(&item);
+            self.open_plugin_page(&item, cx);
             return;
         }
 
@@ -1242,6 +1279,10 @@ impl LauncherView {
                 .to_string(),
             ),
             ("玻璃效果".to_string(), self.state.glass.label().to_string()),
+            (
+                "插件窗口".to_string(),
+                self.plugin_window_mode.label().to_string(),
+            ),
         ]
     }
 
@@ -1256,6 +1297,14 @@ impl LauncherView {
             },
             1 => self.state.toggle_appearance(),
             2 => self.state.cycle_glass(),
+            3 => {
+                self.plugin_window_mode = self.plugin_window_mode.next();
+                tracing::info!(
+                    target: "flint",
+                    mode = self.plugin_window_mode.label(),
+                    "plugin windows"
+                );
+            }
             _ => {}
         }
         cx.notify();
@@ -1554,7 +1603,7 @@ fn footer(theme: Theme, keymap: &Keymap, settings: bool) -> impl IntoElement {
         )))
 }
 
-fn color(packed: u32) -> gpui::Rgba {
+pub(crate) fn color(packed: u32) -> gpui::Rgba {
     let [r, g, b, a] = rgba(packed);
     gpui::rgba(
         ((r * 255.0) as u32) << 24
@@ -1570,6 +1619,7 @@ pub fn run(
     config: flint_config::Config,
 ) -> anyhow::Result<()> {
     let (keymap, problems) = config.keymap();
+    let plugin_window_mode = config.plugin_windows;
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
         // binding is wrong is worse than a launcher with one dead key.
@@ -1675,8 +1725,15 @@ pub fn run(
                     move |window, cx| {
                         let index = index.clone();
                         let watcher = watcher.take();
-                        let view =
-                            cx.new(move |cx| LauncherView::new(index, keymap.clone(), watcher, cx));
+                        let view = cx.new(move |cx| {
+                            LauncherView::new(
+                                index,
+                                keymap.clone(),
+                                watcher,
+                                plugin_window_mode,
+                                cx,
+                            )
+                        });
 
                         // Hide when the window loses focus: click anywhere else and
                         // the launcher is gone. Registered here rather than in

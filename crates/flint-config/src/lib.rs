@@ -45,6 +45,35 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// The raw `[keys]` table, exactly as written in the file.
     pub keys: keymap::RawKeymap,
+    /// Where a plugin's window appears.
+    pub plugin_windows: PluginWindowMode,
+}
+
+/// Where a plugin's window appears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginWindowMode {
+    /// Inside the launcher, below the search box. One window on screen.
+    #[default]
+    Attached,
+    /// Its own OS window: movable, and independent of the launcher.
+    Detached,
+}
+
+impl PluginWindowMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginWindowMode::Attached => "附着",
+            PluginWindowMode::Detached => "独立",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            PluginWindowMode::Attached => PluginWindowMode::Detached,
+            PluginWindowMode::Detached => PluginWindowMode::Attached,
+        }
+    }
 }
 
 impl Default for Config {
@@ -59,6 +88,7 @@ impl Default for Config {
             roots: Vec::new(),
             exclude: Vec::new(),
             keys: keymap::RawKeymap::default(),
+            plugin_windows: PluginWindowMode::default(),
         }
     }
 }
