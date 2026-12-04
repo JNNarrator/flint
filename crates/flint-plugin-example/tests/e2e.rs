@@ -324,3 +324,67 @@ fn a_plugin_that_keeps_dying_is_eventually_left_alone() {
     assert!(restarts > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_unwired_host_refuses_plugin_requests() {
+    let (provider, dir) = provider("nohandler");
+    // No set_handler: the default must be refusal, never permission.
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({ "capability": "storage.kv" }),
+        )
+        .expect("the plugin answers; the host is the one refusing");
+
+    let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    assert!(
+        message.contains("not accepting"),
+        "expected a refusal, got {reply}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wired_host_answers_plugin_requests() {
+    let (provider, dir) = provider("handler");
+    provider.set_handler(std::sync::Arc::new(
+        |method: &str, params: &serde_json::Value| {
+            assert_eq!(method, "host");
+            Ok(serde_json::json!({ "echo": params.get("capability").cloned() }))
+        },
+    ));
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({ "capability": "storage.kv" }),
+        )
+        .expect("the plugin answers");
+    assert_eq!(
+        reply["value"]["echo"],
+        serde_json::json!("storage.kv"),
+        "the plugin must receive what the host returned: {reply}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_handler_error_reaches_the_plugin_as_an_error() {
+    let (provider, dir) = provider("handler_err");
+    provider.set_handler(std::sync::Arc::new(|_: &str, _: &serde_json::Value| {
+        Err("capability not declared: fs.trash".to_string())
+    }));
+
+    let reply = provider
+        .call("ask_host", serde_json::json!({ "capability": "fs.trash" }))
+        .expect("the plugin answers");
+    assert_eq!(
+        reply["error"],
+        serde_json::json!("capability not declared: fs.trash"),
+        "errors must travel back verbatim: {reply}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

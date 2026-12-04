@@ -28,23 +28,7 @@ fn main() -> std::io::Result<()> {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
 
-    loop {
-        let mut header = [0u8; 4];
-        if reader.read_exact(&mut header).is_err() {
-            // Host closed the pipe: shut down cleanly.
-            return Ok(());
-        }
-        let len = u32::from_be_bytes(header) as usize;
-        if len == 0 || len > 16 * 1024 * 1024 {
-            return Ok(());
-        }
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload)?;
-
-        let Ok(request) = serde_json::from_slice::<Request>(&payload) else {
-            continue;
-        };
-
+    while let Some(request) = read_frame(&mut reader)? {
         let response = match request.method.as_str() {
             "query" => json!({
                 "id": request.id,
@@ -72,8 +56,14 @@ fn main() -> std::io::Result<()> {
                 );
                 json!({ "id": request.id, "result": Value::Null })
             }
-            // Deliberate crash, for the isolation test: the host must survive a
-            // plugin that dies mid-call.
+            // Ask the host to do something. This is the whole point of the
+            // reverse channel: the plugin describes what it wants, the host
+            // decides whether it happens.
+            "ask_host" => {
+                let reply = ask_host(&mut reader, &mut writer, &request.params)?;
+                json!({ "id": request.id, "result": reply })
+            }
+            // Deliberate crash, for the isolation test.
             "crash" => panic!("deliberate crash for the isolation test"),
             "ping" => json!({ "id": request.id, "result": "pong" }),
             other => json!({
@@ -82,11 +72,80 @@ fn main() -> std::io::Result<()> {
             }),
         };
 
-        let bytes = serde_json::to_vec(&response)?;
-        writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        writer.write_all(&bytes)?;
-        writer.flush()?;
+        write_frame(&mut writer, &response)?;
     }
+    Ok(())
+}
+
+fn read_frame(reader: &mut impl Read) -> std::io::Result<Option<Request>> {
+    let mut header = [0u8; 4];
+    if reader.read_exact(&mut header).is_err() {
+        // Host closed the pipe: shut down cleanly.
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(serde_json::from_slice::<Request>(&payload).ok())
+}
+
+fn write_frame(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&bytes)?;
+    writer.flush()
+}
+
+/// Send a request to the host and wait for its answer.
+///
+/// The id space is the plugin's own: directions are told apart by the
+/// presence of `method`, so host ids and plugin ids never collide.
+fn ask_host(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    params: &Value,
+) -> std::io::Result<Value> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let request = json!({
+        "id": id,
+        "method": "host",
+        "params": params,
+    });
+    write_frame(writer, &request)?;
+
+    // Read until our answer arrives. A host request in between would need
+    // serving, but the host never asks while the plugin is mid-call.
+    loop {
+        let Some(value) = read_raw(reader)? else {
+            return Ok(json!({ "error": "host closed the pipe" }));
+        };
+        if value.get("id").and_then(Value::as_u64) == Some(id) && value.get("method").is_none() {
+            return Ok(match value.get("error") {
+                Some(error) => json!({ "error": error }),
+                None => json!({ "value": value.get("result").cloned().unwrap_or(Value::Null) }),
+            });
+        }
+    }
+}
+
+/// Read one frame without assuming it is a request (an answer has no method).
+fn read_raw(reader: &mut impl Read) -> std::io::Result<Option<Value>> {
+    let mut header = [0u8; 4];
+    if reader.read_exact(&mut header).is_err() {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 || len > 16 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(serde_json::from_slice::<Value>(&payload).ok())
 }
 
 #[derive(Debug, Serialize)]

@@ -53,6 +53,18 @@ pub enum SidecarError {
     Timeout(Duration),
 }
 
+/// A host request the plugin made: method plus params, answered or refused.
+///
+/// Injected after construction because the handler needs the host, and the
+/// host owns the manager that creates sidecars - a cycle otherwise.
+pub type RequestHandler = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+/// How many plugin requests may be in flight at once.
+///
+/// A plugin that floods the host must be throttled, not obeyed: without this
+/// it could spawn unbounded threads just by asking.
+const MAX_INFLIGHT_REQUESTS: usize = 8;
+
 /// What arrived on the pipe.
 ///
 /// Both directions share one stream, so a message is identified by its shape:
@@ -154,6 +166,8 @@ pub struct Sidecar {
     /// Set by the reader thread when the plugin's stdout closes.
     dead: Arc<std::sync::atomic::AtomicBool>,
     restart: Mutex<RestartState>,
+    /// Filled in by the host after the plugin loads. `None` refuses everything.
+    handler: Arc<Mutex<Option<RequestHandler>>>,
 }
 
 impl Sidecar {
@@ -193,7 +207,14 @@ impl Sidecar {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let process = Arc::new(Mutex::new(Some(Process { child, stdin })));
-        spawn_reader(stdout, pending.clone(), dead.clone(), process.clone());
+        let handler: Arc<Mutex<Option<RequestHandler>>> = Arc::new(Mutex::new(None));
+        spawn_reader(
+            stdout,
+            pending.clone(),
+            dead.clone(),
+            process.clone(),
+            handler.clone(),
+        );
 
         Ok(Arc::new(Self {
             manifest: manifest.clone(),
@@ -204,6 +225,7 @@ impl Sidecar {
             timeout,
             dead,
             restart: Mutex::new(RestartState::default()),
+            handler,
         }))
     }
 
@@ -297,6 +319,7 @@ impl Sidecar {
             self.pending.clone(),
             self.dead.clone(),
             self.process.clone(),
+            self.handler.clone(),
         );
 
         let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,6 +371,15 @@ impl Sidecar {
         write_frame_to(&self.process, value)
     }
 
+    /// Install the handler for requests coming from the plugin.
+    ///
+    /// Until this is called every request is refused. That default is the point:
+    /// a host that forgot to wire the handler must not behave like one that
+    /// decided to allow everything.
+    pub fn set_handler(&self, handler: RequestHandler) {
+        *self.handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
     /// Kill the child process. Test-only: production code stops a plugin by
     /// dropping the `Arc<Sidecar>`, which runs the `Drop` impl.
     #[doc(hidden)]
@@ -390,7 +422,9 @@ fn spawn_reader(
     pending: Pending,
     dead: Arc<std::sync::atomic::AtomicBool>,
     process: Arc<Mutex<Option<Process>>>,
+    handler: Arc<Mutex<Option<RequestHandler>>>,
 ) {
+    let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("flint-sidecar".to_string())
         .spawn(move || {
@@ -422,15 +456,48 @@ fn spawn_reader(
                             let _ = tx.send(result);
                         }
                     }
-                    Incoming::Request { id, method, .. } => {
-                        // Step 7.2 fills in the handler. Until then every
-                        // request is refused: an unwired host must never
-                        // look like a permissive one.
-                        let reply = serde_json::json!({
-                            "id": id,
-                            "error": format!("host is not accepting {method} requests yet")
-                        });
-                        let _ = write_frame_to(&process, &reply);
+                    Incoming::Request { id, method, params } => {
+                        let current = handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let Some(handler) = current else {
+                            // An unwired host must never look permissive.
+                            let _ = write_frame_to(
+                                &process,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "error": format!("host is not accepting {method} requests")
+                                }),
+                            );
+                            continue;
+                        };
+
+                        // Handled off the reader thread: a slow handler must
+                        // not stall the responses for calls already in flight.
+                        let in_flight = inflight.fetch_add(1, Ordering::Relaxed);
+                        if in_flight >= MAX_INFLIGHT_REQUESTS {
+                            inflight.fetch_sub(1, Ordering::Relaxed);
+                            let _ = write_frame_to(
+                                &process,
+                                &serde_json::json!({
+                                    "id": id,
+                                    "error": "too many requests in flight"
+                                }),
+                            );
+                            continue;
+                        }
+
+                        let process = process.clone();
+                        let inflight = inflight.clone();
+                        std::thread::Builder::new()
+                            .name("flint-sidecar-request".to_string())
+                            .spawn(move || {
+                                let reply = match handler(&method, &params) {
+                                    Ok(value) => serde_json::json!({ "id": id, "result": value }),
+                                    Err(error) => serde_json::json!({ "id": id, "error": error }),
+                                };
+                                let _ = write_frame_to(&process, &reply);
+                                inflight.fetch_sub(1, Ordering::Relaxed);
+                            })
+                            .ok();
                     }
                     Incoming::Ignored => {}
                 }
@@ -482,6 +549,17 @@ pub struct SidecarProvider {
 impl SidecarProvider {
     pub fn new(manifest: Manifest, sidecar: Arc<Sidecar>) -> Self {
         Self { manifest, sidecar }
+    }
+
+    /// Install the handler for requests from this plugin.
+    pub fn set_handler(&self, handler: RequestHandler) {
+        self.sidecar.set_handler(handler);
+    }
+
+    /// Raw call, for tests and for plugin methods that have no typed wrapper.
+    #[doc(hidden)]
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, SidecarError> {
+        self.sidecar.call(method, params)
     }
 
     /// Kill the underlying process. Test-only, like `Sidecar::kill_for_test`.
