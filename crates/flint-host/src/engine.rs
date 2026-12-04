@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use flint_protocol::{Detail, LauncherItem, Query, QueryResult};
+use flint_protocol::{
+    Detail, LauncherItem, Query, QueryResult, WindowEvent, WindowRequest, WindowResponse,
+};
 
 use crate::provider::{Provider, ProviderRegistry};
 
@@ -65,6 +67,32 @@ impl Engine {
     pub fn detail(&self, item: &LauncherItem) -> Option<Detail> {
         let source = item.source.as_deref()?;
         self.registry.get(source)?.detail(item)
+    }
+
+    /// Ask the item's provider for a window to open.
+    pub fn open_window(&self, item: &LauncherItem) -> Option<WindowRequest> {
+        let source = item.source.as_deref()?;
+        self.registry.get(source)?.open_window(item)
+    }
+
+    /// Route a window event back to the provider that opened it.
+    ///
+    /// The source is passed in rather than looked up because a window outlives
+    /// the item that opened it: the plugin may have been reloaded in between,
+    /// and the window still belongs to that plugin id.
+    pub fn window_event(
+        &self,
+        source: &str,
+        window: u64,
+        event: &WindowEvent,
+    ) -> Option<WindowResponse> {
+        self.registry.get(source)?.window_event(window, event)
+    }
+
+    pub fn close_window(&self, source: &str, window: u64) {
+        if let Some(provider) = self.registry.get(source) {
+            provider.close_window(window);
+        }
     }
 
     /// Detect a `keyword rest` query.
@@ -150,7 +178,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    use flint_protocol::LauncherItem;
+    use flint_protocol::{LauncherItem, Retention, View};
 
     struct Fixed(&'static str, f32);
 
@@ -163,6 +191,120 @@ mod tests {
             item.score = self.1;
             vec![item]
         }
+    }
+
+    /// A provider that opens windows and echoes text back.
+    struct Windowing {
+        closed: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl Provider for Windowing {
+        fn id(&self) -> &str {
+            "dev.test.window"
+        }
+
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            let mut item = LauncherItem::new(1, "window").source("dev.test.window");
+            item.actions.push(flint_protocol::Action::primary(
+                "open",
+                "打开",
+                flint_protocol::ActionKind::OpenWindow,
+            ));
+            vec![item]
+        }
+
+        fn open_window(&self, _item: &LauncherItem) -> Option<WindowRequest> {
+            Some(WindowRequest {
+                title: "T".into(),
+                icon: flint_protocol::Icon::None,
+                input_label: "in".into(),
+                input: String::new(),
+                view: View::text("hello"),
+                retention: Retention::Session,
+            })
+        }
+
+        fn window_event(&self, window: u64, event: &WindowEvent) -> Option<WindowResponse> {
+            Some(WindowResponse {
+                view: View::text(format!("{window}:{}", event.text)),
+            })
+        }
+
+        fn close_window(&self, window: u64) {
+            self.closed.lock().unwrap().push(window);
+        }
+    }
+
+    #[test]
+    fn a_window_request_routes_to_the_owning_provider() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Windowing {
+            closed: Default::default(),
+        }));
+        let engine = Engine::new(registry);
+
+        let mut item = LauncherItem::new(1, "window").source("dev.test.window");
+        item.actions.push(flint_protocol::Action::primary(
+            "open",
+            "打开",
+            flint_protocol::ActionKind::OpenWindow,
+        ));
+
+        let request = engine
+            .open_window(&item)
+            .expect("the provider offers a window");
+        assert_eq!(request.title, "T");
+        assert_eq!(request.input_label, "in");
+    }
+
+    #[test]
+    fn an_item_without_a_source_opens_nothing() {
+        let engine = Engine::new(Arc::new(ProviderRegistry::new()));
+        assert!(
+            engine
+                .open_window(&LauncherItem::new(1, "orphan"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn window_events_route_by_source_not_by_item() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Windowing {
+            closed: Default::default(),
+        }));
+        let engine = Engine::new(registry);
+
+        let event = WindowEvent {
+            window: 7,
+            kind: flint_protocol::WindowEventKind::Input,
+            text: "abc".into(),
+        };
+        let response = engine
+            .window_event("dev.test.window", 7, &event)
+            .expect("the provider answers");
+        assert_eq!(response.view, View::text("7:abc"));
+
+        // An unknown source is ignored rather than panicking: a window can
+        // outlive the plugin that opened it.
+        assert!(engine.window_event("dev.gone", 7, &event).is_none());
+    }
+
+    #[test]
+    fn closing_a_window_reaches_the_provider() {
+        let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Windowing {
+            closed: closed.clone(),
+        }));
+        let engine = Engine::new(registry);
+
+        engine.close_window("dev.test.window", 42);
+        assert_eq!(*closed.lock().unwrap(), vec![42]);
+
+        // Unknown sources are a no-op.
+        engine.close_window("dev.gone", 1);
+        assert_eq!(*closed.lock().unwrap(), vec![42]);
     }
 
     struct Keyworded(&'static str, &'static str);

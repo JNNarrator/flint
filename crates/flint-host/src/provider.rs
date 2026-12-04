@@ -1,6 +1,8 @@
 use std::sync::{Arc, RwLock};
 
-use flint_protocol::{Detail, ItemId, LauncherItem, Query};
+use flint_protocol::{
+    Detail, ItemId, LauncherItem, Query, WindowEvent, WindowRequest, WindowResponse,
+};
 
 /// A source of launcher items.
 ///
@@ -38,6 +40,27 @@ pub trait Provider: Send + Sync {
     fn detail(&self, _item: &LauncherItem) -> Option<Detail> {
         None
     }
+
+    /// Describe the window this item opens.
+    ///
+    /// Returning `None` means the item does not open a window. The host calls
+    /// this when the user activates an item whose action is
+    /// `ActionKind::OpenWindow`.
+    fn open_window(&self, _item: &LauncherItem) -> Option<WindowRequest> {
+        None
+    }
+
+    /// Handle an event from a window this provider opened.
+    ///
+    /// Returning `None` leaves the previous view on screen, which is what
+    /// should happen when a plugin is slow or has nothing new to say: blanking
+    /// the window mid-keystroke is worse than showing slightly stale output.
+    fn window_event(&self, _window: u64, _event: &WindowEvent) -> Option<WindowResponse> {
+        None
+    }
+
+    /// The window is going away. Plugins holding per-window state clean up here.
+    fn close_window(&self, _window: u64) {}
 }
 
 /// The live set of providers.
