@@ -137,30 +137,38 @@ impl PathGuard {
 mod tests {
     use super::*;
 
+    /// Paths that mean the same thing on every platform.
+    ///
+    /// The first version of these tests hard-coded macOS paths, which are not
+    /// absolute on Windows - CI caught it, a macOS-only test run could not.
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("flint-safety-{}-{name}", std::process::id()))
+    }
+
+    fn protected_root() -> PathBuf {
+        temp("protected")
+    }
+
     fn guard() -> PathGuard {
-        PathGuard::with_roots(vec![
-            PathBuf::from("/System"),
-            PathBuf::from("/usr"),
-            PathBuf::from("/tmp/flint-protected"),
-        ])
+        PathGuard::with_roots(vec![protected_root()])
     }
 
     #[test]
     fn refuses_a_protected_root_and_anything_under_it() {
         let guard = guard();
         assert!(matches!(
-            guard.check(Path::new("/System/Library/CoreServices")),
+            guard.check(&protected_root()),
             Err(Refusal::ProtectedRoot(_, _))
         ));
         assert!(matches!(
-            guard.check(Path::new("/tmp/flint-protected/notes.txt")),
+            guard.check(&protected_root().join("notes.txt")),
             Err(Refusal::ProtectedRoot(_, _))
         ));
     }
 
     #[test]
     fn allows_an_ordinary_path() {
-        assert!(guard().check(Path::new("/tmp/flint-ok/notes.txt")).is_ok());
+        assert!(guard().check(&temp("ok").join("notes.txt")).is_ok());
     }
 
     #[test]
@@ -174,36 +182,44 @@ mod tests {
     #[test]
     fn refuses_parent_traversal() {
         // A plugin must not be able to climb out of an allowed directory.
+        let sneaky = temp("ok").join("..").join("..").join("elsewhere");
         assert!(matches!(
-            guard().check(Path::new("/tmp/ok/../../System/Library")),
+            guard().check(&sneaky),
             Err(Refusal::ParentTraversal(_))
         ));
     }
 
     #[test]
     fn refuses_the_filesystem_root() {
+        let root = Path::new(std::path::MAIN_SEPARATOR_STR);
         assert!(matches!(
-            guard().check(Path::new("/")),
+            guard().check(root),
             Err(Refusal::FilesystemRoot(_))
         ));
     }
 
     #[test]
     fn a_sibling_with_the_same_prefix_is_not_protected() {
-        // "/usr2" must not be treated as being under "/usr". String prefix
+        // "usr2" must not be treated as being under "usr". String prefix
         // comparison would get this wrong; path components do not.
-        let guard = PathGuard::with_roots(vec![PathBuf::from("/usr")]);
-        assert!(guard.check(Path::new("/usr2/data.txt")).is_ok());
+        let protected = temp("usr");
+        let guard = PathGuard::with_roots(vec![protected.clone()]);
+        let sibling = PathBuf::from(format!("{}2", protected.display()));
+        assert!(
+            guard.check(&sibling).is_ok(),
+            "a sibling directory must not inherit protection"
+        );
     }
 
     #[test]
     fn check_all_reports_every_refusal() {
         let guard = guard();
         let paths = vec![
-            PathBuf::from("/System/a"),
-            PathBuf::from("/tmp/ok/b"),
-            PathBuf::from("/usr/c"),
+            protected_root().join("a"),
+            temp("ok").join("b"),
+            protected_root().join("c"),
         ];
-        assert_eq!(guard.check_all(&paths).len(), 2);
+        let refusals = guard.check_all(&paths);
+        assert_eq!(refusals.len(), 2, "one allowed path, two refused");
     }
 }

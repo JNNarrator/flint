@@ -125,11 +125,18 @@ impl Plan {
 }
 
 fn new_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // The clock alone is not enough: two plans built inside one clock tick get
+    // the same nanosecond value on platforms with coarse timers, and the undo
+    // journal keys on this id.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("plan-{nanos:x}")
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("plan-{nanos:x}-{sequence:x}")
 }
 
 fn size_of(path: &std::path::Path) -> u64 {
@@ -243,7 +250,7 @@ mod tests {
     #[test]
     fn plan_ids_are_unique() {
         let guard = PathGuard::with_roots(Vec::new());
-        let path = PathBuf::from("/tmp/flint-plan-id-probe");
+        let path = std::env::temp_dir().join("flint-plan-id-probe");
         let a = Plan::build(
             "p",
             Operation::Trash {
