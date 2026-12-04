@@ -125,12 +125,20 @@ impl LauncherState {
         self.input = self.pages.active().state.input.clone();
     }
 
-    /// Open a page (or switch to it if already open).
+    /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
-    pub fn open_page(&mut self, body: crate::page::PageBody) -> bool {
+    pub fn open_host_page(&mut self, body: crate::page::PageBody) -> bool {
         self.save_active_input();
-        let opened = self.pages.open(body).is_ok();
+        let opened = self.pages.open(crate::page::Page::host(body)).is_ok();
+        self.load_active_input();
+        opened
+    }
+
+    /// Open a page a plugin asked for.
+    pub fn open_plugin_page(&mut self, page: crate::page::Page) -> bool {
+        self.save_active_input();
+        let opened = self.pages.open(page).is_ok();
         self.load_active_input();
         opened
     }
@@ -178,8 +186,13 @@ impl LauncherState {
         self.pages.active_mut().state.selection = next;
     }
 
-    pub fn active_body(&self) -> crate::page::PageBody {
-        self.pages.active().body
+    pub fn active_body(&self) -> &crate::page::PageBody {
+        &self.pages.active().body
+    }
+
+    /// Does the active page draw its own input area?
+    pub fn page_owns_input(&self) -> bool {
+        self.pages.active().owns_input()
     }
 
     pub fn is_home(&self) -> bool {

@@ -116,11 +116,16 @@ fn handle_query(params: &Value) -> Vec<Item> {
             icon: json!({ "kind": "none" }),
             actions: vec![json!({
                 "id": "open",
-                "title": "Open",
-                "kind": "open",
+                "title": "打开窗口",
+                // Not "open": this plugin has no file to open. It asks the host
+                // for a window of its own instead.
+                "kind": "open_window",
                 "primary": true
             })],
-            score: 50.0 - n as f32,
+            // Above file matches (~400): an exact keyword hit is a stronger
+            // signal than a fuzzy filename match. A plugin that ranks below the
+            // filesystem is a plugin nobody can reach.
+            score: 900.0 - n as f32,
             source: "dev.flint.example".to_string(),
         })
         .collect()

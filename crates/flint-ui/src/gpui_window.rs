@@ -42,6 +42,12 @@ const PAGE_STRIP_HEIGHT: f32 = 28.0;
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 /// Autostart, appearance, glass.
 const SETTINGS_ROWS: usize = 3;
+/// The input area a plugin page owns.
+const PAGE_INPUT_HEIGHT: f32 = 56.0;
+/// Height given to a plugin's output area.
+const PAGE_VIEW_HEIGHT: f32 = 190.0;
+/// A notice is one line, so its page stays short.
+const PAGE_NOTICE_HEIGHT: f32 = 46.0;
 /// Source id for the idle "recently opened" rows.
 const RECENTS_SOURCE: &str = "dev.flint.recents";
 
@@ -259,6 +265,17 @@ impl LauncherView {
         }
     }
 
+    /// Height of a plugin page's output area.
+    fn page_view_height(&self) -> f32 {
+        match self.state.pages.active().view {
+            Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
+            Some(_) => PAGE_VIEW_HEIGHT,
+            // Nothing yet: keep the window from jumping when the first reply
+            // arrives by reserving the normal height.
+            None => PAGE_VIEW_HEIGHT,
+        }
+    }
+
     /// Settings page height: input, separator, one row per setting, footer.
     fn settings_height(&self, rows: usize) -> f32 {
         let strip = if self.state.strip_pages().is_empty() {
@@ -274,8 +291,21 @@ impl LauncherView {
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
         // Settings has a fixed row count; the result list does not.
-        if self.state.active_body() == crate::page::PageBody::Settings {
+        if self.state.active_body() == &crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
+        }
+        if self.state.page_owns_input() {
+            let strip = if self.state.strip_pages().is_empty() {
+                0.0
+            } else {
+                PAGE_STRIP_HEIGHT + 1.0
+            };
+            return INPUT_HEIGHT
+                + 1.0
+                + strip
+                + PAGE_INPUT_HEIGHT
+                + self.page_view_height()
+                + FOOTER_HEIGHT;
         }
         let body = self.list_body_height();
         let scope = if self.scope.is_some() {
@@ -356,7 +386,7 @@ impl Render for LauncherView {
                         theme.input_text
                     }))
                     .child(SharedString::from(
-                        if self.state.active_body() == crate::page::PageBody::Settings {
+                        if self.state.active_body() == &crate::page::PageBody::Settings {
                             "设置".to_string()
                         } else if empty {
                             "搜索应用与文件…".to_string()
@@ -453,7 +483,7 @@ impl Render for LauncherView {
         // Settings replaces the list rather than floating over it: a modal over
         // the results would need its own focus rules, and there is nothing
         // behind it worth reading.
-        if self.state.active_body() == crate::page::PageBody::Settings {
+        if self.state.active_body() == &crate::page::PageBody::Settings {
             let rows = self.settings_rows();
             let selected = self.state.settings_selection();
 
@@ -488,8 +518,47 @@ impl Render for LauncherView {
                 .child(footer(
                     theme,
                     &self.keymap,
-                    self.state.active_body() == crate::page::PageBody::Settings,
+                    self.state.active_body() == &crate::page::PageBody::Settings,
                 ))
+                .into_any_element();
+        }
+
+        // A plugin page draws its own input area. The launcher's search box is
+        // still there above it, still holding the search query - it just is not
+        // where typing goes while this page is focused.
+        if self.state.page_owns_input() {
+            let page = self.state.pages.active();
+            let input_label = page.input_label.clone();
+            let text = page.state.input.clone();
+            let view = page.view.clone();
+            let caret_on = self.caret_on;
+
+            return div()
+                .id("plugin-page")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .w(px(PANEL_WIDTH))
+                .h(px(self.panel_height()))
+                .bg(color(theme.panel))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(color(theme.panel_border))
+                .shadow_2xl()
+                .overflow_hidden()
+                .child(input)
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(page_strip(&self.state, theme))
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(page_input_row(&input_label, &text, caret_on, theme))
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(view_pane(view.as_ref(), theme))
+                .child(footer(theme, &self.keymap, true))
                 .into_any_element();
         }
 
@@ -569,7 +638,7 @@ impl Render for LauncherView {
             .child(footer(
                 theme,
                 &self.keymap,
-                self.state.active_body() == crate::page::PageBody::Settings,
+                self.state.active_body() == &crate::page::PageBody::Settings,
             ))
             .into_any_element()
     }
@@ -610,7 +679,7 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
                 } else {
                     theme.item_subtitle
                 }))
-                .child(SharedString::from(page.title().to_string())),
+                .child(SharedString::from(page.title.clone())),
         );
         if active {
             tab = tab.child(
@@ -624,6 +693,143 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
         strip = strip.child(tab);
     }
     strip
+}
+
+/// The input area a plugin page owns.
+///
+/// Deliberately separate from the launcher's search box: one box cannot be both
+/// a search field and a JSON editor without making "what am I typing into"
+/// ambiguous, and losing the query on the way back.
+fn page_input_row(label: &str, text: &str, caret_on: bool, theme: Theme) -> impl IntoElement {
+    let empty = text.is_empty();
+    let caret = div()
+        .w(px(1.5))
+        .h(px(19.0))
+        .mx(px(0.5))
+        .rounded(px(1.0))
+        .bg(color(if caret_on {
+            theme.input_text
+        } else {
+            0x00000000
+        }));
+
+    let mut line = div().flex().items_center().gap(px(1.0));
+    if empty {
+        line = line.child(caret).child(
+            div()
+                .text_size(px(15.0))
+                .text_color(color(theme.input_placeholder))
+                .child(SharedString::from("输入内容…")),
+        );
+    } else {
+        line = line.child(
+            div()
+                .text_size(px(15.0))
+                .text_color(color(theme.input_text))
+                .child(SharedString::from(text.to_string())),
+        );
+        line = line.child(caret);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(PAGE_INPUT_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(color(theme.hint_text))
+                .child(SharedString::from(if label.is_empty() {
+                    "输入".to_string()
+                } else {
+                    label.to_string()
+                })),
+        )
+        .child(line)
+}
+
+/// What the plugin asked the host to draw.
+fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> impl IntoElement {
+    let height = match view {
+        Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
+        _ => PAGE_VIEW_HEIGHT,
+    };
+    let mut pane = div()
+        .flex()
+        .flex_col()
+        .h(px(height))
+        .w_full()
+        .px(px(INPUT_PADDING_X))
+        .py(px(10.0))
+        .overflow_hidden();
+
+    match view {
+        Some(flint_protocol::View::Text { content, mono }) => {
+            let mut block = div()
+                .text_size(px(12.5))
+                .text_color(color(theme.item_text))
+                .child(SharedString::from(content.clone()));
+            if *mono {
+                block = block.font_family(SharedString::from("Menlo"));
+            }
+            pane = pane.child(block);
+        }
+        Some(flint_protocol::View::Notice { level, message }) => {
+            let dot = match level {
+                flint_protocol::NoticeLevel::Info => theme.hint_text,
+                flint_protocol::NoticeLevel::Success => theme.accent,
+                flint_protocol::NoticeLevel::Warning => theme.accent,
+                flint_protocol::NoticeLevel::Error => theme.accent,
+            };
+            pane = pane
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color(dot)))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(color(theme.item_text))
+                        .child(SharedString::from(message.clone())),
+                );
+        }
+        Some(flint_protocol::View::List { items }) => {
+            for item in items.iter().take(6) {
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .py(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(color(theme.item_text))
+                                .child(SharedString::from(item.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(theme.item_subtitle))
+                                .child(SharedString::from(
+                                    item.subtitle.clone().unwrap_or_default(),
+                                )),
+                        ),
+                );
+            }
+        }
+        None => {
+            pane = pane.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from("等待插件…")),
+            );
+        }
+    }
+    pane
 }
 
 /// One settings row: label on the left, current value on the right.
@@ -790,10 +996,39 @@ impl LauncherView {
     /// Every entry point goes through here - search, ⌘, and the idle list -
     /// so "recently opened" means the same thing however the page was reached.
     fn open_page(&mut self, body: crate::page::PageBody) {
-        self.state.open_page(body);
-        self.recents.record(body, now_ms());
+        self.state.open_host_page(body.clone());
+        self.recents.record(body.clone(), now_ms());
         if body == crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
+        }
+        self.save_pages();
+    }
+
+    /// Ask the item's plugin for a window and open it as a page.
+    ///
+    /// A plugin that does not answer gets a log line, not an empty window:
+    /// a page that never fills in is worse than one that never appears.
+    fn open_plugin_page(&mut self, item: &flint_protocol::LauncherItem) {
+        let Some(request) = self.engine.open_window(item) else {
+            tracing::warn!(
+                target: "flint",
+                plugin = item.source.as_deref().unwrap_or("?"),
+                "plugin did not provide a window"
+            );
+            return;
+        };
+
+        let owner = item.source.clone().unwrap_or_default();
+        let mut page = crate::page::Page::host(crate::page::PageBody::Plugin { id: owner });
+        page.title = request.title;
+        page.input_label = request.input_label;
+        page.retention = request.retention.into();
+        page.state.input = request.input;
+        page.view = Some(request.view);
+
+        if !self.state.open_plugin_page(page) {
+            tracing::warn!(target: "flint", "too many pages open; window not opened");
+            return;
         }
         self.save_pages();
     }
@@ -815,10 +1050,12 @@ impl LauncherView {
             .list()
             .iter()
             .map(|entry| {
-                let mut item =
-                    flint_protocol::LauncherItem::new(entry.body.item_id(), entry.body.title())
-                        .subtitle(crate::recents::relative_time(entry.opened_ms, now))
-                        .source(RECENTS_SOURCE);
+                let mut item = flint_protocol::LauncherItem::new(
+                    entry.body.item_id(),
+                    entry.body.static_title().unwrap_or("页面"),
+                )
+                .subtitle(crate::recents::relative_time(entry.opened_ms, now))
+                .source(RECENTS_SOURCE);
                 item.score = 0.0;
                 item.actions.push(flint_protocol::Action::primary(
                     "open",
@@ -833,7 +1070,9 @@ impl LauncherView {
     /// Run an action against the selected row. `Open` falls back to the item's
     /// own primary action so a plugin can define what Enter means for it.
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
-        let Some(item) = self.state.selected_item() else {
+        // Cloned because opening a window mutates the page stack while the
+        // item is still in use.
+        let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
 
@@ -847,13 +1086,26 @@ impl LauncherView {
 
         // The idle list is made of pages, not files.
         if item.source.as_deref() == Some(RECENTS_SOURCE) {
-            if let Some(body) = crate::page::PageBody::all()
+            if let Some(body) = crate::page::PageBody::host_pages()
                 .iter()
-                .copied()
                 .find(|body| body.item_id() == item.id)
+                .cloned()
             {
                 self.open_page(body);
             }
+            return;
+        }
+
+        // A plugin window has no path, so it must be resolved before the
+        // filesystem actions below - otherwise every window request dies on
+        // "this item has no path".
+        let kind = if requested == ActionKind::Open {
+            item.primary_action().map(|a| a.kind).unwrap_or(requested)
+        } else {
+            requested
+        };
+        if kind == ActionKind::OpenWindow {
+            self.open_plugin_page(&item);
             return;
         }
 
@@ -861,12 +1113,6 @@ impl LauncherView {
             tracing::warn!(target: "flint", "item {} has no path", item.title);
             return;
         };
-        let kind = if requested == ActionKind::Open {
-            item.primary_action().map(|a| a.kind).unwrap_or(requested)
-        } else {
-            requested
-        };
-
         match kind {
             ActionKind::Open => {
                 if let Err(error) = flint_platform::open_path(&path) {
@@ -972,7 +1218,7 @@ impl LauncherView {
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         // Settings interprets a few keys itself; the rest still go through the
         // keymap so ⌘W, ⌘Q and page switching keep working.
-        if self.state.active_body() == crate::page::PageBody::Settings
+        if self.state.active_body() == &crate::page::PageBody::Settings
             && self.on_settings_key(keystroke, window, cx)
         {
             return;
@@ -1001,6 +1247,18 @@ impl LauncherView {
         {
             self.sync_window_size(window);
             cx.notify();
+            return;
+        }
+
+        // Backspace edits whichever input has focus.
+        if keystroke.key == "backspace" {
+            if self.state.page_owns_input() {
+                self.state.pages.active_mut().state.input.pop();
+                cx.notify();
+                return;
+            }
+            self.state.backspace();
+            self.run_query(cx);
             return;
         }
 
@@ -1076,6 +1334,16 @@ impl LauncherView {
                     .filter(|c| !c.is_control())
                     .collect();
                 if !typed.is_empty() {
+                    if self.state.page_owns_input() {
+                        // A plugin page owns its input: the search query must
+                        // stay exactly as the user left it.
+                        let page = self.state.pages.active_mut();
+                        for c in typed {
+                            page.state.input.push(c);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     for c in typed {
                         self.state.push_char(c);
                     }

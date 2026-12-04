@@ -184,8 +184,8 @@ mod tests {
 
     #[test]
     fn page_keys_round_trip() {
-        for body in PageBody::all() {
-            assert_eq!(PageBody::from_key(body.key()), Some(*body));
+        for body in PageBody::host_pages() {
+            assert_eq!(PageBody::from_key(&body.key()), Some(body.clone()));
         }
         assert_eq!(PageBody::from_key("nope"), None);
     }

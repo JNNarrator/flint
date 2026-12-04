@@ -86,7 +86,7 @@ pub fn path_in(data_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::page::{MAX_SAVED_INPUT, PageBody};
+    use crate::page::{MAX_SAVED_INPUT, Page, PageBody};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("flint-pages-{}-{name}", std::process::id()));
@@ -99,7 +99,7 @@ mod tests {
     fn a_persistent_page_round_trips() {
         let path = temp("roundtrip");
         let mut stack = PageStack::default();
-        stack.open(PageBody::Settings).unwrap();
+        stack.open(Page::host(PageBody::Settings)).unwrap();
         stack.active_mut().state.input = "hello".into();
         stack.active_mut().state.selection = 2;
         save(&path, &stack);
@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn oversized_input_is_truncated_on_a_char_boundary() {
         let mut stack = PageStack::default();
-        stack.open(PageBody::Settings).unwrap();
+        stack.open(Page::host(PageBody::Settings)).unwrap();
         // Multi-byte characters, so a naive byte cut would produce invalid UTF-8.
         stack.active_mut().state.input = "设".repeat(MAX_SAVED_INPUT);
 
@@ -159,7 +159,7 @@ mod tests {
     fn duplicates_are_not_restored_twice() {
         let path = temp("dup");
         let mut stack = PageStack::default();
-        stack.open(PageBody::Settings).unwrap();
+        stack.open(Page::host(PageBody::Settings)).unwrap();
         save(&path, &stack);
 
         let mut restored = PageStack::default();
