@@ -1,0 +1,9 @@
+schema = "spark/1"
+id = "dev.flint.example"
+name = "示例插件"
+version = "0.1.0"
+description = "最小的 sidecar 插件：只返回数据，不申请任何能力"
+entry = "flint-plugin-example"
+# No capabilities: this plugin can only describe things, not do them.
+capabilities = []
+keyword = "hello"

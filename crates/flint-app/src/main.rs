@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use flint_core::{Frecency, SlabIndex};
-use flint_host::{Engine, ProviderRegistry};
+use flint_host::Host;
 use flint_platform as platform;
 use flint_platform::Root;
 use flint_plugin_files::FilesPlugin;
@@ -66,9 +66,24 @@ enum Command {
         /// Query to benchmark; defaults to a spread of realistic ones.
         query: Option<String>,
     },
+    /// Inspect and manage sidecar plugins.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
     /// Open the graphical launcher.
     #[cfg(feature = "gui")]
     Gui,
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginAction {
+    /// List installed plugins and their state.
+    List,
+    /// Print the plugin directory.
+    Dir,
+    /// Load the plugin directory once and report what changed.
+    Sync,
 }
 
 fn main() -> Result<()> {
@@ -103,6 +118,7 @@ fn main() -> Result<()> {
         Command::Search { query, limit, json } => cmd_search(&query, limit, json),
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
+        Command::Plugin { action } => cmd_plugin(action),
         #[cfg(feature = "gui")]
         Command::Gui => cmd_gui(),
     }
@@ -162,14 +178,19 @@ fn load_index() -> Result<Arc<SlabIndex>> {
     Ok(Arc::new(index))
 }
 
-fn engine_for(index: Arc<SlabIndex>) -> Engine {
-    let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FilesPlugin::new(index)));
-    Engine::new(registry)
+/// Build the host: the built-in file provider plus whatever is installed.
+///
+/// The built-in goes through the same registry as sidecar plugins, so there is
+/// one lookup path and no second-class plugin concept.
+fn host_for(index: Arc<SlabIndex>) -> Arc<Host> {
+    let host = Host::new(Some(platform::plugins_dir()));
+    host.registry().register(Arc::new(FilesPlugin::new(index)));
+    host.discover();
+    host
 }
 
 fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {
-    let engine = engine_for(load_index()?);
+    let engine = host_for(load_index()?).engine();
     let result = engine.search(&Query::new(query));
 
     if json {
@@ -226,7 +247,7 @@ fn cmd_stats() -> Result<()> {
 /// Latency breakdown: raw scan vs the full threaded path.
 fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
     let index = load_index()?;
-    let engine = engine_for(index.clone());
+    let engine = host_for(index.clone()).engine();
     let samples = ["a", "re", "rep", "term", "conf", "readme", "main", "技术"];
 
     let mut raw_samples: Vec<u128> = Vec::new();
@@ -284,6 +305,59 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
     }
     let _ = runs;
     Ok(())
+}
+
+fn cmd_plugin(action: PluginAction) -> Result<()> {
+    let dir = platform::plugins_dir();
+    match action {
+        PluginAction::Dir => {
+            println!("{}", dir.display());
+            Ok(())
+        }
+        PluginAction::List => {
+            let host = Host::new(Some(dir.clone()));
+            host.discover();
+            let plugins = host.plugins();
+            if plugins.is_empty() {
+                println!(
+                    "no plugins installed ({} is empty)",
+                    host.plugin_dir().unwrap_or(&dir).display()
+                );
+                return Ok(());
+            }
+            for info in plugins {
+                println!(
+                    "{:<28} {:<10} {:<8} {}",
+                    info.id,
+                    info.version,
+                    info.state.label(),
+                    info.name
+                );
+                if let Some(keyword) = &info.keyword {
+                    println!("{:<28} 关键词: {keyword} ", "");
+                }
+                if !info.capabilities.is_empty() {
+                    let caps: Vec<String> =
+                        info.capabilities.iter().map(|c| format!("{c:?}")).collect();
+                    println!("{:<28} 能力: {}", "", caps.join(", "));
+                }
+                if let flint_host::PluginState::Failed(reason) = &info.state {
+                    println!("{:<28} 原因: {reason}", "");
+                }
+            }
+            Ok(())
+        }
+        PluginAction::Sync => {
+            let host = Host::new(Some(dir.clone()));
+            let loaded = host.discover();
+            if loaded.is_empty() {
+                println!("nothing new to load");
+            } else {
+                println!("loaded: {}", loaded.join(", "));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(feature = "gui")]

@@ -1,0 +1,257 @@
+//! The host facade: everything the application needs to run plugins.
+//!
+//! Registry, capability gate, plugin manager and audit log are only useful
+//! together - an unload that updates the registry but not the gate leaves a
+//! plugin with permissions and no way to use them, which is the kind of drift
+//! that turns into a security bug. Bundling them behind one object means the
+//! application cannot accidentally keep them out of step.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use crate::audit::AuditLog;
+use crate::engine::Engine;
+use crate::gate::CapabilityGate;
+use crate::lifecycle::{PluginInfo, PluginManager};
+use crate::provider::ProviderRegistry;
+
+/// How often the plugin directory is checked for changes.
+///
+/// Polling rather than a filesystem watcher: a watcher needs a platform backend
+/// on each OS and is easy to get subtly wrong (rename events, editor temp
+/// files). A two-second poll of one directory is a few hundred microseconds and
+/// cannot miss a change - it can only notice it late, which for "drop a plugin
+/// in and see it appear" is fine.
+const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// What one [`Host::sync`] pass changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PluginChanges {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub reloaded: Vec<String>,
+}
+
+impl PluginChanges {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.reloaded.is_empty()
+    }
+}
+
+pub struct Host {
+    registry: Arc<ProviderRegistry>,
+    gate: Arc<Mutex<CapabilityGate>>,
+    plugins: Arc<PluginManager>,
+    audit: Mutex<AuditLog>,
+    engine: Arc<Engine>,
+    /// Manifest mtimes, so a changed file triggers exactly one reload. Kept
+    /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
+    /// manager should not need to know a poller exists.
+    stamps: Mutex<HashMap<String, SystemTime>>,
+}
+
+impl Host {
+    pub fn new(plugin_dir: Option<PathBuf>) -> Arc<Self> {
+        let registry = Arc::new(ProviderRegistry::new());
+        let gate = Arc::new(Mutex::new(CapabilityGate::new()));
+        let mut manager = PluginManager::new(registry.clone(), gate.clone());
+        if let Some(dir) = plugin_dir {
+            manager = manager.with_dir(dir);
+        }
+        let engine = Arc::new(Engine::new(registry.clone()));
+        Arc::new(Self {
+            registry,
+            gate,
+            plugins: Arc::new(manager),
+            audit: Mutex::new(AuditLog::new(10_000)),
+            engine,
+            stamps: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn engine(&self) -> Arc<Engine> {
+        self.engine.clone()
+    }
+
+    pub fn registry(&self) -> &Arc<ProviderRegistry> {
+        &self.registry
+    }
+
+    pub fn gate(&self) -> &Arc<Mutex<CapabilityGate>> {
+        &self.gate
+    }
+
+    pub fn audit(&self) -> std::sync::MutexGuard<'_, AuditLog> {
+        self.audit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Load every plugin that is not already known.
+    pub fn discover(&self) -> Vec<String> {
+        let loaded = self.plugins.discover();
+        // Stamp what was just loaded; otherwise the reload pass below sees an
+        // unknown timestamp and reloads every new plugin a second time.
+        for id in &loaded {
+            if let Some(modified) = self.plugins.info(id).and_then(|info| {
+                std::fs::metadata(info.dir.join("plugin.toml"))
+                    .and_then(|m| m.modified())
+                    .ok()
+            }) {
+                self.record_stamp(id, modified);
+            }
+        }
+        loaded
+    }
+
+    /// Unload plugins whose directory has gone away, and reload the ones whose
+    /// manifest changed.
+    ///
+    /// The three outcomes are reported separately: "a plugin appeared", "a
+    /// plugin was removed" and "a plugin changed" are different events, and
+    /// lumping them into one "touched" list produced log lines claiming a
+    /// reload that never happened.
+    pub fn sync(&self) -> PluginChanges {
+        let removed = self.plugins.prune_missing();
+        // `self.discover` rather than `self.plugins.discover`: it also records
+        // the manifest stamp, without which the reload pass below immediately
+        // reloads whatever was just loaded.
+        let added = self.discover();
+        let mut reloaded = Vec::new();
+
+        for info in self.plugins.list() {
+            if added.contains(&info.id) {
+                continue;
+            }
+            let manifest_path = info.dir.join("plugin.toml");
+            let Ok(modified) = std::fs::metadata(&manifest_path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if self
+                .stamp_of(&info.id)
+                .is_some_and(|known| known >= modified)
+            {
+                continue;
+            }
+            // Record the new stamp before reloading so a manifest that fails to
+            // parse does not cause a reload attempt on every tick.
+            self.record_stamp(&info.id, modified);
+            if info.state.is_enabled() && self.plugins.enable(&info.id).is_ok() {
+                reloaded.push(info.id);
+            }
+        }
+
+        PluginChanges {
+            added,
+            removed,
+            reloaded,
+        }
+    }
+
+    fn stamp_of(&self, id: &str) -> Option<SystemTime> {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+    }
+
+    fn record_stamp(&self, id: &str, at: SystemTime) {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), at);
+    }
+
+    pub fn plugins(&self) -> Vec<PluginInfo> {
+        self.plugins.list()
+    }
+
+    pub fn plugin_dir(&self) -> Option<&Path> {
+        self.plugins.plugin_dir()
+    }
+
+    /// Watch the plugin directory in the background until the process exits.
+    ///
+    /// The thread is detached on purpose: it lives as long as the host, and the
+    /// host lives as long as the application.
+    pub fn start_watcher(self: &Arc<Self>) {
+        if self.plugins.plugin_dir().is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("flint-plugins".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(WATCH_INTERVAL);
+                    let Some(host) = weak.upgrade() else {
+                        // The application is shutting down.
+                        return;
+                    };
+                    let changes = host.sync();
+                    for id in changes.added {
+                        tracing::info!(target: "flint", plugin = %id, "plugin appeared");
+                    }
+                    for id in changes.removed {
+                        tracing::info!(target: "flint", plugin = %id, "plugin disappeared");
+                    }
+                    for id in changes.reloaded {
+                        tracing::info!(target: "flint", plugin = %id, "plugin manifest changed, reloaded");
+                    }
+                }
+            })
+            .ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_without_a_plugin_directory_still_serves_queries() {
+        let host = Host::new(None);
+        assert!(host.plugins().is_empty());
+        assert!(
+            host.engine()
+                .search(&flint_protocol::Query::new("x"))
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn discover_loads_a_plugin_and_sync_removes_it() {
+        let dir = std::env::temp_dir().join(format!("flint-host-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin = dir.join("demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            r#"
+schema = "spark/1"
+id = "dev.example.demo"
+name = "Demo"
+version = "0.1.0"
+entry = "/bin/cat"
+"#,
+        )
+        .unwrap();
+
+        let host = Host::new(Some(dir.clone()));
+        // `/bin/cat` is not a protocol speaker, so loading will fail - but it
+        // must fail as a recorded plugin, not as a panic.
+        host.discover();
+        let plugins = host.plugins();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].id, "dev.example.demo");
+
+        std::fs::remove_dir_all(&plugin).unwrap();
+        let changes = host.sync();
+        assert_eq!(changes.removed, vec!["dev.example.demo".to_string()]);
+        assert!(host.plugins().is_empty(), "a deleted plugin must disappear");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

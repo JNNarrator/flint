@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use flint_config::{Action, Keymap};
 use flint_core::SlabIndex;
-use flint_host::{Engine, ProviderRegistry};
+use flint_host::{Engine, Host};
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
@@ -39,6 +39,11 @@ const SCOPE_ROW_HEIGHT: f32 = 24.0;
 pub struct LauncherView {
     state: LauncherState,
     engine: Arc<Engine>,
+    /// Held only to keep the plugin watcher alive: the watcher keeps a weak
+    /// reference and exits when the host is dropped, which would silently
+    /// disable hot-plug. Never read directly, hence the allow.
+    #[allow(dead_code)]
+    host: Arc<Host>,
     focus_handle: FocusHandle,
     /// Every key the shell reacts to is looked up here. Nothing in this file
     /// names a key directly, which is what makes a settings panel possible
@@ -75,13 +80,21 @@ pub struct LauncherView {
 
 impl LauncherView {
     pub fn new(index: Arc<SlabIndex>, keymap: Keymap, cx: &mut Context<Self>) -> Self {
-        let mut registry = ProviderRegistry::new();
-        registry.register(Arc::new(FilesPlugin::new(index)));
-        let engine = Arc::new(Engine::new(registry));
+        let host = Host::new(Some(flint_platform::plugins_dir()));
+        host.registry().register(Arc::new(FilesPlugin::new(index)));
+        host.discover();
+        host.start_watcher();
+        let engine = host.engine();
+        tracing::info!(
+            target: "flint",
+            plugins = host.plugins().len(),
+            "host ready"
+        );
 
         Self {
             state: LauncherState::default(),
             engine,
+            host,
             focus_handle: cx.focus_handle(),
             keymap,
             icons: crate::icons::IconCache::new(),
@@ -112,7 +125,7 @@ impl LauncherView {
     fn source_label(&self, source: &str) -> String {
         self.engine
             .source_name(source)
-            .unwrap_or(source)
+            .unwrap_or_else(|| source.to_string())
             .to_string()
     }
 

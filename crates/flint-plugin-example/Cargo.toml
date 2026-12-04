@@ -1,0 +1,18 @@
+[package]
+name = "flint-plugin-example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference sidecar plugin: the smallest thing that speaks the Spark protocol"
+
+[[bin]]
+name = "flint-plugin-example"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+flint-host = { path = "../flint-host" }
+flint-protocol = { path = "../flint-protocol" }

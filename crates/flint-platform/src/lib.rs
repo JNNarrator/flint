@@ -293,3 +293,9 @@ pub fn frecency_path() -> PathBuf {
 pub fn config_path() -> PathBuf {
     data_dir().join("config.toml")
 }
+
+/// Where sidecar plugins live: one directory per plugin, each with a
+/// `plugin.toml`. Dropping a directory in here installs a plugin.
+pub fn plugins_dir() -> PathBuf {
+    data_dir().join("plugins")
+}

@@ -1,12 +1,26 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use flint_protocol::{Detail, LauncherItem, Query, QueryResult};
 
-use crate::provider::ProviderRegistry;
+use crate::provider::{Provider, ProviderRegistry};
+
+/// Which provider the query is narrowed to, and the text left for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// Provider id.
+    pub provider: String,
+    /// Provider display name, for the hint line.
+    pub display: String,
+    /// The keyword the user typed.
+    pub keyword: String,
+    /// Everything after the keyword, trimmed.
+    pub text: String,
+}
 
 /// Fans a query out to every provider and merges the results.
 pub struct Engine {
-    registry: ProviderRegistry,
+    registry: Arc<ProviderRegistry>,
     /// Hard cap on merged results handed to the UI.
     pub max_results: usize,
     /// Per-provider cap. Providers that return more than this are truncated
@@ -15,7 +29,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(registry: ProviderRegistry) -> Self {
+    pub fn new(registry: Arc<ProviderRegistry>) -> Self {
         Self {
             registry,
             max_results: 100,
@@ -23,17 +37,15 @@ impl Engine {
         }
     }
 
-    pub fn registry(&self) -> &ProviderRegistry {
+    pub fn registry(&self) -> &Arc<ProviderRegistry> {
         &self.registry
     }
 
     /// Display name for a source id, for the list's section headers.
-    pub fn source_name(&self, source: &str) -> Option<&'static str> {
+    pub fn source_name(&self, source: &str) -> Option<String> {
         self.registry
-            .providers()
-            .iter()
-            .find(|provider| provider.id() == source)
-            .map(|provider| provider.display_name())
+            .get(source)
+            .map(|provider| provider.display_name().to_string())
     }
 
     /// How many distinct sources produced this result set. A single-source
@@ -48,50 +60,70 @@ impl Engine {
     /// Ask the provider that produced this item to describe it.
     ///
     /// Routed by `source` rather than by asking everyone: a plugin should only
-    /// ever see its own items.
+    /// ever see its own items. A provider that was unloaded mid-session simply
+    /// has nothing to say, which is the correct degradation.
     pub fn detail(&self, item: &LauncherItem) -> Option<Detail> {
         let source = item.source.as_deref()?;
-        self.registry
-            .providers()
-            .iter()
-            .find(|provider| provider.id() == source)
-            .and_then(|provider| provider.detail(item))
+        self.registry.get(source)?.detail(item)
+    }
+
+    /// Detect a `keyword rest` query.
+    ///
+    /// The space is required: without it, typing "f" on the way to "finder"
+    /// would flash into the files scope. A keyword only takes effect once the
+    /// user commits to it.
+    pub fn scope_for(&self, input: &str) -> Option<Scope> {
+        let trimmed = input.trim_start();
+        let (head, rest) = trimmed.split_once(char::is_whitespace)?;
+        if head.is_empty() {
+            return None;
+        }
+        let provider = self
+            .registry
+            .snapshot()
+            .into_iter()
+            .find(|p| p.keyword().is_some_and(|k| k.eq_ignore_ascii_case(head)))?;
+        Some(Scope {
+            provider: provider.id().to_string(),
+            display: provider.display_name().to_string(),
+            keyword: provider.keyword().unwrap_or_default().to_string(),
+            text: rest.trim_start().to_string(),
+        })
     }
 
     pub fn search(&self, query: &Query) -> QueryResult {
         let started = Instant::now();
         let raw = query.text.trim();
 
+        // One snapshot per query: an unload that lands mid-query cannot pull a
+        // provider out from under us, and no lock is held while plugin code runs.
+        let snapshot = self.registry.snapshot();
+
         // A keyword narrows the search to one provider and strips itself from
         // the text, so the provider never has to know about keywords.
         let scope = self.scope_for(raw);
-        let (needle, providers): (String, Vec<&std::sync::Arc<dyn crate::provider::Provider>>) =
-            match &scope {
-                Some(scope) => (
-                    scope.text.trim().to_lowercase(),
-                    self.registry
-                        .providers()
-                        .iter()
-                        .filter(|p| p.id() == scope.provider)
-                        .collect(),
-                ),
-                None => (
-                    raw.to_lowercase(),
-                    self.registry.providers().iter().collect(),
-                ),
-            };
+        let (needle, providers): (String, Vec<Arc<dyn Provider>>) = match &scope {
+            Some(scope) => (
+                scope.text.trim().to_lowercase(),
+                snapshot
+                    .into_iter()
+                    .filter(|p| p.id() == scope.provider)
+                    .collect(),
+            ),
+            None => (raw.to_lowercase(), snapshot),
+        };
 
         if needle.is_empty() {
             return QueryResult::default();
         }
 
-        let mut items = Vec::with_capacity(self.per_provider * self.registry.len().max(1));
+        let mut items = Vec::with_capacity(self.per_provider * providers.len().max(1));
         let mut truncated = false;
-
         let scoped_query = Query {
-            text: needle.clone(),
+            text: needle,
             generation: query.generation,
         };
+
         for provider in providers {
             let mut produced = provider.query(&scoped_query, self.per_provider);
             if produced.len() >= self.per_provider {
@@ -114,90 +146,35 @@ impl Engine {
     }
 }
 
-/// Which provider the query is narrowed to, and the text left for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Scope {
-    /// Provider id.
-    pub provider: &'static str,
-    /// Provider display name, for the hint line.
-    pub display: &'static str,
-    /// The keyword the user typed.
-    pub keyword: &'static str,
-    /// Everything after the keyword, trimmed.
-    pub text: String,
-}
-
-impl Engine {
-    /// Detect a `keyword rest` query.
-    ///
-    /// The space is required: without it, typing "f" on the way to "finder"
-    /// would flash into the files scope. A keyword only takes effect once the
-    /// user commits to it.
-    pub fn scope_for(&self, input: &str) -> Option<Scope> {
-        let trimmed = input.trim_start();
-        let (head, rest) = match trimmed.split_once(char::is_whitespace) {
-            Some((head, rest)) => (head, rest.trim_start()),
-            None => return None,
-        };
-        if head.is_empty() {
-            return None;
-        }
-        let provider = self
-            .registry
-            .providers()
-            .iter()
-            .find(|p| p.keyword().is_some_and(|k| k.eq_ignore_ascii_case(head)))?;
-        Some(Scope {
-            provider: provider.id(),
-            display: provider.display_name(),
-            keyword: provider.keyword().unwrap_or_default(),
-            text: rest.to_string(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use flint_protocol::{LauncherItem, Query};
-
     use super::*;
-    use crate::provider::{Provider, ProviderRegistry};
+
+    use flint_protocol::LauncherItem;
 
     struct Fixed(&'static str, f32);
 
     impl Provider for Fixed {
-        fn id(&self) -> &'static str {
+        fn id(&self) -> &str {
             self.0
         }
-
         fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
-            // Providers rank and score their own candidates; the engine only
-            // merges and sorts across them.
             let mut item = LauncherItem::new(1, self.0).source(self.0);
             item.score = self.1;
             vec![item]
         }
     }
 
-    fn engine() -> Engine {
-        let mut registry = ProviderRegistry::new();
-        registry.register(Arc::new(Fixed("low", 1.0)));
-        registry.register(Arc::new(Fixed("high", 9.0)));
-        Engine::new(registry)
-    }
-
     struct Keyworded(&'static str, &'static str);
 
     impl Provider for Keyworded {
-        fn id(&self) -> &'static str {
+        fn id(&self) -> &str {
             self.0
         }
-        fn display_name(&self) -> &'static str {
+        fn display_name(&self) -> &str {
             self.1
         }
-        fn keyword(&self) -> Option<&'static str> {
+        fn keyword(&self) -> Option<&str> {
             Some(self.0)
         }
         fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
@@ -207,17 +184,73 @@ mod tests {
         }
     }
 
-    fn scoped_engine() -> Engine {
-        let mut registry = ProviderRegistry::new();
-        registry.register(Arc::new(Keyworded("files", "Files")));
-        registry.register(Arc::new(Keyworded("apps", "Apps")));
+    fn engine_with(providers: Vec<Arc<dyn Provider>>) -> Engine {
+        let registry = Arc::new(ProviderRegistry::new());
+        for provider in providers {
+            registry.register(provider);
+        }
         Engine::new(registry)
     }
 
     #[test]
+    fn merges_and_sorts_across_providers() {
+        let engine = engine_with(vec![
+            Arc::new(Fixed("low", 1.0)),
+            Arc::new(Fixed("high", 9.0)),
+        ]);
+        let result = engine.search(&Query::new("x"));
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].title, "high");
+    }
+
+    #[test]
+    fn empty_query_returns_nothing() {
+        let engine = engine_with(vec![Arc::new(Fixed("a", 1.0))]);
+        assert!(engine.search(&Query::new("  ")).items.is_empty());
+    }
+
+    #[test]
+    fn caps_total_results() {
+        let mut engine = engine_with(vec![Arc::new(Fixed("a", 1.0)), Arc::new(Fixed("b", 2.0))]);
+        engine.max_results = 1;
+        let result = engine.search(&Query::new("x"));
+        assert_eq!(result.items.len(), 1);
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn a_provider_unloaded_mid_session_disappears_from_results() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Fixed("gone", 5.0)));
+        registry.register(Arc::new(Fixed("stays", 1.0)));
+        let engine = Engine::new(registry.clone());
+
+        assert_eq!(engine.search(&Query::new("x")).items.len(), 2);
+        registry.unregister("gone");
+        let result = engine.search(&Query::new("x"));
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].source.as_deref(), Some("stays"));
+    }
+
+    #[test]
+    fn detail_of_an_unloaded_provider_is_none() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Fixed("gone", 1.0)));
+        let engine = Engine::new(registry.clone());
+        let item = LauncherItem::new(1, "x").source("gone");
+        registry.unregister("gone");
+        assert!(
+            engine.detail(&item).is_none(),
+            "a stale row must degrade, not panic"
+        );
+    }
+
+    #[test]
     fn keyword_requires_a_space() {
-        let engine = scoped_engine();
-        // Still typing the keyword: must not flash into the scope yet.
+        let engine = engine_with(vec![
+            Arc::new(Keyworded("files", "Files")),
+            Arc::new(Keyworded("apps", "Apps")),
+        ]);
         assert!(engine.scope_for("file").is_none());
         assert!(engine.scope_for("files").is_none());
         assert_eq!(engine.scope_for("files report").unwrap().text, "report");
@@ -225,7 +258,10 @@ mod tests {
 
     #[test]
     fn keyword_scopes_the_search_to_one_provider() {
-        let engine = scoped_engine();
+        let engine = engine_with(vec![
+            Arc::new(Keyworded("files", "Files")),
+            Arc::new(Keyworded("apps", "Apps")),
+        ]);
         let result = engine.search(&Query::new("files report"));
         assert_eq!(result.items.len(), 1, "only the scoped provider may answer");
         assert_eq!(result.items[0].source.as_deref(), Some("files"));
@@ -233,35 +269,11 @@ mod tests {
 
     #[test]
     fn unknown_keyword_is_just_text() {
-        let engine = scoped_engine();
+        let engine = engine_with(vec![
+            Arc::new(Keyworded("files", "Files")),
+            Arc::new(Keyworded("apps", "Apps")),
+        ]);
         assert!(engine.scope_for("nothing here").is_none());
-        // And it must not silently produce an empty list.
-        let result = engine.search(&Query::new("nothing here"));
-        assert_eq!(
-            result.items.len(),
-            2,
-            "an unknown keyword searches normally"
-        );
-    }
-
-    #[test]
-    fn merges_and_sorts_across_providers() {
-        let result = engine().search(&Query::new("x"));
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.items[0].title, "high");
-    }
-
-    #[test]
-    fn empty_query_returns_nothing() {
-        assert!(engine().search(&Query::new("  ")).items.is_empty());
-    }
-
-    #[test]
-    fn caps_total_results() {
-        let mut e = engine();
-        e.max_results = 1;
-        let result = e.search(&Query::new("x"));
-        assert_eq!(result.items.len(), 1);
-        assert!(result.truncated);
+        assert_eq!(engine.search(&Query::new("nothing here")).items.len(), 2);
     }
 }

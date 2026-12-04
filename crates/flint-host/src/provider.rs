@@ -1,18 +1,20 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use flint_protocol::{Detail, ItemId, LauncherItem, Query};
 
 /// A source of launcher items.
 ///
-/// Built-in providers implement this today; WASM and sidecar plugins will
-/// implement the same trait through an adapter, so the engine never learns
-/// where an item came from.
+/// Built-in providers implement this directly; sidecar plugins implement it
+/// through an adapter, so the engine never learns where an item came from.
+///
+/// Ids and names are `&str` rather than `&'static str` because plugins are
+/// loaded at runtime: a compiled-in constant is the exception now, not the rule.
 pub trait Provider: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
 
     /// Human name shown in the result list when several sources contribute.
     /// Defaults to the id so a plugin that never sets one still renders.
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         self.id()
     }
 
@@ -20,7 +22,7 @@ pub trait Provider: Send + Sync {
     ///
     /// A keyword is how a user says "I mean this plugin" without a menu. It is
     /// optional: most providers only want to contribute to the global list.
-    fn keyword(&self) -> Option<&'static str> {
+    fn keyword(&self) -> Option<&str> {
         None
     }
 
@@ -38,9 +40,15 @@ pub trait Provider: Send + Sync {
     }
 }
 
+/// The live set of providers.
+///
+/// Interior mutability is deliberate: plugins are loaded and unloaded while the
+/// UI holds an `Arc<Engine>`. Callers take a [`snapshot`](Self::snapshot) for
+/// each query so no lock is held while plugin code runs - a slow or hung plugin
+/// must not block the registry for everyone else.
 #[derive(Default)]
 pub struct ProviderRegistry {
-    providers: Vec<Arc<dyn Provider>>,
+    providers: RwLock<Vec<Arc<dyn Provider>>>,
 }
 
 impl ProviderRegistry {
@@ -48,25 +56,141 @@ impl ProviderRegistry {
         Self::default()
     }
 
-    pub fn register(&mut self, provider: Arc<dyn Provider>) {
-        self.providers.push(provider);
+    /// Add a provider. Replaces any existing provider with the same id, which
+    /// is what a plugin reload needs.
+    pub fn register(&self, provider: Arc<dyn Provider>) {
+        let id = provider.id().to_string();
+        let mut providers = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        providers.retain(|existing| existing.id() != id);
+        providers.push(provider);
     }
 
-    pub fn providers(&self) -> &[Arc<dyn Provider>] {
-        &self.providers
+    /// Remove a provider by id. Returns it so the caller can report what was
+    /// unloaded; dropping it here would also work, but the caller may want to
+    /// know whether anything was there.
+    pub fn unregister(&self, id: &str) -> Option<Arc<dyn Provider>> {
+        let mut providers = self.providers.write().unwrap_or_else(|e| e.into_inner());
+        let index = providers.iter().position(|provider| provider.id() == id)?;
+        Some(providers.remove(index))
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<dyn Provider>> {
+        let providers = self.providers.read().unwrap_or_else(|e| e.into_inner());
+        providers
+            .iter()
+            .find(|provider| provider.id() == id)
+            .cloned()
+    }
+
+    /// A stable view for one query.
+    ///
+    /// Cloning `Arc`s is cheap and means an unload that happens mid-query does
+    /// not yank a provider out from under the engine.
+    pub fn snapshot(&self) -> Vec<Arc<dyn Provider>> {
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn len(&self) -> usize {
-        self.providers.len()
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.providers.is_empty()
+        self.len() == 0
     }
 
     /// Give each provider its own id-scoped numeric range so item ids from
     /// different providers can never collide when merged.
     pub fn id_base(&self, provider_index: usize) -> ItemId {
         (provider_index as u64) << 32
+    }
+}
+
+/// A provider that answers nothing. Shared by other modules' tests so they do
+/// not each invent one.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub struct Stub(pub &'static str);
+
+    impl Provider for Stub {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stub(&'static str);
+
+    impl Provider for Stub {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn register_and_unregister_round_trip() {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(Stub("a")));
+        assert_eq!(registry.len(), 1);
+        assert!(registry.unregister("a").is_some());
+        assert_eq!(registry.len(), 0);
+        assert!(
+            registry.unregister("a").is_none(),
+            "removing twice is a no-op"
+        );
+    }
+
+    #[test]
+    fn registering_the_same_id_replaces() {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(Stub("a")));
+        registry.register(Arc::new(Stub("a")));
+        assert_eq!(
+            registry.len(),
+            1,
+            "a reload must not duplicate the provider"
+        );
+    }
+
+    #[test]
+    fn snapshot_survives_a_later_unregister() {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(Stub("a")));
+        let snapshot = registry.snapshot();
+        registry.unregister("a");
+        // The query that already started keeps working.
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn dropping_the_registry_releases_providers() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = Arc::new(Stub("a"));
+        registry.register(provider.clone());
+        assert_eq!(Arc::strong_count(&provider), 2);
+        registry.unregister("a");
+        assert_eq!(
+            Arc::strong_count(&provider),
+            1,
+            "unload must drop the host's reference"
+        );
     }
 }

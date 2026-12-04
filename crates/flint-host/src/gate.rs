@@ -1,25 +1,35 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use flint_protocol::{Capability, Risk};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Denial {
-    #[error("plugin did not declare capability {0:?}")]
-    Undeclared(Capability),
-    #[error("capability {0:?} requires explicit user confirmation")]
-    NeedsConfirmation(Capability),
+    #[error("plugin {plugin:?} did not declare capability {capability:?}")]
+    Undeclared {
+        plugin: String,
+        capability: Capability,
+    },
+    #[error("plugin {plugin:?}: capability {capability:?} requires explicit user confirmation")]
+    NeedsConfirmation {
+        plugin: String,
+        capability: Capability,
+    },
     #[error("host is in safe mode; all privileged operations are suspended")]
     SafeMode,
 }
 
 /// The single choke point for privileged operations.
 ///
-/// The gate does not execute anything itself — it answers "may this run?".
-/// Execution lives in the capability implementations so that the decision can
-/// be audited independently of the effect.
+/// The gate does not execute anything itself - it answers "may this plugin run
+/// this?". Execution lives in the capability implementations so that the
+/// decision can be audited independently of the effect.
+///
+/// Grants are **per plugin**. A shared grant set would mean that approving
+/// `fs.read` for a file search plugin silently grants it to every other plugin,
+/// which is exactly the confusion the capability model exists to prevent.
 #[derive(Debug, Default)]
 pub struct CapabilityGate {
-    granted: HashSet<Capability>,
+    grants: HashMap<String, HashSet<Capability>>,
     safe_mode: bool,
 }
 
@@ -38,30 +48,65 @@ impl CapabilityGate {
         self.safe_mode
     }
 
-    pub fn grant(&mut self, capability: Capability) {
-        self.granted.insert(capability);
+    pub fn grant(&mut self, plugin: &str, capability: Capability) {
+        self.grants
+            .entry(plugin.to_string())
+            .or_default()
+            .insert(capability);
     }
 
-    pub fn revoke(&mut self, capability: Capability) -> bool {
-        self.granted.remove(&capability)
+    pub fn revoke(&mut self, plugin: &str, capability: Capability) -> bool {
+        self.grants
+            .get_mut(plugin)
+            .is_some_and(|set| set.remove(&capability))
     }
 
-    pub fn is_granted(&self, capability: Capability) -> bool {
-        self.granted.contains(&capability)
+    /// Drop everything a plugin was granted. Called when it is unloaded, so a
+    /// reinstalled plugin starts from a clean slate instead of inheriting the
+    /// old one's permissions.
+    pub fn forget(&mut self, plugin: &str) -> bool {
+        self.grants.remove(plugin).is_some()
+    }
+
+    pub fn is_granted(&self, plugin: &str, capability: Capability) -> bool {
+        self.grants
+            .get(plugin)
+            .is_some_and(|set| set.contains(&capability))
+    }
+
+    pub fn grants_for(&self, plugin: &str) -> Vec<Capability> {
+        let mut out: Vec<Capability> = self
+            .grants
+            .get(plugin)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        out.sort_by_key(|c| *c as u8);
+        out
     }
 
     /// `confirmed` is whether the user approved *this specific* execution.
     /// High and critical risk capabilities never pass on a standing grant
     /// alone; that is the whole point of the Plan -> Preview -> Confirm loop.
-    pub fn check(&self, capability: Capability, confirmed: bool) -> Result<(), Denial> {
+    pub fn check(
+        &self,
+        plugin: &str,
+        capability: Capability,
+        confirmed: bool,
+    ) -> Result<(), Denial> {
         if self.safe_mode && capability.risk() >= Risk::Medium {
             return Err(Denial::SafeMode);
         }
-        if !self.granted.contains(&capability) {
-            return Err(Denial::Undeclared(capability));
+        if !self.is_granted(plugin, capability) {
+            return Err(Denial::Undeclared {
+                plugin: plugin.to_string(),
+                capability,
+            });
         }
         if capability.needs_confirmation() && !confirmed {
-            return Err(Denial::NeedsConfirmation(capability));
+            return Err(Denial::NeedsConfirmation {
+                plugin: plugin.to_string(),
+                capability,
+            });
         }
         Ok(())
     }
@@ -74,39 +119,57 @@ mod tests {
     #[test]
     fn undeclared_capability_is_denied() {
         let gate = CapabilityGate::new();
-        assert_eq!(
-            gate.check(Capability::FsRead, false),
-            Err(Denial::Undeclared(Capability::FsRead))
-        );
+        assert!(matches!(
+            gate.check("a", Capability::FsRead, false),
+            Err(Denial::Undeclared { .. })
+        ));
     }
 
     #[test]
     fn low_risk_passes_on_grant_alone() {
         let mut gate = CapabilityGate::new();
-        gate.grant(Capability::FsRead);
-        assert!(gate.check(Capability::FsRead, false).is_ok());
+        gate.grant("a", Capability::FsRead);
+        assert!(gate.check("a", Capability::FsRead, false).is_ok());
     }
 
     #[test]
     fn high_risk_requires_per_call_confirmation() {
         let mut gate = CapabilityGate::new();
-        gate.grant(Capability::FsTrash);
-        assert_eq!(
-            gate.check(Capability::FsTrash, false),
-            Err(Denial::NeedsConfirmation(Capability::FsTrash))
-        );
-        assert!(gate.check(Capability::FsTrash, true).is_ok());
+        gate.grant("a", Capability::FsTrash);
+        assert!(matches!(
+            gate.check("a", Capability::FsTrash, false),
+            Err(Denial::NeedsConfirmation { .. })
+        ));
+        assert!(gate.check("a", Capability::FsTrash, true).is_ok());
+    }
+
+    #[test]
+    fn grants_do_not_leak_between_plugins() {
+        let mut gate = CapabilityGate::new();
+        gate.grant("a", Capability::FsRead);
+        // The whole point of per-plugin buckets.
+        assert!(gate.check("b", Capability::FsRead, false).is_err());
+        assert!(gate.check("a", Capability::FsRead, false).is_ok());
+    }
+
+    #[test]
+    fn forgetting_a_plugin_drops_its_grants() {
+        let mut gate = CapabilityGate::new();
+        gate.grant("a", Capability::FsRead);
+        assert!(gate.forget("a"));
+        assert!(!gate.is_granted("a", Capability::FsRead));
+        assert!(gate.grants_for("a").is_empty());
     }
 
     #[test]
     fn safe_mode_blocks_medium_and_above_only() {
         let mut gate = CapabilityGate::new();
-        gate.grant(Capability::FsRead);
-        gate.grant(Capability::ProcessKill);
+        gate.grant("a", Capability::FsRead);
+        gate.grant("a", Capability::ProcessKill);
         gate.set_safe_mode(true);
-        assert!(gate.check(Capability::FsRead, false).is_ok());
+        assert!(gate.check("a", Capability::FsRead, false).is_ok());
         assert_eq!(
-            gate.check(Capability::ProcessKill, true),
+            gate.check("a", Capability::ProcessKill, true),
             Err(Denial::SafeMode)
         );
     }
