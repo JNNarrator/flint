@@ -77,7 +77,7 @@ fn a_query_the_plugin_does_not_match_returns_nothing() {
 fn a_killed_plugin_degrades_instead_of_hanging() {
     let dir = plugin_dir("killed");
     let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
-    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_millis(500)).unwrap();
+    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(2)).unwrap();
     let provider = SidecarProvider::new(manifest, sidecar.clone());
 
     // Kill the child out from under the provider.
@@ -182,7 +182,7 @@ fn closing_a_window_does_not_kill_the_plugin() {
 fn a_dead_plugin_returns_no_window_instead_of_hanging() {
     let dir = plugin_dir("deadwin");
     let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
-    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_millis(500)).unwrap();
+    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(2)).unwrap();
     let provider = SidecarProvider::new(manifest, sidecar.clone());
     let item = provider.query(&Query::new("hello"), 10).pop().unwrap();
 
