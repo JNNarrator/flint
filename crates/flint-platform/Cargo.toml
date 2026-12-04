@@ -6,6 +6,7 @@ license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"
+winreg = "0.55"
 
 [target.'cfg(not(windows))'.dependencies]
 dirs = "6"
@@ -13,8 +14,12 @@ dirs = "6"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 [dependencies]
 notify = "8"
+thiserror.workspace = true
 flint-core.workspace = true
 rustc-hash.workspace = true
 tracing.workspace = true

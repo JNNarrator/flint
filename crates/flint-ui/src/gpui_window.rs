@@ -35,6 +35,8 @@ const IDLE_BODY_HEIGHT: f32 = 132.0;
 const ICON_SIZE: f32 = 26.0;
 const DETAIL_WIDTH: f32 = 360.0;
 const SCOPE_ROW_HEIGHT: f32 = 24.0;
+/// Autostart, appearance, glass.
+const SETTINGS_ROWS: usize = 3;
 
 pub struct LauncherView {
     state: LauncherState,
@@ -80,6 +82,13 @@ pub struct LauncherView {
     /// event listener re-enters the app state and panics.
     pending_hide: bool,
     pending_show: bool,
+    /// Cached autostart state.
+    ///
+    /// Reading it runs `launchctl list`, which is a process spawn - far too
+    /// expensive to do per frame. It is refreshed when the settings page opens
+    /// and after a toggle, which are the only moments it can change while the
+    /// launcher is on screen.
+    autostart: flint_platform::autostart::AutostartState,
 }
 
 impl LauncherView {
@@ -118,6 +127,7 @@ impl LauncherView {
             suppress_hide_until: None,
             pending_hide: false,
             pending_show: false,
+            autostart: flint_platform::autostart::AutostartState::Disabled,
         }
     }
 
@@ -195,9 +205,18 @@ impl LauncherView {
         }
     }
 
+    /// Settings page height: input, separator, one row per setting, footer.
+    fn settings_height(&self, rows: usize) -> f32 {
+        INPUT_HEIGHT + 1.0 + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
+    }
+
     /// The panel grows and shrinks with the result count instead of leaving a
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
+        // Settings has a fixed row count; the result list does not.
+        if self.state.settings_open() {
+            return self.settings_height(SETTINGS_ROWS);
+        }
         let rows = self.state.visible().len().min(WINDOW_ROWS);
         let body = if rows == 0 {
             IDLE_BODY_HEIGHT
@@ -220,6 +239,9 @@ impl Focusable for LauncherView {
 }
 
 impl Render for LauncherView {
+    /// Returns `impl IntoElement` rather than `AnyElement` so the signature
+    /// matches the trait; both paths box into `AnyElement` so the early return
+    /// for the settings page type-checks.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.state.theme();
         self.sync_window_size(window);
@@ -251,7 +273,9 @@ impl Render for LauncherView {
                     } else {
                         theme.input_text
                     }))
-                    .child(SharedString::from(if self.state.input.is_empty() {
+                    .child(SharedString::from(if self.state.settings_open() {
+                        "设置".to_string()
+                    } else if self.state.input.is_empty() {
                         "搜索应用与文件…".to_string()
                     } else {
                         self.state.input.clone()
@@ -328,6 +352,43 @@ impl Render for LauncherView {
             }
         }
 
+        // Settings replaces the list rather than floating over it: a modal over
+        // the results would need its own focus rules, and there is nothing
+        // behind it worth reading.
+        if self.state.settings_open() {
+            let rows = self.settings_rows();
+            let selected = self.state.settings.unwrap_or(0);
+
+            let mut body = div().flex().flex_col().py(px(6.0));
+            for (index, (label, value)) in rows.iter().enumerate() {
+                body = body.child(settings_row(label, value, index == selected, theme));
+            }
+
+            return div()
+                .id("settings")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .w(px(PANEL_WIDTH))
+                .h(px(self.settings_height(rows.len())))
+                .bg(color(theme.panel))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(color(theme.panel_border))
+                .shadow_2xl()
+                .overflow_hidden()
+                .child(input)
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(body)
+                .child(footer(theme, &self.keymap, self.state.settings_open()))
+                .into_any_element();
+        }
+
         // The list keeps a fixed width whether or not the detail pane is open,
         // so opening a detail never reflows the rows the user is looking at.
         // Scope hint: which plugin the keyword narrowed to. One line, only
@@ -393,8 +454,40 @@ impl Render for LauncherView {
             .shadow_2xl()
             .overflow_hidden()
             .child(body_row)
-            .child(footer(theme, &self.keymap))
+            .child(footer(theme, &self.keymap, self.state.settings_open()))
+            .into_any_element()
     }
+}
+
+/// One settings row: label on the left, current value on the right.
+fn settings_row(label: &str, value: &str, selected: bool, theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(ROW_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .text_color(color(if selected {
+                    theme.item_selected_text
+                } else {
+                    theme.item_text
+                }))
+                .child(SharedString::from(label.to_string())),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(color(if selected {
+                    theme.accent
+                } else {
+                    theme.item_subtitle
+                }))
+                .child(SharedString::from(value.to_string())),
+        )
 }
 
 /// A plugin group header. Deliberately small and quiet: it marks where one
@@ -541,7 +634,74 @@ impl LauncherView {
         }
     }
 
+    /// The settings page, as (label, value) pairs.
+    ///
+    /// Values are read live: the autostart row asks the OS every time, because
+    /// the user can change it in System Settings without telling us.
+    fn settings_rows(&self) -> Vec<(String, String)> {
+        vec![
+            ("开机启动".to_string(), self.autostart.label().to_string()),
+            (
+                "明暗主题".to_string(),
+                match self.state.appearance {
+                    crate::theme::Appearance::Dark => "深色",
+                    crate::theme::Appearance::Light => "浅色",
+                }
+                .to_string(),
+            ),
+            ("玻璃效果".to_string(), self.state.glass.label().to_string()),
+        ]
+    }
+
+    /// Enter on a settings row: cycle or toggle it.
+    fn activate_setting(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            0 => match flint_platform::autostart::toggle() {
+                Ok(state) => {
+                    tracing::info!(target: "flint", state = state.label(), "autostart toggled")
+                }
+                Err(error) => tracing::warn!(target: "flint", %error, "autostart toggle failed"),
+            },
+            1 => self.state.toggle_appearance(),
+            2 => self.state.cycle_glass(),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn on_settings_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.settings_rows().len();
+        match keystroke.key.as_str() {
+            "up" => self.state.move_settings(-1, rows),
+            "down" => self.state.move_settings(1, rows),
+            "enter" => {
+                if let Some(selected) = self.state.settings {
+                    self.activate_setting(selected, cx);
+                }
+            }
+            "escape" => {
+                // First escape closes settings; a second one dismisses.
+                self.state.escape();
+            }
+            _ => return,
+        }
+        // The settings page can change the panel height.
+        self.sync_window_size(window);
+        cx.notify();
+    }
+
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings is modal: typing must not reach the search box behind it.
+        if self.state.settings_open() {
+            self.on_settings_key(keystroke, window, cx);
+            return;
+        }
+
         // Text input is decided first: a printable character with no command
         // modifier is always text, even if some action happens to be bound to
         // that letter with a modifier.
@@ -573,6 +733,10 @@ impl LauncherView {
                     return;
                 }
                 self.sync_width(window);
+            }
+            Some(Action::OpenSettings) => {
+                self.state.open_settings();
+                self.sync_window_size(window);
             }
             Some(Action::ToggleAppearance) => self.state.toggle_appearance(),
             Some(Action::CycleGlass) => self.state.cycle_glass(),
@@ -690,7 +854,7 @@ fn row(
 
 /// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
 /// keep lying after the user edits their config.
-fn footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
+fn footer(theme: Theme, keymap: &Keymap, settings: bool) -> impl IntoElement {
     let hint = |action: Action, fallback: &str| {
         keymap
             .chord_for(action)
@@ -705,15 +869,24 @@ fn footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
         .px(px(18.0))
         .text_size(px(11.0))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(format!(
-            "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
-            hint(Action::MoveDown, "↓"),
-            hint(Action::Open, "⏎"),
-            hint(Action::ToggleAppearance, "Tab"),
-            hint(Action::CycleGlass, "⌘G"),
-            theme.glass.label(),
-            hint(Action::Dismiss, "Esc"),
-        )))
+        .child(SharedString::from(if settings {
+            format!(
+                "{} 选择 · {} 切换 · {} 返回",
+                hint(Action::MoveDown, "↓"),
+                hint(Action::Open, "⏎"),
+                hint(Action::Dismiss, "Esc"),
+            )
+        } else {
+            format!(
+                "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
+                hint(Action::MoveDown, "↓"),
+                hint(Action::Open, "⏎"),
+                hint(Action::ToggleAppearance, "Tab"),
+                hint(Action::CycleGlass, "⌘G"),
+                theme.glass.label(),
+                hint(Action::Dismiss, "Esc"),
+            )
+        }))
         // Stamped from the crate version so a release never ships a footer
         // that disagrees with `flint --version`.
         .child(SharedString::from(concat!(

@@ -32,6 +32,11 @@ pub struct LauncherState {
     /// enough for a launcher: the list stays visible beside it, so there is
     /// never more than one pane deep.
     pub detail: Option<Detail>,
+    /// Which settings row is selected, when the settings page is open.
+    ///
+    /// The rows themselves are derived from live state at render time - the
+    /// autostart row must reflect the OS, not a cached boolean.
+    pub settings: Option<usize>,
 }
 
 impl Default for LauncherState {
@@ -47,6 +52,7 @@ impl Default for LauncherState {
             took_us: 0,
             composing: false,
             detail: None,
+            settings: None,
         }
     }
 }
@@ -93,6 +99,7 @@ impl LauncherState {
         self.took_us = 0;
         self.composing = false;
         self.detail = None;
+        self.settings = None;
     }
 
     pub fn open_detail(&mut self, detail: Detail) {
@@ -105,6 +112,31 @@ impl LauncherState {
 
     pub fn detail_open(&self) -> bool {
         self.detail.is_some()
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings = Some(0);
+    }
+
+    pub fn close_settings(&mut self) -> bool {
+        self.settings.take().is_some()
+    }
+
+    pub fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Move the settings selection, clamped to `rows`.
+    pub fn move_settings(&mut self, delta: i32, rows: usize) {
+        let Some(selected) = self.settings else {
+            return;
+        };
+        if rows == 0 {
+            self.settings = Some(0);
+            return;
+        }
+        let next = selected as i32 + delta;
+        self.settings = Some(next.clamp(0, rows as i32 - 1) as usize);
     }
 
     pub fn push_char(&mut self, ch: char) {
@@ -120,6 +152,11 @@ impl LauncherState {
     /// Order matters: the detail pane is the innermost layer, so Escape has to
     /// close it before touching the query.
     pub fn escape(&mut self) -> bool {
+        // Settings is a modal layer: it closes before the detail pane, the
+        // query and the window.
+        if self.close_settings() {
+            return false;
+        }
         if self.close_detail() {
             return false;
         }

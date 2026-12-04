@@ -83,6 +83,11 @@ enum Command {
         /// Record id from a previous trash. Omit to list.
         id: Option<String>,
     },
+    /// Turn launch-at-login on or off, or report the current state.
+    Autostart {
+        /// on | off. Omit to report.
+        action: Option<String>,
+    },
     /// Show the audit trail.
     Audit {
         /// Only records for this plugin.
@@ -141,6 +146,7 @@ fn main() -> Result<()> {
         Command::Plugin { action } => cmd_plugin(action),
         Command::Trash { paths, yes } => cmd_trash(paths, yes),
         Command::Undo { id } => cmd_undo(id),
+        Command::Autostart { action } => cmd_autostart(action),
         Command::Audit { plugin, limit } => cmd_audit(plugin, limit),
         #[cfg(feature = "gui")]
         Command::Gui => cmd_gui(),
@@ -425,6 +431,33 @@ fn cmd_undo(id: Option<String>) -> Result<()> {
         println!("  失败 {}: {reason}", path.display());
     }
     Ok(())
+}
+
+fn cmd_autostart(action: Option<String>) -> Result<()> {
+    let current = platform::autostart::state();
+    match action.as_deref() {
+        None => {
+            println!("开机启动：{}", current.label());
+            if let platform::autostart::AutostartState::Unsupported(reason) = &current {
+                println!("  原因：{reason}");
+            }
+            if current == platform::autostart::AutostartState::RequiresApproval {
+                println!("  需要在「系统设置 → 通用 → 登录项」里批准");
+            }
+            Ok(())
+        }
+        Some("on") | Some("enable") => {
+            platform::autostart::set(true)?;
+            println!("开机启动：{}", platform::autostart::state().label());
+            Ok(())
+        }
+        Some("off") | Some("disable") => {
+            platform::autostart::set(false)?;
+            println!("开机启动：{}", platform::autostart::state().label());
+            Ok(())
+        }
+        Some(other) => anyhow::bail!("unknown action {other:?}; use on, off, or omit"),
+    }
 }
 
 fn cmd_audit(plugin: Option<String>, limit: usize) -> Result<()> {
