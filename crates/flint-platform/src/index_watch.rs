@@ -288,8 +288,9 @@ mod tests {
 
         let created = base.join("appeared.txt");
         std::fs::write(&created, b"hello").unwrap();
-        // Events carry resolved paths, so compare against the resolved form.
-        let expected = created.canonicalize().unwrap();
+        // Events carry resolved paths, so compare against the resolved form -
+        // normalised the same way the index normalises everything else.
+        let expected = flint_core::slab::normalize(&created.canonicalize().unwrap());
 
         // Debounce is 500 ms; allow a generous margin for CI.
         let deadline = Instant::now() + Duration::from_secs(10);

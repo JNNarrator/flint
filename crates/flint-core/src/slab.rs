@@ -164,10 +164,30 @@ const NODE_LEN: usize = NODE_BYTES;
 /// to change.
 const NODE_DELETED: usize = 12;
 
+/// Canonical form used for every path the index stores or looks up.
+///
+/// Windows `canonicalize` returns verbatim paths (`\\?\C:\...`) while
+/// filesystem events report the plain form. Without this the two never match and
+/// a watched file looks like a different file. On other platforms this is the
+/// identity function.
+pub fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest.to_string());
+        }
+    }
+    path.to_path_buf()
+}
+
 fn hash_path(path: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
+    normalize(path).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -202,7 +222,7 @@ impl SlabIndex {
     /// collision costs a miss rather than a wrong answer.
     pub fn find_path(&self, path: &Path) -> Option<u32> {
         let node = *self.by_path.get(&hash_path(path))?;
-        if self.path(node) == path && !self.is_deleted(node) {
+        if normalize(&self.path(node)) == normalize(path) && !self.is_deleted(node) {
             Some(node)
         } else {
             None
