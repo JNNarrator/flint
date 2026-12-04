@@ -115,6 +115,41 @@ impl Host {
         &self.gate
     }
 
+    /// Open a plugin's window, if it declared `ui.window`.
+    ///
+    /// The gate lives here rather than in the sidecar adapter because this is
+    /// where the audit log is: a refusal nobody can read is not a control.
+    pub fn open_window(
+        &self,
+        item: &flint_protocol::LauncherItem,
+    ) -> Option<flint_protocol::WindowRequest> {
+        let source = item.source.as_deref()?;
+
+        // Built-in providers are the host itself and are not subject to the
+        // manifest gate; they never reach here anyway, but the check is cheap.
+        if let Some(info) = self.plugins.list().iter().find(|info| info.id == source)
+            && !info
+                .capabilities
+                .contains(&flint_protocol::Capability::UiWindow)
+        {
+            self.audit().record(crate::audit::AuditRecord::now(
+                source,
+                flint_protocol::Capability::UiWindow,
+                crate::audit::ACTION_REFUSE,
+                false,
+                format!("plugin {} did not declare ui.window", source),
+            ));
+            tracing::warn!(
+                target: "flint",
+                plugin = source,
+                "window request refused: ui.window not declared"
+            );
+            return None;
+        }
+
+        self.engine.open_window(item)
+    }
+
     /// Build a plan, recording a refusal if it is rejected.
     ///
     /// Plan building is where most refusals happen (a protected path never

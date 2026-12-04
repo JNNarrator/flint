@@ -77,7 +77,7 @@ fn a_query_the_plugin_does_not_match_returns_nothing() {
 fn a_killed_plugin_degrades_instead_of_hanging() {
     let dir = plugin_dir("killed");
     let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
-    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(2)).unwrap();
+    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(5)).unwrap();
     let provider = SidecarProvider::new(manifest, sidecar.clone());
 
     // Kill the child out from under the provider.
@@ -182,7 +182,7 @@ fn closing_a_window_does_not_kill_the_plugin() {
 fn a_dead_plugin_returns_no_window_instead_of_hanging() {
     let dir = plugin_dir("deadwin");
     let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
-    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(2)).unwrap();
+    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_secs(5)).unwrap();
     let provider = SidecarProvider::new(manifest, sidecar.clone());
     let item = provider.query(&Query::new("hello"), 10).pop().unwrap();
 
@@ -197,6 +197,85 @@ fn a_dead_plugin_returns_no_window_instead_of_hanging() {
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "and it must not wait for the full timeout"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plugin_without_ui_window_cannot_open_one() {
+    // Discovery looks one level down: <plugins>/<name>/plugin.toml.
+    let root = plugin_dir("nogate");
+    let dir = root.join("example");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root.join("plugin.toml"), dir.join("plugin.toml")).unwrap();
+    std::fs::copy(
+        root.join("flint-plugin-example"),
+        dir.join("flint-plugin-example"),
+    )
+    .unwrap();
+
+    // Strip the declaration: the same binary, a manifest that asks for nothing.
+    let manifest_path = dir.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        text.replace("capabilities = [\"ui.window\"]", "capabilities = []"),
+    )
+    .unwrap();
+
+    let host = flint_host::Host::new(Some(root.clone()), None);
+    host.discover();
+    assert_eq!(host.plugins().len(), 1, "the plugin must still load");
+
+    let item = flint_protocol::LauncherItem::new(1, "window").source("dev.flint.example");
+    assert!(
+        host.open_window(&item).is_none(),
+        "a plugin that did not declare ui.window must not get one"
+    );
+
+    let refusals: Vec<_> = host
+        .audit()
+        .records()
+        .iter()
+        .filter(|record| {
+            record.capability == flint_protocol::Capability::UiWindow && !record.allowed
+        })
+        .cloned()
+        .collect();
+    assert_eq!(refusals.len(), 1, "the refusal must be auditable");
+    assert!(refusals[0].detail.contains("ui.window"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_declared_plugin_still_gets_its_window() {
+    let (provider, dir) = provider("gateok");
+    let root = dir.join("root");
+    let nested = root.join("example");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::copy(dir.join("plugin.toml"), nested.join("plugin.toml")).unwrap();
+    std::fs::copy(
+        dir.join("flint-plugin-example"),
+        nested.join("flint-plugin-example"),
+    )
+    .unwrap();
+
+    let host = flint_host::Host::new(Some(root.clone()), None);
+    host.discover();
+    assert_eq!(host.plugins().len(), 1);
+    assert!(
+        host.plugins()[0]
+            .capabilities
+            .contains(&flint_protocol::Capability::UiWindow),
+        "the manifest declares ui.window"
+    );
+
+    let item = provider.query(&Query::new("hello"), 10).pop().unwrap();
+    assert!(
+        host.open_window(&item).is_some(),
+        "a declared ui.window plugin keeps its window"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

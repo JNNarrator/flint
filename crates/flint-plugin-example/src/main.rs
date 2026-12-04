@@ -72,6 +72,9 @@ fn main() -> std::io::Result<()> {
                 );
                 json!({ "id": request.id, "result": Value::Null })
             }
+            // Deliberate crash, for the isolation test: the host must survive a
+            // plugin that dies mid-call.
+            "crash" => panic!("deliberate crash for the isolation test"),
             "ping" => json!({ "id": request.id, "result": "pong" }),
             other => json!({
                 "id": request.id,
@@ -167,9 +170,21 @@ fn handle_window_event(params: &Value) -> Value {
     *count += 1;
     let count = *count;
 
+    // Three view kinds, chosen by what the user typed. The demo exists to prove
+    // all three render, not to be useful.
     let view = if text.trim().is_empty() {
         json!({
             "Notice": { "level": "Info", "message": format!("第 {count} 次事件 · 还没有输入") }
+        })
+    } else if text.trim() == "list" {
+        json!({
+            "List": {
+                "items": [
+                    { "id": 1, "title": "列表项一", "subtitle": "由插件返回的 View::List" },
+                    { "id": 2, "title": "列表项二", "subtitle": "宿主用同一套行渲染器画" },
+                    { "id": 3, "title": "列表项三", "subtitle": "插件不碰像素" }
+                ]
+            }
         })
     } else {
         json!({

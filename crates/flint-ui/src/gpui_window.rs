@@ -1045,7 +1045,9 @@ impl LauncherView {
     /// A plugin that does not answer gets a log line, not an empty window:
     /// a page that never fills in is worse than one that never appears.
     fn open_plugin_page(&mut self, item: &flint_protocol::LauncherItem, cx: &mut Context<Self>) {
-        let Some(request) = self.engine.open_window(item) else {
+        // Through the host, not the engine: the host is where the capability
+        // gate and the audit log live.
+        let Some(request) = self.host.open_window(item) else {
             tracing::warn!(
                 target: "flint",
                 plugin = item.source.as_deref().unwrap_or("?"),
