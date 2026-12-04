@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_protocol::{Detail, LauncherItem, Query};
+use flint_protocol::{Detail, LauncherItem, Query, WindowEvent, WindowRequest, WindowResponse};
 use serde_json::Value;
 
 use crate::manifest::Manifest;
@@ -279,6 +279,65 @@ impl Provider for SidecarProvider {
                 tracing::warn!(target: "flint", plugin = %self.manifest.id, %error, "query failed");
                 Vec::new()
             }
+        }
+    }
+
+    fn open_window(&self, item: &LauncherItem) -> Option<WindowRequest> {
+        // The whole item, not just its id: a plugin usually needs the path or
+        // title to decide what the window should contain, and asking for it in
+        // a second round trip would double the open latency.
+        let params = serde_json::json!({ "item": item });
+        match self.sidecar.call("open_window", params) {
+            Ok(value) => match serde_json::from_value::<WindowRequest>(value) {
+                Ok(request) => Some(request),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "flint",
+                        plugin = %self.manifest.id,
+                        %error,
+                        "bad open_window response"
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                // No window rather than an empty one: a window that never fills
+                // in is worse than a log line saying the plugin did not answer.
+                tracing::warn!(target: "flint", plugin = %self.manifest.id, %error, "open_window failed");
+                None
+            }
+        }
+    }
+
+    fn window_event(&self, window: u64, event: &WindowEvent) -> Option<WindowResponse> {
+        // Flattened, not nested: the wire shape is
+        // `{"window":7,"kind":"Input","text":"..."}`, which is what a plugin
+        // author reads in the docs. Wrapping it in an `event` object would be
+        // an extra level nobody asked for.
+        let mut params = serde_json::to_value(event).unwrap_or(Value::Null);
+        if let Some(object) = params.as_object_mut() {
+            object.insert("window".to_string(), serde_json::json!(window));
+        }
+        match self.sidecar.call("window_event", params) {
+            Ok(value) => serde_json::from_value::<WindowResponse>(value).ok().or_else(|| {
+                // A timeout or a malformed reply keeps the previous view: a
+                // window that blanks while you type is worse than stale output.
+                tracing::warn!(target: "flint", plugin = %self.manifest.id, "bad window_event response");
+                None
+            }),
+            Err(error) => {
+                tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "window_event failed");
+                None
+            }
+        }
+    }
+
+    fn close_window(&self, window: u64) {
+        // Fire and forget: the trait returns nothing because nothing the user
+        // sees depends on the answer, and a closing window must not wait.
+        let params = serde_json::json!({ "window": window });
+        if let Err(error) = self.sidecar.call("close_window", params) {
+            tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "close_window failed");
         }
     }
 

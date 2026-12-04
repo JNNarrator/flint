@@ -94,3 +94,110 @@ fn a_killed_plugin_degrades_instead_of_hanging() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_plugin_opens_a_window_with_its_own_input() {
+    let (provider, dir) = provider("openwin");
+    let item = provider.query(&Query::new("hello"), 10).pop().unwrap();
+
+    let request = provider
+        .open_window(&item)
+        .expect("the plugin offers a window");
+    assert_eq!(request.title, "示例窗口");
+    assert!(
+        !request.input_label.is_empty(),
+        "a window must name its own input area; the search box is not it"
+    );
+    assert!(matches!(request.view, flint_protocol::View::Notice { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_events_round_trip_and_are_counted_per_window() {
+    let (provider, dir) = provider("events");
+    let event = |window: u64, text: &str| flint_protocol::WindowEvent {
+        window,
+        kind: flint_protocol::WindowEventKind::Input,
+        text: text.to_string(),
+    };
+
+    let first = provider
+        .window_event(7, &event(7, "abc"))
+        .expect("the plugin answers");
+    match first.view {
+        flint_protocol::View::Text { content, mono } => {
+            assert!(
+                content.contains("abc"),
+                "the reply echoes the input: {content}"
+            );
+            assert!(content.contains("第 1 次事件"));
+            assert!(mono);
+        }
+        other => panic!("expected a text view, got {other:?}"),
+    }
+
+    // A second window has its own counter: state is per window, not global.
+    let other = provider
+        .window_event(9, &event(9, "x"))
+        .expect("the plugin answers");
+    match other.view {
+        flint_protocol::View::Text { content, .. } => {
+            assert!(
+                content.contains("第 1 次事件"),
+                "window 9 counts separately: {content}"
+            )
+        }
+        other => panic!("expected a text view, got {other:?}"),
+    }
+
+    let again = provider.window_event(7, &event(7, "abcd")).unwrap();
+    match again.view {
+        flint_protocol::View::Text { content, .. } => {
+            assert!(
+                content.contains("第 2 次事件"),
+                "window 7 counted twice: {content}"
+            )
+        }
+        other => panic!("expected a text view, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_a_window_does_not_kill_the_plugin() {
+    let (provider, dir) = provider("closewin");
+    provider.close_window(7);
+
+    // The plugin must still answer afterwards: closing a window is not a
+    // lifecycle event for the process.
+    let items = provider.query(&Query::new("hello"), 10);
+    assert!(!items.is_empty(), "the plugin survives a window close");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dead_plugin_returns_no_window_instead_of_hanging() {
+    let dir = plugin_dir("deadwin");
+    let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
+    let sidecar = Sidecar::spawn_with_timeout(&manifest, &dir, Duration::from_millis(500)).unwrap();
+    let provider = SidecarProvider::new(manifest, sidecar.clone());
+    let item = provider.query(&Query::new("hello"), 10).pop().unwrap();
+
+    sidecar.kill_for_test();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = std::time::Instant::now();
+    assert!(
+        provider.open_window(&item).is_none(),
+        "a dead plugin opens nothing rather than an empty window"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "and it must not wait for the full timeout"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

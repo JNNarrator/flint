@@ -4,6 +4,8 @@ name = "示例插件"
 version = "0.1.0"
 description = "最小的 sidecar 插件：只返回数据，不申请任何能力"
 entry = "flint-plugin-example"
-# No capabilities: this plugin can only describe things, not do them.
-capabilities = []
+# ui.window: the plugin can ask the host to open a window of its own. It still
+# cannot touch the filesystem, spawn processes or read the clipboard - every
+# one of those would be another line here, and a line the user is shown.
+capabilities = ["ui.window"]
 keyword = "hello"

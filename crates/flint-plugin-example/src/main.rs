@@ -54,6 +54,24 @@ fn main() -> std::io::Result<()> {
                 "id": request.id,
                 "result": { "detail": handle_detail(&request.params) }
             }),
+            "open_window" => json!({
+                "id": request.id,
+                "result": handle_open_window()
+            }),
+            "window_event" => json!({
+                "id": request.id,
+                "result": handle_window_event(&request.params)
+            }),
+            "close_window" => {
+                open_windows().lock().unwrap().remove(
+                    &request
+                        .params
+                        .get("window")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                json!({ "id": request.id, "result": Value::Null })
+            }
             "ping" => json!({ "id": request.id, "result": "pong" }),
             other => json!({
                 "id": request.id,
@@ -106,6 +124,57 @@ fn handle_query(params: &Value) -> Vec<Item> {
             source: "dev.flint.example".to_string(),
         })
         .collect()
+}
+
+/// Windows this plugin currently has open.
+///
+/// The host owns the window; this is only the per-window state the plugin needs
+/// to answer events. Keyed by the id the host assigns.
+fn open_windows() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
+    static WINDOWS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    WINDOWS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn handle_open_window() -> Value {
+    json!({
+        "title": "示例窗口",
+        // The window has its own input area; the launcher's search box is not
+        // involved at all.
+        "input_label": "随便输点什么",
+        "input": "",
+        "icon": { "kind": "none" },
+        "view": {
+            "Notice": { "level": "Info", "message": "在下面输入，这里会实时显示" }
+        },
+        "retention": "Session"
+    })
+}
+
+fn handle_window_event(params: &Value) -> Value {
+    let window = params.get("window").and_then(Value::as_u64).unwrap_or(0);
+    let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+
+    // Count events per window so the demo proves events actually arrive, rather
+    // than merely that the window renders.
+    let mut windows = open_windows().lock().unwrap();
+    let count = windows.entry(window).or_insert(0);
+    *count += 1;
+    let count = *count;
+
+    let view = if text.trim().is_empty() {
+        json!({
+            "Notice": { "level": "Info", "message": format!("第 {count} 次事件 · 还没有输入") }
+        })
+    } else {
+        json!({
+            "Text": {
+                "content": format!("你输入了：{text}\n\n字符数 {} · 第 {count} 次事件", text.chars().count()),
+                "mono": true
+            }
+        })
+    };
+    json!({ "view": view })
 }
 
 fn handle_detail(params: &Value) -> Value {
