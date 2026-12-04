@@ -578,6 +578,10 @@ impl Provider for SidecarProvider {
         &self.manifest.id
     }
 
+    fn set_request_handler(&self, handler: crate::sidecar::RequestHandler) {
+        self.sidecar.set_handler(handler);
+    }
+
     fn display_name(&self) -> &str {
         &self.manifest.name
     }

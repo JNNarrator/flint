@@ -26,6 +26,8 @@ pub const ACTION_TRASH: &str = "trash";
 pub const ACTION_UNDO: &str = "undo";
 pub const ACTION_REFUSE: &str = "refuse";
 pub const ACTION_SKIP: &str = "skip";
+/// A capability a plugin asked the host to perform.
+pub const ACTION_CALL: &str = "call";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditRecord {

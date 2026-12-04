@@ -6,6 +6,7 @@
 //! gate says yes.
 
 pub mod audit;
+pub mod dispatch;
 pub mod engine;
 pub mod executor;
 pub mod gate;

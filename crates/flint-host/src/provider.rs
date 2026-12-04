@@ -61,6 +61,13 @@ pub trait Provider: Send + Sync {
 
     /// The window is going away. Plugins holding per-window state clean up here.
     fn close_window(&self, _window: u64) {}
+
+    /// Install the handler for requests coming *from* this provider.
+    ///
+    /// Only sidecar plugins have anything to install; built-in providers do
+    /// not talk back, so the default is a no-op. A provider that ignores this
+    /// simply refuses every request, which is the safe failure.
+    fn set_request_handler(&self, _handler: crate::sidecar::RequestHandler) {}
 }
 
 /// The live set of providers.

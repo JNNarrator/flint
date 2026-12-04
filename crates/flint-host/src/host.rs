@@ -115,6 +115,46 @@ impl Host {
         &self.gate
     }
 
+    /// Give every loaded plugin the handler for its requests to the host.
+    ///
+    /// Called after discovery and after every hot-plug sync, because a plugin
+    /// that was just (re)loaded has a fresh sidecar with no handler installed -
+    /// and an unwired sidecar refuses everything.
+    fn wire_request_handlers(&self) {
+        for info in self.plugins.list() {
+            if let Some(provider) = self.registry.get(&info.id) {
+                provider.set_request_handler(self.request_handler(&info.id));
+            }
+        }
+    }
+
+    /// The handler every plugin gets.
+    ///
+    /// It captures the gate and the audit log rather than `self`: the handler
+    /// runs on a plugin's thread and must not reach back into the host while
+    /// the host is holding a lock.
+    pub fn request_handler(&self, plugin: &str) -> crate::sidecar::RequestHandler {
+        let gate = self.gate.clone();
+        let audit = self.audit.clone();
+        // The plugin's identity is captured here, not read from the request.
+        // A plugin that could name itself could claim another's capabilities.
+        let plugin = plugin.to_string();
+        std::sync::Arc::new(move |method: &str, params: &serde_json::Value| {
+            if method != "host" {
+                return Err(format!("unknown host method {method:?}"));
+            }
+            let capability = params
+                .get("capability")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let args = params
+                .get("args")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            crate::dispatch::dispatch(&plugin, &gate, &audit, capability, &args)
+        })
+    }
+
     /// Open a plugin's window, if it declared `ui.window`.
     ///
     /// The gate lives here rather than in the sidecar adapter because this is
@@ -194,6 +234,9 @@ impl Host {
     /// Load every plugin that is not already known.
     pub fn discover(&self) -> Vec<String> {
         let loaded = self.plugins.discover();
+        // A freshly loaded sidecar has no handler; without this every request
+        // from it would be refused until the next hot-plug.
+        self.wire_request_handlers();
         // Stamp what was just loaded; otherwise the reload pass below sees an
         // unknown timestamp and reloads every new plugin a second time.
         for id in &loaded {
@@ -243,6 +286,12 @@ impl Host {
             if info.state.is_enabled() && self.plugins.enable(&info.id).is_ok() {
                 reloaded.push(info.id);
             }
+        }
+
+        // A reloaded plugin is a new sidecar with no handler, exactly like a
+        // freshly loaded one.
+        if !reloaded.is_empty() {
+            self.wire_request_handlers();
         }
 
         PluginChanges {

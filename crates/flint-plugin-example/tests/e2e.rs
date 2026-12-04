@@ -388,3 +388,92 @@ fn a_handler_error_reaches_the_plugin_as_an_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_real_host_refuses_an_undeclared_capability_over_the_wire() {
+    let (provider, dir) = provider("dispatcher");
+    // No plugin dir: this host exists for its gate and audit log.
+    let host = flint_host::Host::new(None, None);
+    provider.set_handler(host.request_handler("dev.flint.example"));
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({ "capability": "storage.kv" }),
+        )
+        .expect("the plugin answers");
+
+    let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    assert!(
+        message.contains("did not declare"),
+        "expected a gate refusal, got {reply}"
+    );
+
+    let refusals: Vec<_> = host
+        .audit()
+        .records()
+        .iter()
+        .filter(|record| !record.allowed)
+        .cloned()
+        .collect();
+    assert_eq!(refusals.len(), 1, "the refusal must be auditable");
+    assert_eq!(
+        refusals[0].capability,
+        flint_protocol::Capability::StorageKv
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_granted_capability_gets_past_the_gate() {
+    let (provider, dir) = provider("granted");
+    let host = flint_host::Host::new(None, None);
+    host.gate()
+        .lock()
+        .unwrap()
+        .grant("dev.flint.example", flint_protocol::Capability::StorageKv);
+    provider.set_handler(host.request_handler("dev.flint.example"));
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({ "capability": "storage.kv" }),
+        )
+        .expect("the plugin answers");
+
+    let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    assert!(
+        message.contains("not implemented"),
+        "it should reach execution, not the gate: {reply}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plugin_cannot_claim_another_plugins_identity() {
+    let (provider, dir) = provider("spoof");
+    let host = flint_host::Host::new(None, None);
+    // Grant it to some *other* plugin; the caller must not benefit.
+    host.gate()
+        .lock()
+        .unwrap()
+        .grant("dev.flint.example", flint_protocol::Capability::StorageKv);
+    provider.set_handler(host.request_handler("dev.somebody.else"));
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({ "capability": "storage.kv", "plugin": "dev.flint.example" }),
+        )
+        .expect("the plugin answers");
+
+    let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    assert!(
+        message.contains("did not declare"),
+        "identity comes from the host, not the request: {reply}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
