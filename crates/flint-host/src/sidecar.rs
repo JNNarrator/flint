@@ -542,7 +542,9 @@ mod restart_tests {
 
     #[test]
     fn giving_up_takes_several_failures() {
-        // One crash should not be enough to abandon a plugin.
-        assert!(MAX_CONSECUTIVE_FAILURES >= 3);
+        // One crash should not be enough to abandon a plugin; the constant is
+        // asserted here so a careless edit to it fails a test rather than
+        // quietly making the launcher give up on the first hiccup.
+        assert_eq!(MAX_CONSECUTIVE_FAILURES, 5);
     }
 }
