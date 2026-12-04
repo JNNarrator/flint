@@ -389,7 +389,6 @@ impl Render for LauncherView {
                     })),
             );
 
-        let rows = self.state.visible().len().min(WINDOW_ROWS);
         let body = self.list_body_height();
         let mut list = div().flex().flex_col().h(px(body));
         let visible = self.state.visible().to_vec();
