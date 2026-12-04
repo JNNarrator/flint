@@ -53,6 +53,9 @@ pub struct Host {
     /// destructive work is serialised by design: two plans must never run at
     /// the same time.
     executor: Mutex<Executor>,
+    /// Where plugin storage lives. `None` for a host with no data directory,
+    /// which makes `storage.kv` refuse rather than write somewhere unexpected.
+    data_dir: Option<PathBuf>,
     /// Manifest mtimes, so a changed file triggers exactly one reload. Kept
     /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
     /// manager should not need to know a poller exists.
@@ -99,6 +102,7 @@ impl Host {
             audit,
             engine,
             executor: Mutex::new(executor),
+            data_dir: data_dir.clone(),
             stamps: Mutex::new(HashMap::new()),
         })
     }
@@ -134,8 +138,11 @@ impl Host {
     /// runs on a plugin's thread and must not reach back into the host while
     /// the host is holding a lock.
     pub fn request_handler(&self, plugin: &str) -> crate::sidecar::RequestHandler {
-        let gate = self.gate.clone();
-        let audit = self.audit.clone();
+        let dispatcher = crate::dispatch::Dispatcher {
+            gate: self.gate.clone(),
+            audit: self.audit.clone(),
+            data_dir: self.data_dir.clone(),
+        };
         // The plugin's identity is captured here, not read from the request.
         // A plugin that could name itself could claim another's capabilities.
         let plugin = plugin.to_string();
@@ -151,7 +158,7 @@ impl Host {
                 .get("args")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            crate::dispatch::dispatch(&plugin, &gate, &audit, capability, &args)
+            dispatcher.dispatch(&plugin, capability, &args)
         })
     }
 

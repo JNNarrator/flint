@@ -21,92 +21,124 @@ use serde_json::Value;
 use crate::audit::{ACTION_CALL, ACTION_REFUSE, AuditLog, AuditRecord};
 use crate::gate::CapabilityGate;
 
-/// Answer one `host` request from a plugin.
-pub fn dispatch(
-    plugin: &str,
-    gate: &Mutex<CapabilityGate>,
-    audit: &Arc<Mutex<AuditLog>>,
-    capability: &str,
-    args: &Value,
-) -> Result<Value, String> {
-    // 1. Parse. An unknown capability is a refusal, not a crash and not a
-    //    passthrough.
-    let Ok(parsed) = Capability::from_str(capability) else {
-        audit.lock().unwrap_or_else(|e| e.into_inner()).record(
-            AuditRecord::now(
-                plugin,
-                Capability::FsRead,
-                ACTION_REFUSE,
-                false,
-                format!("unknown capability {capability:?}"),
-            )
-            .with_plan(""),
-        );
-        return Err(format!("unknown capability {capability:?}"));
-    };
+/// Everything a dispatch needs, bundled so the signature stays readable.
+pub struct Dispatcher {
+    pub gate: Arc<Mutex<CapabilityGate>>,
+    pub audit: Arc<Mutex<AuditLog>>,
+    /// Where per-plugin storage lives. `None` in tests that only exercise the
+    /// gate.
+    pub data_dir: Option<std::path::PathBuf>,
+}
 
-    // 2. The gate is the only place that decides.
-    //
-    //    `confirmed: false` because there is no confirmation flow yet: a
-    //    high-risk capability is refused outright rather than quietly allowed.
-    let checked = gate
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .check(plugin, parsed, false);
-    if let Err(denial) = checked {
-        audit
+impl Dispatcher {
+    /// Answer one `host` request from a plugin.
+    pub fn dispatch(&self, plugin: &str, capability: &str, args: &Value) -> Result<Value, String> {
+        // 1. Parse. An unknown capability is a refusal, not a crash and not a
+        //    passthrough.
+        let Ok(parsed) = Capability::from_str(capability) else {
+            self.audit.lock().unwrap_or_else(|e| e.into_inner()).record(
+                AuditRecord::now(
+                    plugin,
+                    Capability::FsRead,
+                    ACTION_REFUSE,
+                    false,
+                    format!("unknown capability {capability:?}"),
+                )
+                .with_plan(""),
+            );
+            return Err(format!("unknown capability {capability:?}"));
+        };
+
+        // 2. The gate is the only place that decides.
+        //
+        //    `confirmed: false` because there is no confirmation flow yet: a
+        //    high-risk capability is refused outright rather than quietly
+        //    allowed.
+        let checked = self
+            .gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(AuditRecord::now(
-                plugin,
-                parsed,
-                ACTION_REFUSE,
-                false,
-                denial.to_string(),
-            ));
-        return Err(denial.to_string());
+            .check(plugin, parsed, false);
+        if let Err(denial) = checked {
+            self.audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(AuditRecord::now(
+                    plugin,
+                    parsed,
+                    ACTION_REFUSE,
+                    false,
+                    denial.to_string(),
+                ));
+            return Err(denial.to_string());
+        }
+
+        // 3. Execute.
+        let outcome = self.execute(plugin, parsed, args);
+
+        // 4. Audit, whatever happened.
+        {
+            let mut log = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+            match &outcome {
+                Ok(_) => log.record(AuditRecord::now(
+                    plugin,
+                    parsed,
+                    ACTION_CALL,
+                    true,
+                    summarise(args),
+                )),
+                Err(error) => log.record(AuditRecord::now(
+                    plugin,
+                    parsed,
+                    ACTION_CALL,
+                    false,
+                    format!("{}: {error}", summarise(args)),
+                )),
+            }
+        }
+        outcome
     }
 
-    // 3. Execute.
-    let outcome = execute(plugin, parsed, args);
-
-    // 4. Audit, whatever happened.
-    {
-        let mut log = audit.lock().unwrap_or_else(|e| e.into_inner());
-        match &outcome {
-            Ok(_) => log.record(AuditRecord::now(
-                plugin,
-                parsed,
-                ACTION_CALL,
-                true,
-                summarise(args),
-            )),
-            Err(error) => log.record(AuditRecord::now(
-                plugin,
-                parsed,
-                ACTION_CALL,
-                false,
-                format!("{}: {error}", summarise(args)),
+    /// Run the capability.
+    ///
+    /// Everything not implemented says so explicitly. Silence would let a
+    /// plugin believe its request was honoured.
+    fn execute(&self, plugin: &str, capability: Capability, args: &Value) -> Result<Value, String> {
+        match capability {
+            Capability::StorageKv => self.storage(plugin, args),
+            _ => Err(format!(
+                "capability not implemented yet: {} (risk {:?})",
+                capability.as_str(),
+                capability.risk()
             )),
         }
     }
-    outcome
-}
 
-/// Run the capability.
-///
-/// Everything not implemented yet says so explicitly. Silence would let a
-/// plugin believe its request was honoured.
-fn execute(plugin: &str, capability: Capability, _args: &Value) -> Result<Value, String> {
-    let _ = plugin;
-    // Step 7.4 fills in storage.kv. Until then every granted capability says so
-    // explicitly rather than returning a silent success the plugin would
-    // believe.
-    Err(format!(
-        "capability not implemented yet: {} (risk {:?})",
-        capability.as_str(),
-        capability.risk()
-    ))
+    /// `storage.kv`: get, set, delete, list.
+    fn storage(&self, plugin: &str, args: &Value) -> Result<Value, String> {
+        let Some(data_dir) = &self.data_dir else {
+            return Err("storage is not available in this host".to_string());
+        };
+        let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+        let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+
+        let mut store = crate::kv::KvStore::open(data_dir, plugin)
+            .map_err(|error| format!("could not open storage: {error}"))?;
+
+        match op {
+            "get" => Ok(serde_json::json!({
+                "value": store.get(key).cloned().unwrap_or(Value::Null)
+            })),
+            "set" => {
+                let value = args.get("value").cloned().unwrap_or(Value::Null);
+                store.set(key, value)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "delete" => Ok(serde_json::json!({ "deleted": store.delete(key)? })),
+            "list" => Ok(serde_json::json!({ "keys": store.keys() })),
+            other => Err(format!("unknown storage operation {other:?}")),
+        }
+    }
 }
 
 /// A short, log-safe description of the arguments.
@@ -127,78 +159,131 @@ mod tests {
     use super::*;
     use crate::audit::AuditLog;
     use flint_protocol::Risk;
+    use std::path::PathBuf;
 
-    fn setup(granted: &[Capability]) -> (Arc<Mutex<CapabilityGate>>, Arc<Mutex<AuditLog>>) {
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("flint-dispatch-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dispatcher(granted: &[Capability], data_dir: Option<PathBuf>) -> Dispatcher {
         let gate = Arc::new(Mutex::new(CapabilityGate::new()));
         for capability in granted {
             gate.lock().unwrap().grant("dev.demo", *capability);
         }
-        (gate, Arc::new(Mutex::new(AuditLog::new(100))))
+        Dispatcher {
+            gate,
+            audit: Arc::new(Mutex::new(AuditLog::new(100))),
+            data_dir,
+        }
     }
 
     #[test]
     fn an_unknown_capability_is_refused_and_audited() {
-        let (gate, audit) = setup(&[]);
-        let result = dispatch("dev.demo", &gate, &audit, "fs.teleport", &Value::Null);
+        let d = dispatcher(&[], None);
+        let result = d.dispatch("dev.demo", "fs.teleport", &Value::Null);
 
-        assert!(result.is_err());
         assert!(result.unwrap_err().contains("unknown capability"));
-        let records = audit.lock().unwrap();
+        let records = d.audit.lock().unwrap();
         assert_eq!(records.len(), 1);
         assert!(!records.records()[0].allowed);
     }
 
     #[test]
     fn an_undeclared_capability_is_refused_by_the_gate() {
-        let (gate, audit) = setup(&[]);
-        let result = dispatch("dev.demo", &gate, &audit, "storage.kv", &Value::Null);
+        let d = dispatcher(&[], None);
+        let result = d.dispatch("dev.demo", "storage.kv", &Value::Null);
 
         assert!(result.unwrap_err().contains("did not declare"));
-        let records = audit.lock().unwrap();
+        let records = d.audit.lock().unwrap();
         assert_eq!(records.len(), 1, "a refusal must be recorded");
         assert_eq!(records.records()[0].capability, Capability::StorageKv);
     }
 
     #[test]
-    fn a_granted_capability_reaches_execution() {
-        let (gate, audit) = setup(&[Capability::StorageKv]);
-        let result = dispatch("dev.demo", &gate, &audit, "storage.kv", &Value::Null);
-
-        // Not implemented yet, but it got past the gate - which is what this
-        // test is about.
-        let error = result.unwrap_err();
-        assert!(error.contains("not implemented"), "got {error}");
-
-        let records = audit.lock().unwrap();
-        assert_eq!(records.len(), 1);
-        assert!(
-            !records.records()[0].allowed,
-            "a failed call is not a success"
-        );
-        assert_eq!(records.records()[0].action, ACTION_CALL);
-    }
-
-    #[test]
     fn a_high_risk_capability_without_confirmation_is_refused() {
-        // Medium risk passes on a standing grant; High and Critical need a
-        // per-call confirmation, which does not exist yet - so they are refused
-        // rather than quietly allowed.
-        let (gate, audit) = setup(&[Capability::FsTrash]);
-        let result = dispatch("dev.demo", &gate, &audit, "fs.trash", &Value::Null);
-
-        let error = result.unwrap_err();
+        let d = dispatcher(&[Capability::FsTrash], None);
+        let error = d
+            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .unwrap_err();
         assert!(error.contains("confirmation"), "got {error}");
         assert_eq!(Capability::FsTrash.risk(), Risk::High);
     }
 
     #[test]
     fn a_medium_risk_capability_passes_on_a_standing_grant() {
-        let (gate, audit) = setup(&[Capability::ClipboardWrite]);
-        let result = dispatch("dev.demo", &gate, &audit, "clipboard.write", &Value::Null);
+        let d = dispatcher(&[Capability::ClipboardWrite], None);
+        let error = d
+            .dispatch("dev.demo", "clipboard.write", &Value::Null)
+            .unwrap_err();
         assert!(
-            result.unwrap_err().contains("not implemented"),
-            "medium risk is gated by the grant, not by a per-call prompt"
+            error.contains("not implemented"),
+            "medium risk is gated by the grant, not by a per-call prompt: {error}"
         );
+    }
+
+    #[test]
+    fn storage_round_trips_through_the_dispatcher() {
+        let dir = temp("storage");
+        let d = dispatcher(&[Capability::StorageKv], Some(dir.clone()));
+
+        d.dispatch(
+            "dev.demo",
+            "storage.kv",
+            &serde_json::json!({ "op": "set", "key": "last", "value": "chrome" }),
+        )
+        .unwrap();
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "storage.kv",
+                &serde_json::json!({ "op": "get", "key": "last" }),
+            )
+            .unwrap();
+        assert_eq!(value["value"], serde_json::json!("chrome"));
+
+        let keys = d
+            .dispatch(
+                "dev.demo",
+                "storage.kv",
+                &serde_json::json!({ "op": "list" }),
+            )
+            .unwrap();
+        assert_eq!(keys["keys"], serde_json::json!(["last"]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_refuses_without_a_data_directory() {
+        let d = dispatcher(&[Capability::StorageKv], None);
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "storage.kv",
+                &serde_json::json!({ "op": "get", "key": "k" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not available"), "got {error}");
+    }
+
+    #[test]
+    fn an_unknown_storage_operation_is_refused() {
+        let dir = temp("badop");
+        let d = dispatcher(&[Capability::StorageKv], Some(dir.clone()));
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "storage.kv",
+                &serde_json::json!({ "op": "drop" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("unknown storage operation"), "got {error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -215,9 +300,11 @@ mod tests {
 
     #[test]
     fn safe_mode_stops_everything_medium_and_above() {
-        let (gate, audit) = setup(&[Capability::ClipboardWrite]);
-        gate.lock().unwrap().set_safe_mode(true);
-        let result = dispatch("dev.demo", &gate, &audit, "clipboard.write", &Value::Null);
-        assert!(result.unwrap_err().contains("safe mode"));
+        let d = dispatcher(&[Capability::ClipboardWrite], None);
+        d.gate.lock().unwrap().set_safe_mode(true);
+        let error = d
+            .dispatch("dev.demo", "clipboard.write", &Value::Null)
+            .unwrap_err();
+        assert!(error.contains("safe mode"));
     }
 }

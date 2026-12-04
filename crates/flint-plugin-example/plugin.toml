@@ -7,5 +7,5 @@ entry = "flint-plugin-example"
 # ui.window: the plugin can ask the host to open a window of its own. It still
 # cannot touch the filesystem, spawn processes or read the clipboard - every
 # one of those would be another line here, and a line the user is shown.
-capabilities = ["ui.window"]
+capabilities = ["ui.window", "storage.kv"]
 keyword = "hello"

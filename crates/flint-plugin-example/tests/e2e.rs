@@ -220,7 +220,16 @@ fn a_plugin_without_ui_window_cannot_open_one() {
     let text = std::fs::read_to_string(&manifest_path).unwrap();
     std::fs::write(
         &manifest_path,
-        text.replace("capabilities = [\"ui.window\"]", "capabilities = []"),
+        text.lines()
+            .map(|line| {
+                if line.trim_start().starts_with("capabilities") {
+                    "capabilities = []"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
     .unwrap();
 
@@ -444,9 +453,12 @@ fn a_granted_capability_gets_past_the_gate() {
 
     let message = reply.get("error").and_then(|e| e.as_str()).unwrap_or("");
     assert!(
-        message.contains("not implemented"),
-        "it should reach execution, not the gate: {reply}"
+        !message.contains("did not declare"),
+        "it should get past the gate: {reply}"
     );
+    // This host has no data directory, so storage itself declines - which is
+    // still proof the gate let it through to execution.
+    assert!(message.contains("not available"), "got {reply}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -475,5 +487,70 @@ fn a_plugin_cannot_claim_another_plugins_identity() {
         "identity comes from the host, not the request: {reply}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plugin_stores_and_reads_back_through_the_host() {
+    let (provider, dir) = provider("kv");
+    let data_dir = dir.join("data");
+    let host = flint_host::Host::new(None, Some(data_dir.clone()));
+    host.gate()
+        .lock()
+        .unwrap()
+        .grant("dev.flint.example", flint_protocol::Capability::StorageKv);
+    provider.set_handler(host.request_handler("dev.flint.example"));
+
+    let written = provider
+        .call(
+            "ask_host",
+            serde_json::json!({
+                "capability": "storage.kv",
+                "args": { "op": "set", "key": "last", "value": "chrome" }
+            }),
+        )
+        .expect("the plugin answers");
+    assert_eq!(written["value"]["ok"], serde_json::json!(true), "{written}");
+
+    let read = provider
+        .call(
+            "ask_host",
+            serde_json::json!({
+                "capability": "storage.kv",
+                "args": { "op": "get", "key": "last" }
+            }),
+        )
+        .expect("the plugin answers");
+    assert_eq!(
+        read["value"]["value"],
+        serde_json::json!("chrome"),
+        "{read}"
+    );
+
+    // The value is on disk under the plugin's own directory.
+    assert!(
+        data_dir
+            .join("plugin-data/dev.flint.example/kv.json")
+            .is_file(),
+        "storage must be persisted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_demo_plugin_declares_what_it_uses() {
+    let dir = plugin_dir("declares");
+    let manifest = Manifest::load(&dir.join("plugin.toml")).unwrap();
+    assert!(
+        manifest
+            .capabilities
+            .contains(&flint_protocol::Capability::StorageKv)
+    );
+    assert!(
+        manifest
+            .capabilities
+            .contains(&flint_protocol::Capability::UiWindow)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

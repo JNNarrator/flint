@@ -11,6 +11,7 @@ pub mod engine;
 pub mod executor;
 pub mod gate;
 pub mod host;
+pub mod kv;
 pub mod lifecycle;
 pub mod manifest;
 pub mod plan;
