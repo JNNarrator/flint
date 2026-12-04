@@ -511,6 +511,92 @@ impl Render for LauncherView {
             }
         }
 
+        // The window switcher: every open surface in one list, including home.
+        if self.state.switcher_open() {
+            let selected = self.state.switcher.unwrap_or(0);
+            let pages: Vec<(String, bool)> = self
+                .state
+                .pages
+                .pages()
+                .iter()
+                .map(|page| (page.title.clone(), page.owns_input()))
+                .collect();
+
+            let mut body = div().flex().flex_col().py(px(6.0));
+            for (index, (title, plugin)) in pages.iter().enumerate() {
+                let is_selected = index == selected;
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(ROW_HEIGHT))
+                        .px(px(INPUT_PADDING_X))
+                        .when(is_selected, |el| el.bg(color(theme.item_selected_bg)))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(color(if is_selected {
+                                    theme.item_selected_text
+                                } else {
+                                    theme.item_text
+                                }))
+                                .child(SharedString::from(title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from(if *plugin {
+                                    "插件窗口"
+                                } else {
+                                    "宿主"
+                                })),
+                        ),
+                );
+            }
+
+            return div()
+                .id("switcher")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .w(px(PANEL_WIDTH))
+                .h(px(INPUT_HEIGHT
+                    + 1.0
+                    + pages.len() as f32 * ROW_HEIGHT
+                    + 12.0
+                    + FOOTER_HEIGHT))
+                .bg(color(theme.panel))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(color(theme.panel_border))
+                .shadow_2xl()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(INPUT_HEIGHT))
+                        .px(px(INPUT_PADDING_X))
+                        .child(
+                            div()
+                                .text_size(px(17.0))
+                                .text_color(color(theme.input_text))
+                                .child(SharedString::from("切换窗口")),
+                        ),
+                )
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(body)
+                .child(footer(theme, &self.keymap, true))
+                .into_any_element();
+        }
+
         // Settings replaces the list rather than floating over it: a modal over
         // the results would need its own focus rules, and there is nothing
         // behind it worth reading.
@@ -1073,6 +1159,7 @@ impl LauncherView {
                     input_label: request.input_label,
                     input: request.input,
                     view: request.view,
+                    appearance: self.state.appearance,
                 },
             );
             if let Err(error) = opened {
@@ -1347,6 +1434,35 @@ impl LauncherView {
     }
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // The switcher is modal: it takes the arrows, Enter and Escape, and
+        // lets everything else fall through to the keymap.
+        if self.state.switcher_open() {
+            let rows = self.state.pages.pages().len();
+            match keystroke.key.as_str() {
+                "up" => {
+                    self.state.move_switcher(-1, rows);
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    self.state.move_switcher(1, rows);
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if let Some(selected) = self.state.switcher {
+                        self.state.activate_page(selected);
+                        self.state.close_switcher();
+                        self.refresh_idle();
+                        self.sync_window_size(window);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Settings interprets a few keys itself; the rest still go through the
         // keymap so ⌘W, ⌘Q and page switching keep working.
         if self.state.active_body() == &crate::page::PageBody::Settings
@@ -1420,6 +1536,14 @@ impl LauncherView {
             }
             Some(Action::OpenSettings) => {
                 self.open_page(crate::page::PageBody::Settings);
+                self.sync_window_size(window);
+            }
+            Some(Action::SwitchWindow) => {
+                if self.state.switcher_open() {
+                    self.state.close_switcher();
+                } else {
+                    self.state.open_switcher();
+                }
                 self.sync_window_size(window);
             }
             Some(Action::ClosePage) => {

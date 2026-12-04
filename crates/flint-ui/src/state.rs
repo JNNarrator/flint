@@ -32,6 +32,8 @@ pub struct LauncherState {
     /// enough for a launcher: the list stays visible beside it, so there is
     /// never more than one pane deep.
     pub detail: Option<Detail>,
+    /// Selected row in the window switcher, when it is open.
+    pub switcher: Option<usize>,
     /// Every surface the launcher can show, including home itself.
     ///
     /// `input` is always the *active* page's buffer: switching saves the current
@@ -53,6 +55,7 @@ impl Default for LauncherState {
             took_us: 0,
             composing: false,
             detail: None,
+            switcher: None,
             pages: crate::page::PageStack::default(),
         }
     }
@@ -128,6 +131,28 @@ impl LauncherState {
     /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
+    pub fn open_switcher(&mut self) {
+        self.switcher = Some(self.pages.active_index());
+    }
+
+    pub fn close_switcher(&mut self) -> bool {
+        self.switcher.take().is_some()
+    }
+
+    pub fn switcher_open(&self) -> bool {
+        self.switcher.is_some()
+    }
+
+    pub fn move_switcher(&mut self, delta: i32, rows: usize) {
+        let Some(selected) = self.switcher else {
+            return;
+        };
+        if rows == 0 {
+            return;
+        }
+        self.switcher = Some((selected as i32 + delta).clamp(0, rows as i32 - 1) as usize);
+    }
+
     pub fn open_host_page(&mut self, body: crate::page::PageBody) -> bool {
         self.save_active_input();
         let opened = self.pages.open(crate::page::Page::host(body)).is_ok();
@@ -235,6 +260,10 @@ impl LauncherState {
     /// Order matters: the detail pane is the innermost layer, so Escape has to
     /// close it before touching the query.
     pub fn escape(&mut self) -> bool {
+        // The switcher is the outermost overlay: it closes first.
+        if self.close_switcher() {
+            return false;
+        }
         // Leaving a page is one layer, like closing the detail pane: the page
         // stays open, the search box comes back.
         if self.go_home() {
