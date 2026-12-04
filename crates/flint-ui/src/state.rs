@@ -34,6 +34,11 @@ pub struct LauncherState {
     pub detail: Option<Detail>,
     /// Selected row in the window switcher, when it is open.
     pub switcher: Option<usize>,
+    /// A transient line of feedback, e.g. "too many windows open".
+    ///
+    /// Set when an action is refused. Silence would be the worst outcome: the
+    /// user pressed Enter and nothing happened.
+    pub notice: Option<String>,
     /// Every surface the launcher can show, including home itself.
     ///
     /// `input` is always the *active* page's buffer: switching saves the current
@@ -56,6 +61,7 @@ impl Default for LauncherState {
             composing: false,
             detail: None,
             switcher: None,
+            notice: None,
             pages: crate::page::PageStack::default(),
         }
     }
@@ -131,6 +137,14 @@ impl LauncherState {
     /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
+    pub fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+    }
+
+    pub fn clear_notice(&mut self) -> bool {
+        self.notice.take().is_some()
+    }
+
     pub fn open_switcher(&mut self) {
         self.switcher = Some(self.pages.active_index());
     }

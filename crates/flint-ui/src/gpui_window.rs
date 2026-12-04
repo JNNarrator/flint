@@ -40,6 +40,10 @@ const PAGE_STRIP_HEIGHT: f32 = 28.0;
 /// Section headers need a little air above them, or they read as part of the
 /// band above rather than as the start of a new group.
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
+/// One line of feedback under the window strip.
+const NOTICE_HEIGHT: f32 = 26.0;
+/// How long a notice stays before the controller loop clears it.
+const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, plugin window mode.
 const SETTINGS_ROWS: usize = 4;
 /// The input area a plugin page owns.
@@ -121,6 +125,8 @@ pub struct LauncherView {
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
+    /// When the current notice stops being useful.
+    notice_until: Option<std::time::Instant>,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
@@ -189,6 +195,7 @@ impl LauncherView {
             caret_on: true,
             plugin_window_mode,
             next_detached_id: 1000,
+            notice_until: None,
             pending_page_event: None,
         };
 
@@ -338,6 +345,11 @@ impl LauncherView {
                 + FOOTER_HEIGHT;
         }
         let body = self.list_body_height();
+        let notice = if self.state.notice.is_some() {
+            NOTICE_HEIGHT
+        } else {
+            0.0
+        };
         let scope = if self.scope.is_some() {
             SCOPE_ROW_HEIGHT
         } else {
@@ -349,7 +361,7 @@ impl LauncherView {
             // The strip and its hairline.
             PAGE_STRIP_HEIGHT + 1.0
         };
-        INPUT_HEIGHT + 1.0 + strip + scope + body + FOOTER_HEIGHT
+        INPUT_HEIGHT + 1.0 + strip + notice + scope + body + FOOTER_HEIGHT
     }
 }
 
@@ -593,6 +605,13 @@ impl Render for LauncherView {
                 )
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
+                .child({
+                    let mut column = div().flex().flex_col();
+                    if let Some(notice) = &self.state.notice {
+                        column = column.child(notice_row(notice, theme));
+                    }
+                    column
+                })
                 .child(footer(theme, &self.keymap, true))
                 .into_any_element();
         }
@@ -632,6 +651,13 @@ impl Render for LauncherView {
                 .child(page_strip(&self.state, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
+                .child({
+                    let mut column = div().flex().flex_col();
+                    if let Some(notice) = &self.state.notice {
+                        column = column.child(notice_row(notice, theme));
+                    }
+                    column
+                })
                 .child(footer(
                     theme,
                     &self.keymap,
@@ -675,6 +701,13 @@ impl Render for LauncherView {
                 .child(page_input_row(&input_label, &text, caret_on, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(view_pane(view.as_ref(), theme))
+                .child({
+                    let mut column = div().flex().flex_col();
+                    if let Some(notice) = &self.state.notice {
+                        column = column.child(notice_row(notice, theme));
+                    }
+                    column
+                })
                 .child(footer(theme, &self.keymap, true))
                 .into_any_element();
         }
@@ -714,6 +747,10 @@ impl Render for LauncherView {
             list_column = list_column
                 .child(page_strip(&self.state, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)));
+        }
+
+        if let Some(notice) = &self.state.notice {
+            list_column = list_column.child(notice_row(notice, theme));
         }
         if let Some(scope_row) = scope_row {
             list_column = list_column.child(scope_row);
@@ -816,6 +853,18 @@ fn page_strip(state: &LauncherState, theme: Theme) -> impl IntoElement {
 ///
 /// Deliberately separate from the launcher's search box: one box cannot be both
 /// a search field and a JSON editor without making "what am I typing into"
+/// One line of feedback for an action that did not happen.
+fn notice_row(message: &str, theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .h(px(NOTICE_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .text_size(px(11.5))
+        .text_color(color(theme.accent))
+        .child(SharedString::from(message.to_string()))
+}
+
 /// ambiguous, and losing the query on the way back.
 pub(crate) fn page_input_row(
     label: &str,
@@ -1118,7 +1167,13 @@ impl LauncherView {
     /// Every entry point goes through here - search, ⌘, and the idle list -
     /// so "recently opened" means the same thing however the page was reached.
     fn open_page(&mut self, body: crate::page::PageBody) {
-        self.state.open_host_page(body.clone());
+        if !self.state.open_host_page(body.clone()) {
+            self.notify(format!(
+                "最多 {} 个窗口，先关掉一个",
+                crate::page::MAX_PAGES
+            ));
+            return;
+        }
         self.recents.record(body.clone(), now_ms());
         if body == crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
@@ -1176,10 +1231,47 @@ impl LauncherView {
         page.view = Some(request.view);
 
         if !self.state.open_plugin_page(page) {
-            tracing::warn!(target: "flint", "too many pages open; window not opened");
+            // Silence here would be the worst outcome: the user pressed Enter
+            // and nothing happened.
+            self.notify(format!(
+                "最多 {} 个窗口，先关掉一个",
+                crate::page::MAX_PAGES
+            ));
             return;
         }
         self.save_pages();
+    }
+
+    /// Close one page, telling its plugin first.
+    fn close_page_at(&mut self, index: usize) {
+        if index == 0 {
+            // Home is not closable; say so rather than doing nothing.
+            self.notify("首页不能关闭");
+            return;
+        }
+        if let Some(page) = self.state.pages.pages().get(index) {
+            if let crate::page::PageBody::Plugin { id } = &page.body {
+                let (window, source) = (page.id, id.clone());
+                self.queue_page_close(window, source);
+            }
+        }
+        self.state.pages.close(index);
+    }
+
+    /// Close everything except the selected page and home.
+    fn close_other_pages(&mut self, keep: usize) {
+        // Backwards, so the indices ahead of keep stay valid.
+        for index in (1..self.state.pages.pages().len()).rev() {
+            if index != keep {
+                self.close_page_at(index);
+            }
+        }
+    }
+
+    /// Say why something did not happen, for a moment.
+    fn notify(&mut self, message: impl Into<String>) {
+        self.state.set_notice(message);
+        self.notice_until = Some(std::time::Instant::now() + NOTICE_TTL);
     }
 
     /// Note that the active page's input changed.
@@ -1437,6 +1529,12 @@ impl LauncherView {
         // The switcher is modal: it takes the arrows, Enter and Escape, and
         // lets everything else fall through to the keymap.
         if self.state.switcher_open() {
+            let modifiers = flint_config::Modifiers {
+                cmd: keystroke.modifiers.platform,
+                ctrl: keystroke.modifiers.control,
+                alt: keystroke.modifiers.alt,
+                shift: keystroke.modifiers.shift,
+            };
             let rows = self.state.pages.pages().len();
             match keystroke.key.as_str() {
                 "up" => {
@@ -1454,6 +1552,29 @@ impl LauncherView {
                         self.state.activate_page(selected);
                         self.state.close_switcher();
                         self.refresh_idle();
+                        self.sync_window_size(window);
+                    }
+                    cx.notify();
+                    return;
+                }
+                // Cmd+Backspace closes the selected window, Cmd+Shift+Backspace
+                // closes everything else. Both live here rather than in a
+                // context menu: the list is already on screen, so a menu would
+                // be a second way to do the same thing.
+                "backspace" if modifiers.cmd => {
+                    if let Some(selected) = self.state.switcher {
+                        if keystroke.modifiers.shift {
+                            self.close_other_pages(selected);
+                        } else {
+                            self.close_page_at(selected);
+                        }
+                        let remaining = self.state.pages.pages().len();
+                        if remaining <= 1 {
+                            self.state.close_switcher();
+                        } else if let Some(current) = self.state.switcher {
+                            self.state.switcher = Some(current.min(remaining - 1));
+                        }
+                        self.save_pages();
                         self.sync_window_size(window);
                     }
                     cx.notify();
@@ -2031,6 +2152,22 @@ pub fn run(
                             }
                         });
                     }
+
+                    // Let a notice expire on its own.
+                    let expired = window_handle
+                        .update(cx, |view, _window, cx| {
+                            let due = view
+                                .notice_until
+                                .is_some_and(|until| std::time::Instant::now() >= until);
+                            if due {
+                                view.notice_until = None;
+                                if view.state.clear_notice() {
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_ok();
+                    let _ = expired;
 
                     ticks += 1;
                     if ticks.is_multiple_of(31) {
