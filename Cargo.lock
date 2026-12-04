@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "flint-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "flint-config"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "flint-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flint-protocol",
  "memchr",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "flint-host"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dirs 6.0.0",
  "flint-core",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "flint-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dirs 6.0.0",
  "flint-core",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "flint-plugin-example"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flint-host",
  "flint-protocol",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "flint-plugin-files"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flint-core",
  "flint-host",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "flint-protocol"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "flint-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "flint-config",

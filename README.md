@@ -19,6 +19,10 @@
 ### 面板
 
 - 无边框浮层，失焦即隐藏，`Esc` 分层退出（详情 → 查询 → 窗口）。
+- **输入光标**：闪烁，且始终占位——出现/消失不会把文字推来推去。
+- **窗口条**：搜索框下方一行，列出所有打开的窗口，可点击切换、`⌘1..9` 切换、`⌘W` 关闭。
+- **窗口切换器** `⌘⇧P`：一个列表看全所有窗口，`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
+- **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
 - 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。
 - 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作。
 - 应用显示真实图标：直接解析 `.icns` / 可执行文件，不走系统图标服务。
@@ -33,10 +37,37 @@
 
 ### 插件
 
-- **sidecar 进程**：插件是独立进程，JSON-RPC over stdio（4 字节大端长度前缀），单次调用 400 ms 超时。崩溃或卡死只影响它自己。
+- **sidecar 进程**：插件是独立进程，JSON-RPC over stdio（4 字节大端长度前缀），单次调用 400 ms 超时。**任何语言都能写**。
 - **热插拔**：插件目录轮询（2 秒）。拖进去就加载，删掉就卸载，不重启。
+- **崩溃自动重启**：退避 1s→30s；连续失败 5 次才放弃。一个插件崩溃不影响启动器，也不影响别的插件。
 - **能力按插件隔离**：`CapabilityGate` 按插件 id 分桶；卸载或禁用时授权一起清掉。
 - 内置文件搜索和第三方插件走**同一个注册表**，没有两套加载路径。
+
+完整接口说明见 [docs/插件开发.md](docs/插件开发.md)。
+
+### 插件窗口
+
+插件不能画像素，只能返回结构化内容（文本 / 列表 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
+
+- **两种呈现**：附着在启动器里，或开自己的 OS 窗口。设置里可切换，插件代码不用改。
+- **窗口有自己的输入区**，和搜索框互不影响。搜索框永远是搜索框。
+- **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走。
+- 输入事件 80 ms 防抖后发给插件，传**全量文本**；插件慢或超时不闪屏，保留上一次结果。
+
+### 插件能做事了
+
+插件不能直接动系统，只能请求宿主，由宿主检查后执行：
+
+```text
+插件 → {"capability":"storage.kv","args":{"op":"set","key":"last","value":"x"}}
+宿主 → {"ok":true}
+```
+
+- 身份由**宿主指定**，插件不能在请求里自称是谁。
+- 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
+- 每一次请求都进审计日志，**包括被拒绝的**。
+- 高风险能力（删除、执行命令）每次都要用户确认；确认界面还没做，所以目前一律拒绝。
+- 当前可用：`storage.kv`（插件私有键值存储，有大小上限）、`ui.window`。
 
 ### 高危操作框架
 
@@ -64,6 +95,8 @@ flint undo undo-1796348705       # 撤销
 
 ### 配置
 
+- **设置页可搜索**：输入「设置」或 settings，回车打开。
+- **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
 - 所有按键可改，界面里没有硬编码的键。
 - 缺项自动补默认值，升级后新功能不会因为老配置失效。
 - 绑定写错只报告并跳过——启动器是你用来修配置的工具，它不能因为配置错了就打不开。
@@ -125,115 +158,51 @@ cycle_glass       = "cmd+g"         # Windows: "ctrl+g"
 
 ## 插件开发
 
-Flint 的搜索能力全部来自插件——内置的「文件与应用」也是一个插件，用的是同一套接口。
+完整接口说明见 **[docs/插件开发.md](docs/插件开发.md)**。这里是摘要。
 
-### 一个插件就是一个 `Provider`
+### 一个插件是一个目录
 
-```rust
-use flint_host::Provider;
-use flint_protocol::{Action, ActionKind, Detail, LauncherItem, Query};
-
-pub struct NotesPlugin;
-
-impl Provider for NotesPlugin {
-    fn id(&self) -> &'static str { "dev.flint.notes" }
-
-    fn display_name(&self) -> &'static str { "笔记" }
-
-    /// 前缀 + 空格把搜索收窄到这个插件：`n 周会`
-    fn keyword(&self) -> Option<&'static str> { Some("n") }
-
-    fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem> {
-        let needle = query.normalized();
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        // 只在内存里找，不要在这里读磁盘
-        vec![LauncherItem::new(1, "周会纪要")
-            .subtitle("~/Notes/2026-12-03.md")
-            .source(self.id())
-            .path("/Users/me/Notes/2026-12-03.md")
-            .action(Action::primary("open", "打开", ActionKind::Open))]
-            .into_iter()
-            .take(limit)
-            .collect()
-    }
-
-    /// 详情面板：用户按 `⌘⏎` 时才调用，可以慢一点
-    fn detail(&self, item: &LauncherItem) -> Option<Detail> {
-        Some(
-            Detail::new(item.title.clone())
-                .field("标签", "工作")
-                .field("路径", item.path.clone().unwrap_or_default())
-                .action(Action::primary("open", "打开", ActionKind::Open)),
-        )
-    }
-}
+```text
+~/Library/Application Support/Flint/plugins/
+└── example/
+    ├── plugin.toml
+    └── flint-plugin-example
 ```
-
-| 方法 | 作用 | 默认实现 |
-| --- | --- | --- |
-| `id` | 插件唯一标识，也是结果的 `source` | 必须实现 |
-| `display_name` | 多来源时分组标题显示的名字 | 回退到 `id` |
-| `keyword` | 收窄搜索的前缀，如 `f` | 无 |
-| `query` | 产出候选，每次按键都会调用 | 必须实现 |
-| `detail` | 详情面板内容 | 返回 `None` |
-
-### 数据模型
-
-`flint-protocol` 是宿主与插件之间唯一的契约：
-
-- `LauncherItem`：`id`、`title`、`subtitle`、`icon`、`actions`、`score`、`source`、`path`
-- `Action`：`id`、`title`、`kind`（`Open` / `Reveal` / `CopyPath` / `Copy` / `Custom`）、`primary`（回车绑定的那个，每条至多一个）
-- `Icon`：`App` / `File` / `Symbol` / `None`
-- `Detail` + `Field`：详情面板的标题、字段与动作
-- `Capability` / `Risk`：见下节
-
-### 能力与安全
-
-插件**不直接操作系统**，只能向宿主申请能力：
-
-```rust
-use flint_protocol::{Capability, Risk};
-
-Capability::FsRead.risk();            // Risk::Low
-Capability::FsTrash.needs_confirmation(); // true，每次执行都要用户确认
-```
-
-- 20 项能力分四档风险：读取类为 `Low`；进程、网络、写剪贴板为 `Medium`；删除与执行命令为 `High`；提权为 `Critical`。
-- `CapabilityGate::check(capability, confirmed)` 是唯一入口，返回 `Undeclared` / `NeedsConfirmation` / `SafeMode` 三种拒绝理由。
-- 未声明即拒绝；`High` 及以上不接受"一次性授权"，每次都要确认。
-- **安全模式**一个开关挂起所有 `Medium` 及以上操作，搜索照常可用。
-- 每次决策都会进审计日志（`AuditLog`），效果与判定分开记录。
-
-### 注册插件
-
-目前是编译期注册，两处都要加（命令行与图形界面共用同一个引擎）：
-
-```rust
-// crates/flint-app/src/main.rs 和 crates/flint-ui/src/gpui_window.rs
-let mut registry = ProviderRegistry::new();
-registry.register(Arc::new(FilesPlugin::new(index)));
-registry.register(Arc::new(NotesPlugin));
-let engine = Engine::new(registry);
-```
-
-插件作为 workspace 成员放在 `plugins/` 下，依赖 `flint-protocol`、`flint-host`（需要索引时再加 `flint-core`）：
 
 ```toml
-[dependencies]
-flint-protocol.workspace = true
-flint-host.workspace = true
+schema = "spark/1"
+id = "dev.flint.example"
+name = "示例插件"
+entry = "flint-plugin-example"
+keyword = "hello"
+capabilities = ["ui.window", "storage.kv"]
 ```
 
-### 写插件时的约定
+### 宿主调插件
 
-1. **`query` 在每次按键时调用**，只做内存计算；索引、缓存、网络预热都放到启动阶段。
-2. 最多返回 `limit` 条（引擎对每个插件最多取 32 条，合并后最多 100 条），超出的部分会被截断。
-3. `id` 在插件内要稳定：选中项、frecency 都靠它，重新索引后不能变。
-4. 设置 `source(self.id())`，宿主靠它把详情请求路由回插件。
-5. `detail` 是懒加载的，可以读文件、查数据库；它不在查询热路径上。
-6. 插件不碰 OS、不碰 UI，只返回数据——这条是硬约束，也是插件能被替换成 sidecar 进程的前提。
+| 方法 | 何时 |
+| --- | --- |
+| `query` | 每次按键 |
+| `detail` | 用户按 `⌘⏎` |
+| `open_window` | 用户激活窗口条目 |
+| `window_event` | 窗口输入变化（80ms 防抖） |
+| `close_window` | 窗口关闭 |
+
+### 插件调宿主
+
+插件不能直接动系统，只能请求：
+
+```json
+{"method":"host","params":{"capability":"storage.kv","args":{"op":"set","key":"k","value":"v"}}}
+```
+
+宿主按「解析能力名 → 查网关 → 执行 → 写审计」四步处理，每一步的拒绝都会进审计日志。
+
+### 三条硬约束
+
+1. **插件不能碰像素**：只返回 `Text` / `List` / `Notice`，宿主渲染。
+2. **插件不能直接动系统**：只能请求能力，宿主决定执不执行。
+3. **`query` 在每次按键时调用**：只做内存计算。
 
 ## 仓库结构
 
