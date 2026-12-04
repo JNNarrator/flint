@@ -387,7 +387,7 @@ id = "dev.example.demo"
 name = "Demo"
 version = "0.1.0"
 entry = "missing-binary"
-capabilities = ["fs_read"]
+capabilities = ["fs.read"]
 "#,
         )
         .unwrap();

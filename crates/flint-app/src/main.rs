@@ -71,6 +71,18 @@ enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Move paths into the quarantine, with a preview and an undo record.
+    Trash {
+        paths: Vec<PathBuf>,
+        /// Apply without asking. Without this the plan is only printed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List what can be undone, or undo one record.
+    Undo {
+        /// Record id from a previous trash. Omit to list.
+        id: Option<String>,
+    },
     /// Open the graphical launcher.
     #[cfg(feature = "gui")]
     Gui,
@@ -119,6 +131,8 @@ fn main() -> Result<()> {
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
         Command::Plugin { action } => cmd_plugin(action),
+        Command::Trash { paths, yes } => cmd_trash(paths, yes),
+        Command::Undo { id } => cmd_undo(id),
         #[cfg(feature = "gui")]
         Command::Gui => cmd_gui(),
     }
@@ -183,7 +197,7 @@ fn load_index() -> Result<Arc<SlabIndex>> {
 /// The built-in goes through the same registry as sidecar plugins, so there is
 /// one lookup path and no second-class plugin concept.
 fn host_for(index: Arc<SlabIndex>) -> Arc<Host> {
-    let host = Host::new(Some(platform::plugins_dir()));
+    let host = Host::new(Some(platform::plugins_dir()), Some(platform::data_dir()));
     host.registry().register(Arc::new(FilesPlugin::new(index)));
     host.discover();
     host
@@ -307,6 +321,79 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Plan -> preview -> confirm -> apply, from the command line.
+///
+/// This exists so the destructive pipeline can be exercised without a plugin:
+/// if the frame does not work here, it will not work under a plugin either.
+fn cmd_trash(paths: Vec<PathBuf>, yes: bool) -> Result<()> {
+    if paths.is_empty() {
+        anyhow::bail!("nothing to trash");
+    }
+    let host = Host::new(None, Some(platform::data_dir()));
+    let guard = flint_host::PathGuard::standard();
+    let operation = flint_host::Operation::Trash { paths };
+
+    let plan = flint_host::Plan::build("dev.flint.cli", operation, &guard)?;
+
+    println!("计划 {}", plan.id);
+    println!("  {}", plan.summary());
+    for step in &plan.steps {
+        println!("  · {}", step.description);
+    }
+    for warning in &plan.warnings {
+        println!("  ! {warning}");
+    }
+
+    if !yes {
+        println!();
+        println!("这只是预览。加 --yes 才会执行。");
+        return Ok(());
+    }
+
+    let outcome = host.executor().apply(&plan)?;
+    println!();
+    println!(
+        "已移入隔离区：{} 项，{}",
+        outcome.applied.len(),
+        flint_host::plan::human_bytes(outcome.bytes)
+    );
+    if !outcome.skipped.is_empty() {
+        println!("跳过（已不存在）：{} 项", outcome.skipped.len());
+    }
+    println!("撤销：flint undo {}", outcome.record_id);
+    Ok(())
+}
+
+fn cmd_undo(id: Option<String>) -> Result<()> {
+    let host = Host::new(None, Some(platform::data_dir()));
+    let mut executor = host.executor();
+
+    let Some(id) = id else {
+        let pending = executor.pending_undo();
+        if pending.is_empty() {
+            println!("没有可撤销的操作");
+            return Ok(());
+        }
+        for record in pending {
+            println!(
+                "{:<24} {:<18} {}  {}",
+                record.id,
+                record.plugin,
+                record.summary,
+                flint_host::plan::human_bytes(record.bytes)
+            );
+        }
+        return Ok(());
+    };
+
+    let outcome = executor.undo(&id)?;
+    println!("已恢复 {} 项", outcome.restored);
+    for (path, reason) in &outcome.failed {
+        println!("  失败 {}: {reason}", path.display());
+    }
+    Ok(())
+}
+
 fn cmd_plugin(action: PluginAction) -> Result<()> {
     let dir = platform::plugins_dir();
     match action {
@@ -315,7 +402,7 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
             Ok(())
         }
         PluginAction::List => {
-            let host = Host::new(Some(dir.clone()));
+            let host = Host::new(Some(dir.clone()), None);
             host.discover();
             let plugins = host.plugins();
             if plugins.is_empty() {
@@ -348,7 +435,7 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
             Ok(())
         }
         PluginAction::Sync => {
-            let host = Host::new(Some(dir.clone()));
+            let host = Host::new(Some(dir.clone()), None);
             let loaded = host.discover();
             if loaded.is_empty() {
                 println!("nothing new to load");

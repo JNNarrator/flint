@@ -1832,6 +1832,7 @@ dependencies = [
 name = "flint-host"
 version = "1.0.0"
 dependencies = [
+ "dirs 6.0.0",
  "flint-core",
  "flint-protocol",
  "serde",
@@ -1877,6 +1878,8 @@ name = "flint-protocol"
 version = "1.0.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

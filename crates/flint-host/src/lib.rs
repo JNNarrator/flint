@@ -7,18 +7,26 @@
 
 pub mod audit;
 pub mod engine;
+pub mod executor;
 pub mod gate;
 pub mod host;
 pub mod lifecycle;
 pub mod manifest;
+pub mod plan;
 pub mod provider;
+pub mod quarantine;
+pub mod safety;
 pub mod sidecar;
 
 pub use audit::{AuditLog, AuditRecord};
 pub use engine::{Engine, Scope};
+pub use executor::{ExecuteError, Executor, Journal, Outcome, UndoOutcome};
 pub use gate::{CapabilityGate, Denial};
 pub use host::{Host, PluginChanges};
 pub use lifecycle::{PluginInfo, PluginManager, PluginState};
 pub use manifest::Manifest;
+pub use plan::{Operation, Plan, PlanError, Step};
 pub use provider::{Provider, ProviderRegistry};
+pub use quarantine::{Quarantine, Quarantined};
+pub use safety::{PathGuard, Refusal};
 pub use sidecar::{Sidecar, SidecarProvider};

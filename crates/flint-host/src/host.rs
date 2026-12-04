@@ -13,9 +13,12 @@ use std::time::{Duration, SystemTime};
 
 use crate::audit::AuditLog;
 use crate::engine::Engine;
+use crate::executor::{Executor, executor_paths};
 use crate::gate::CapabilityGate;
 use crate::lifecycle::{PluginInfo, PluginManager};
 use crate::provider::ProviderRegistry;
+use crate::quarantine::Quarantine;
+use crate::safety::PathGuard;
 
 /// How often the plugin directory is checked for changes.
 ///
@@ -46,6 +49,10 @@ pub struct Host {
     plugins: Arc<PluginManager>,
     audit: Mutex<AuditLog>,
     engine: Arc<Engine>,
+    /// The only component that touches the user's disk. Behind a mutex because
+    /// destructive work is serialised by design: two plans must never run at
+    /// the same time.
+    executor: Mutex<Executor>,
     /// Manifest mtimes, so a changed file triggers exactly one reload. Kept
     /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
     /// manager should not need to know a poller exists.
@@ -53,7 +60,10 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(plugin_dir: Option<PathBuf>) -> Arc<Self> {
+    /// `plugin_dir` is where sidecar plugins live; `data_dir` is where the
+    /// quarantine and undo journal go. Both are optional so tests can build a
+    /// host with neither.
+    pub fn new(plugin_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> Arc<Self> {
         let registry = Arc::new(ProviderRegistry::new());
         let gate = Arc::new(Mutex::new(CapabilityGate::new()));
         let mut manager = PluginManager::new(registry.clone(), gate.clone());
@@ -61,12 +71,27 @@ impl Host {
             manager = manager.with_dir(dir);
         }
         let engine = Arc::new(Engine::new(registry.clone()));
+
+        let (quarantine_dir, journal_path) = match &data_dir {
+            Some(dir) => executor_paths(dir),
+            None => {
+                let scratch = std::env::temp_dir().join("flint-host-scratch");
+                executor_paths(&scratch)
+            }
+        };
+        let executor = Executor::new(
+            PathGuard::standard(),
+            Quarantine::new(quarantine_dir),
+            journal_path,
+        );
+
         Arc::new(Self {
             registry,
             gate,
             plugins: Arc::new(manager),
             audit: Mutex::new(AuditLog::new(10_000)),
             engine,
+            executor: Mutex::new(executor),
             stamps: Mutex::new(HashMap::new()),
         })
     }
@@ -81,6 +106,12 @@ impl Host {
 
     pub fn gate(&self) -> &Arc<Mutex<CapabilityGate>> {
         &self.gate
+    }
+
+    /// The destructive-operation executor. Serialised on purpose: one plan at
+    /// a time, always.
+    pub fn executor(&self) -> std::sync::MutexGuard<'_, Executor> {
+        self.executor.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn audit(&self) -> std::sync::MutexGuard<'_, AuditLog> {
@@ -211,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_host_without_a_plugin_directory_still_serves_queries() {
-        let host = Host::new(None);
+        let host = Host::new(None, None);
         assert!(host.plugins().is_empty());
         assert!(
             host.engine()
@@ -239,7 +270,7 @@ entry = "/bin/cat"
         )
         .unwrap();
 
-        let host = Host::new(Some(dir.clone()));
+        let host = Host::new(Some(dir.clone()), None);
         // `/bin/cat` is not a protocol speaker, so loading will fail - but it
         // must fail as a recorded plugin, not as a panic.
         host.discover();

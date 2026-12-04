@@ -80,7 +80,10 @@ pub struct LauncherView {
 
 impl LauncherView {
     pub fn new(index: Arc<SlabIndex>, keymap: Keymap, cx: &mut Context<Self>) -> Self {
-        let host = Host::new(Some(flint_platform::plugins_dir()));
+        let host = Host::new(
+            Some(flint_platform::plugins_dir()),
+            Some(flint_platform::data_dir()),
+        );
         host.registry().register(Arc::new(FilesPlugin::new(index)));
         host.discover();
         host.start_watcher();

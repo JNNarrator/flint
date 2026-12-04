@@ -149,7 +149,7 @@ id = "dev.example.hello"
 name = "Hello"
 version = "0.1.0"
 entry = "run.sh"
-capabilities = ["fs_read"]
+capabilities = ["fs.read"]
 "#;
 
     #[test]
