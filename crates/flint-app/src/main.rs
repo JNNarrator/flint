@@ -83,6 +83,14 @@ enum Command {
         /// Record id from a previous trash. Omit to list.
         id: Option<String>,
     },
+    /// Show the audit trail.
+    Audit {
+        /// Only records for this plugin.
+        #[arg(long)]
+        plugin: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Open the graphical launcher.
     #[cfg(feature = "gui")]
     Gui,
@@ -133,6 +141,7 @@ fn main() -> Result<()> {
         Command::Plugin { action } => cmd_plugin(action),
         Command::Trash { paths, yes } => cmd_trash(paths, yes),
         Command::Undo { id } => cmd_undo(id),
+        Command::Audit { plugin, limit } => cmd_audit(plugin, limit),
         #[cfg(feature = "gui")]
         Command::Gui => cmd_gui(),
     }
@@ -184,27 +193,44 @@ fn cmd_index(roots: Vec<PathBuf>, depth: usize, max_entries: usize) -> Result<()
     Ok(())
 }
 
-fn load_index() -> Result<Arc<SlabIndex>> {
+fn load_index() -> Result<Arc<std::sync::RwLock<SlabIndex>>> {
     let path = platform::index_path();
     let mut index = SlabIndex::load(&path)
         .with_context(|| format!("no index at {} - run 'flint index' first", path.display()))?;
     index.finalize();
-    Ok(Arc::new(index))
+    Ok(Arc::new(std::sync::RwLock::new(index)))
 }
 
 /// Build the host: the built-in file provider plus whatever is installed.
 ///
 /// The built-in goes through the same registry as sidecar plugins, so there is
 /// one lookup path and no second-class plugin concept.
-fn host_for(index: Arc<SlabIndex>) -> Arc<Host> {
+fn host_for(index: Arc<std::sync::RwLock<SlabIndex>>) -> Arc<Host> {
     let host = Host::new(Some(platform::plugins_dir()), Some(platform::data_dir()));
     host.registry().register(Arc::new(FilesPlugin::new(index)));
     host.discover();
     host
 }
 
+/// Keep the index current while the process runs.
+///
+/// The handle must be kept alive: dropping it stops watching.
+fn start_index_watch(
+    index: Arc<std::sync::RwLock<SlabIndex>>,
+) -> Option<flint_platform::index_watch::WatcherHandle> {
+    let roots: Vec<PathBuf> = platform::full_disk_roots()
+        .into_iter()
+        // Events carry resolved paths, so the watched root must be resolved too
+        // or every path will look like a different file.
+        .map(|root| root.path.canonicalize().unwrap_or(root.path))
+        .collect();
+    flint_platform::index_watch::IndexWatcher::new(index, roots).start(platform::index_path())
+}
+
 fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {
-    let engine = host_for(load_index()?).engine();
+    let index = load_index()?;
+    let _watcher = start_index_watch(index.clone());
+    let engine = host_for(index).engine();
     let result = engine.search(&Query::new(query));
 
     if json {
@@ -274,7 +300,10 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
         for sample in samples {
             let needle = query.unwrap_or(sample);
             let started = Instant::now();
-            let _ = index.scan_only(needle, 100);
+            let _ = index
+                .read()
+                .map(|index| index.scan_only(needle, 100))
+                .unwrap_or_default();
             let raw = started.elapsed().as_micros();
 
             let started = Instant::now();
@@ -301,7 +330,10 @@ fn cmd_bench(iterations: usize, query: Option<&str>) -> Result<()> {
         pick(0.95)
     };
 
-    println!("entries    {}", index.len());
+    println!(
+        "entries    {}",
+        index.read().map(|index| index.len()).unwrap_or(0)
+    );
     println!(
         "threads    {}",
         std::env::var("FLINT_THREADS").unwrap_or_else(|_| "auto".into())
@@ -330,10 +362,11 @@ fn cmd_trash(paths: Vec<PathBuf>, yes: bool) -> Result<()> {
         anyhow::bail!("nothing to trash");
     }
     let host = Host::new(None, Some(platform::data_dir()));
-    let guard = flint_host::PathGuard::standard();
     let operation = flint_host::Operation::Trash { paths };
 
-    let plan = flint_host::Plan::build("dev.flint.cli", operation, &guard)?;
+    // `host.plan` records a refusal before returning the error, so a blocked
+    // attempt shows up in the audit trail like everything else.
+    let plan = host.plan("dev.flint.cli", operation)?;
 
     println!("计划 {}", plan.id);
     println!("  {}", plan.summary());
@@ -390,6 +423,38 @@ fn cmd_undo(id: Option<String>) -> Result<()> {
     println!("已恢复 {} 项", outcome.restored);
     for (path, reason) in &outcome.failed {
         println!("  失败 {}: {reason}", path.display());
+    }
+    Ok(())
+}
+
+fn cmd_audit(plugin: Option<String>, limit: usize) -> Result<()> {
+    let host = Host::new(None, Some(platform::data_dir()));
+    let audit = host.audit();
+
+    let records: Vec<&flint_host::AuditRecord> = match &plugin {
+        Some(id) => audit.for_plugin(id),
+        None => audit.records().iter().collect(),
+    };
+    if records.is_empty() {
+        println!(
+            "没有审计记录（{}）",
+            audit
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    for record in records.iter().rev().take(limit) {
+        println!(
+            "{:<20} {:<18} {:<12} {:<6} {}",
+            record.plugin,
+            record.capability.as_str(),
+            record.action,
+            if record.allowed { "允许" } else { "拒绝" },
+            record.detail
+        );
     }
     Ok(())
 }

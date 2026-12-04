@@ -146,9 +146,30 @@ pub struct SlabIndex {
     /// made p95 exceed a frame. The cap trades an exact ranking of the tail for
     /// a bounded latency, and the tail is not what anyone picks from.
     candidate_cap: usize,
+    /// Hash of the full path -> node, so a watcher event can find the entry it
+    /// refers to without scanning 600k rows. Built by `finalize`, maintained by
+    /// `push`.
+    ///
+    /// A 64-bit hash can collide. Lookups therefore verify the reconstructed
+    /// path before trusting the hit - a wrong tombstone would silently hide a
+    /// file from search, and silent wrongness is the one thing an index must
+    /// not do.
+    by_path: rustc_hash::FxHashMap<u64, u32>,
 }
 
 const NODE_LEN: usize = NODE_BYTES;
+
+/// Byte offset of the tombstone flag inside a node record. Bytes 12..20 were
+/// reserved for exactly this kind of addition, so the record size did not have
+/// to change.
+const NODE_DELETED: usize = 12;
+
+fn hash_path(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Above this many candidates, short queries switch from scoring every match
 /// to scoring the ones that match at a word boundary first.
@@ -168,6 +189,68 @@ impl SlabIndex {
         let mut order: Vec<u32> = (0..self.kind_at.len() as u32).collect();
         order.sort_unstable_by(|&a, &b| self.name_lower_bytes(a).cmp(self.name_lower_bytes(b)));
         self.sorted_nodes = order;
+
+        self.by_path.clear();
+        for node in 0..self.kind_at.len() as u32 {
+            self.by_path.insert(hash_path(&self.path(node)), node);
+        }
+    }
+
+    /// Find the live node for a path.
+    ///
+    /// The hash bucket is verified by comparing the reconstructed path, so a
+    /// collision costs a miss rather than a wrong answer.
+    pub fn find_path(&self, path: &Path) -> Option<u32> {
+        let node = *self.by_path.get(&hash_path(path))?;
+        if self.path(node) == path && !self.is_deleted(node) {
+            Some(node)
+        } else {
+            None
+        }
+    }
+
+    /// Is this entry a tombstone?
+    #[inline]
+    pub fn is_deleted(&self, node: u32) -> bool {
+        self.nodes[node as usize * NODE_LEN + NODE_DELETED] != 0
+    }
+
+    #[inline]
+    fn set_deleted(&mut self, node: u32, deleted: bool) {
+        self.nodes[node as usize * NODE_LEN + NODE_DELETED] = deleted as u8;
+    }
+
+    /// Tombstone a path. The record stays in the arena: removing from a packed
+    /// arena would mean renumbering every node, and a launcher's index is
+    /// rebuilt wholesale long before tombstones become a memory problem.
+    pub fn remove_path(&mut self, path: &Path) -> bool {
+        let Some(node) = self.find_path(path) else {
+            return false;
+        };
+        self.set_deleted(node, true);
+        true
+    }
+
+    /// Add one path, or refresh the kind of an existing one.
+    ///
+    /// Returns true when a row was added. Used by the watcher: a file that
+    /// appears gets a new row; a file that is already known only has its kind
+    /// refreshed, because the path - and therefore the name and directory -
+    /// cannot have changed.
+    pub fn upsert_path(&mut self, path: &Path, kind: Kind) -> bool {
+        if let Some(node) = self.find_path(path) {
+            self.kind_at[node as usize] = kind;
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let dir = self.intern_dir(parent);
+        self.push(dir, kind, name);
+        true
     }
 
     fn name_lower_bytes(&self, node: u32) -> &[u8] {
@@ -246,6 +329,16 @@ impl SlabIndex {
         self.name_offsets.push(name_offset);
         self.names_lower
             .extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+
+        // Keep the lookup current, but only once it exists: `push` runs during
+        // the initial scan, before `finalize` builds the map, and rebuilding it
+        // per file would make the scan quadratic.
+        if !self.by_path.is_empty() {
+            let node = (self.kind_at.len() - 1) as u32;
+            let mut full = PathBuf::from(self.dir_str(dir));
+            full.push(name);
+            self.by_path.insert(hash_path(&full), node);
+        }
     }
 
     #[inline]
@@ -320,6 +413,9 @@ impl SlabIndex {
             let Some(node) = self.node_at(pos) else {
                 continue;
             };
+            if self.is_deleted(node) {
+                continue;
+            }
             let (off, len) = self.name_span(node);
             let Ok(name) = std::str::from_utf8(&self.names[off..off + len]) else {
                 continue;
@@ -366,6 +462,10 @@ impl SlabIndex {
 
     /// Score one node as a candidate, with the type bonus and location penalty.
     fn score_node(&self, node: u32, needle: &str) -> Option<f32> {
+        // A tombstoned entry is gone as far as the user is concerned.
+        if self.is_deleted(node) {
+            return None;
+        }
         let (off, len) = self.name_span(node);
         let name = std::str::from_utf8(&self.names[off..off + len]).ok()?;
         let base = crate::ranking::fuzzy_score_ci(name, needle)?;
@@ -580,6 +680,7 @@ impl SlabIndex {
             name_offsets,
             sorted_nodes: Vec::new(),
             candidate_cap: DEFAULT_CANDIDATE_CAP,
+            by_path: rustc_hash::FxHashMap::default(),
         })
     }
 
@@ -730,6 +831,102 @@ mod tests {
             Kind::App,
             "cache entry outranked an app"
         );
+    }
+
+    #[test]
+    fn upsert_adds_a_searchable_entry() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "existing.txt");
+        index.finalize();
+
+        assert!(index.upsert_path(Path::new("/tmp/fresh-report.md"), Kind::File));
+        assert!(index.find_path(Path::new("/tmp/fresh-report.md")).is_some());
+
+        let hits = index.search("fresh", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(index.name(hits[0].node), "fresh-report.md");
+    }
+
+    #[test]
+    fn upserting_a_known_path_does_not_duplicate_it() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "a.txt");
+        index.finalize();
+
+        let before = index.len();
+        assert!(!index.upsert_path(Path::new("/tmp/a.txt"), Kind::File));
+        assert_eq!(
+            index.len(),
+            before,
+            "a known path must not add a second row"
+        );
+    }
+
+    #[test]
+    fn a_removed_path_disappears_from_search() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "keep.txt");
+        index.push(dir, Kind::File, "drop.txt");
+        index.finalize();
+
+        assert_eq!(index.search("drop", 5).len(), 1);
+        assert!(index.remove_path(Path::new("/tmp/drop.txt")));
+        assert!(
+            index.search("drop", 5).is_empty(),
+            "a tombstoned entry must not match"
+        );
+        assert_eq!(
+            index.search("keep", 5).len(),
+            1,
+            "its neighbour is unaffected"
+        );
+    }
+
+    #[test]
+    fn removing_an_unknown_path_is_a_no_op() {
+        let mut index = SlabIndex::new();
+        index.finalize();
+        assert!(!index.remove_path(Path::new("/tmp/never-existed")));
+    }
+
+    #[test]
+    fn tombstones_survive_a_save_and_load() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "gone.txt");
+        index.push(dir, Kind::File, "stays.txt");
+        index.finalize();
+        index.remove_path(Path::new("/tmp/gone.txt"));
+
+        let base = std::env::temp_dir().join("flint-slab-tombstone");
+        let _ = fs::remove_dir_all(&base);
+        let path = base.join("index.bin");
+        index.save(&path).unwrap();
+
+        let mut loaded = SlabIndex::load(&path).unwrap();
+        loaded.finalize();
+        assert!(
+            loaded.search("gone", 5).is_empty(),
+            "the tombstone must persist"
+        );
+        assert_eq!(loaded.search("stays", 5).len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_path_verifies_the_hash_bucket() {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "a.txt");
+        index.finalize();
+
+        assert!(index.find_path(Path::new("/tmp/a.txt")).is_some());
+        // A different path must not resolve through a neighbour's bucket.
+        assert!(index.find_path(Path::new("/tmp/other.txt")).is_none());
     }
 
     #[test]

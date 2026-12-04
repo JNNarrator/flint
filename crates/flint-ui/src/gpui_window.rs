@@ -44,6 +44,10 @@ pub struct LauncherView {
     /// disable hot-plug. Never read directly, hence the allow.
     #[allow(dead_code)]
     host: Arc<Host>,
+    /// Same idea for the index watcher: dropping the handle stops watching, so
+    /// it lives as long as the window does.
+    #[allow(dead_code)]
+    index_watcher: Option<flint_platform::index_watch::WatcherHandle>,
     focus_handle: FocusHandle,
     /// Every key the shell reacts to is looked up here. Nothing in this file
     /// names a key directly, which is what makes a settings panel possible
@@ -79,7 +83,12 @@ pub struct LauncherView {
 }
 
 impl LauncherView {
-    pub fn new(index: Arc<SlabIndex>, keymap: Keymap, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        index: Arc<std::sync::RwLock<SlabIndex>>,
+        keymap: Keymap,
+        index_watcher: Option<flint_platform::index_watch::WatcherHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let host = Host::new(
             Some(flint_platform::plugins_dir()),
             Some(flint_platform::data_dir()),
@@ -100,6 +109,7 @@ impl LauncherView {
             host,
             focus_handle: cx.focus_handle(),
             keymap,
+            index_watcher,
             icons: crate::icons::IconCache::new(),
             row_icons: Vec::new(),
             source_count: 0,
@@ -723,7 +733,10 @@ fn color(packed: u32) -> gpui::Rgba {
 }
 
 /// Open the launcher window. Blocks until the app quits.
-pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Result<()> {
+pub fn run(
+    index: Arc<std::sync::RwLock<SlabIndex>>,
+    config: flint_config::Config,
+) -> anyhow::Result<()> {
     let (keymap, problems) = config.keymap();
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
@@ -779,6 +792,17 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
             crate::mac_window::NativeWindow::invalid(),
         ));
 
+        // Keep the index current for the life of the process. Created here so
+        // the handle outlives the window closure and is dropped exactly once.
+        let mut watcher = {
+            let roots: Vec<std::path::PathBuf> = flint_platform::full_disk_roots()
+                .into_iter()
+                .map(|root| root.path.canonicalize().unwrap_or(root.path))
+                .collect();
+            flint_platform::index_watch::IndexWatcher::new(index.clone(), roots)
+                .start(flint_platform::index_path())
+        };
+
         let window_handle = cx
             .open_window(
                 WindowOptions {
@@ -808,7 +832,9 @@ pub fn run(index: Arc<SlabIndex>, config: flint_config::Config) -> anyhow::Resul
                     let native_slot = native_slot.clone();
                     move |window, cx| {
                         let index = index.clone();
-                        let view = cx.new(move |cx| LauncherView::new(index, keymap.clone(), cx));
+                        let watcher = watcher.take();
+                        let view =
+                            cx.new(move |cx| LauncherView::new(index, keymap.clone(), watcher, cx));
 
                         // Hide when the window loses focus: click anywhere else and
                         // the launcher is gone. Registered here rather than in

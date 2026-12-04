@@ -47,7 +47,7 @@ pub struct Host {
     registry: Arc<ProviderRegistry>,
     gate: Arc<Mutex<CapabilityGate>>,
     plugins: Arc<PluginManager>,
-    audit: Mutex<AuditLog>,
+    audit: Arc<Mutex<AuditLog>>,
     engine: Arc<Engine>,
     /// The only component that touches the user's disk. Behind a mutex because
     /// destructive work is serialised by design: two plans must never run at
@@ -79,17 +79,24 @@ impl Host {
                 executor_paths(&scratch)
             }
         };
+        // One audit log, shared: the executor writes to it and the host reads
+        // from it, so "what happened" has a single source of truth.
+        let audit = Arc::new(Mutex::new(match &data_dir {
+            Some(dir) => AuditLog::with_file(dir.join("audit.jsonl"), 10_000),
+            None => AuditLog::new(10_000),
+        }));
         let executor = Executor::new(
             PathGuard::standard(),
             Quarantine::new(quarantine_dir),
             journal_path,
-        );
+        )
+        .with_audit(audit.clone());
 
         Arc::new(Self {
             registry,
             gate,
             plugins: Arc::new(manager),
-            audit: Mutex::new(AuditLog::new(10_000)),
+            audit,
             engine,
             executor: Mutex::new(executor),
             stamps: Mutex::new(HashMap::new()),
@@ -108,6 +115,32 @@ impl Host {
         &self.gate
     }
 
+    /// Build a plan, recording a refusal if it is rejected.
+    ///
+    /// Plan building is where most refusals happen (a protected path never
+    /// reaches the executor), so auditing only in the executor would leave the
+    /// most interesting events out of the log.
+    pub fn plan(
+        &self,
+        plugin: &str,
+        operation: crate::plan::Operation,
+    ) -> Result<crate::plan::Plan, crate::plan::PlanError> {
+        let capability = operation.capability();
+        match crate::plan::Plan::build(plugin, operation, &PathGuard::standard()) {
+            Ok(plan) => Ok(plan),
+            Err(error) => {
+                self.audit().record(crate::audit::AuditRecord::now(
+                    plugin,
+                    capability,
+                    crate::audit::ACTION_REFUSE,
+                    false,
+                    error.to_string(),
+                ));
+                Err(error)
+            }
+        }
+    }
+
     /// The destructive-operation executor. Serialised on purpose: one plan at
     /// a time, always.
     pub fn executor(&self) -> std::sync::MutexGuard<'_, Executor> {
@@ -116,6 +149,11 @@ impl Host {
 
     pub fn audit(&self) -> std::sync::MutexGuard<'_, AuditLog> {
         self.audit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The audit log handle, for components that need to record asynchronously.
+    pub fn audit_handle(&self) -> Arc<Mutex<AuditLog>> {
+        self.audit.clone()
     }
 
     /// Load every plugin that is not already known.

@@ -5,7 +5,7 @@
 //! data. Everything it touches is `fs.read`-risk - it cannot delete, move or
 //! execute anything.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flint_core::{Kind, SlabIndex};
@@ -15,15 +15,18 @@ use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 pub const PLUGIN_ID: &str = "dev.flint.files";
 
 pub struct FilesPlugin {
-    index: Arc<SlabIndex>,
+    /// Shared with the index watcher, which applies filesystem changes in
+    /// place. A read lock is held for the duration of one query (~0.3 ms), so a
+    /// background write cannot stall typing.
+    index: Arc<RwLock<SlabIndex>>,
 }
 
 impl FilesPlugin {
-    pub fn new(index: Arc<SlabIndex>) -> Self {
+    pub fn new(index: Arc<RwLock<SlabIndex>>) -> Self {
         Self { index }
     }
 
-    pub fn index(&self) -> &Arc<SlabIndex> {
+    pub fn index(&self) -> &Arc<RwLock<SlabIndex>> {
         &self.index
     }
 
@@ -101,7 +104,7 @@ impl Provider for FilesPlugin {
         if needle.is_empty() {
             return Vec::new();
         }
-        let index = &self.index;
+        let index = self.index.read().unwrap_or_else(|e| e.into_inner());
 
         index
             .search(&needle, limit)
@@ -207,7 +210,7 @@ mod tests {
     use super::*;
 
     fn plugin() -> FilesPlugin {
-        FilesPlugin::new(Arc::new(SlabIndex::new()))
+        FilesPlugin::new(Arc::new(RwLock::new(SlabIndex::new())))
     }
 
     #[test]

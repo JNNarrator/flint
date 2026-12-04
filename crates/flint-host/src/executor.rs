@@ -10,9 +10,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{ACTION_REFUSE, ACTION_SKIP, ACTION_TRASH, ACTION_UNDO, AuditLog, AuditRecord};
 use crate::plan::Plan;
 use crate::quarantine::{Quarantine, Quarantined};
 use crate::safety::{PathGuard, Refusal};
@@ -109,6 +111,8 @@ pub struct Executor {
     guard: PathGuard,
     quarantine: Quarantine,
     journal: Journal,
+    /// Shared with the host: the same log the rest of the application reads.
+    audit: Arc<Mutex<AuditLog>>,
 }
 
 impl Executor {
@@ -117,7 +121,22 @@ impl Executor {
             guard,
             quarantine,
             journal: Journal::load(journal_path),
+            audit: Arc::new(Mutex::new(AuditLog::new(10_000))),
         }
+    }
+
+    /// Share an audit log with the rest of the application.
+    pub fn with_audit(mut self, audit: Arc<Mutex<AuditLog>>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    /// Record one attempt. Best effort: a full log must never fail an operation.
+    fn audit(&self, record: AuditRecord) {
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(record);
     }
 
     pub fn journal(&self) -> &Journal {
@@ -139,20 +158,59 @@ impl Executor {
     pub fn apply(&mut self, plan: &Plan) -> Result<Outcome, ExecuteError> {
         let mut applied = Vec::new();
         let mut skipped = Vec::new();
+        let capability = plan.operation.capability();
 
         for step in &plan.steps {
             let path = &step.target;
             if let Err(reason) = self.guard.check(path) {
+                // A refusal is the most valuable thing this log can hold: it is
+                // the difference between "the host blocked this" and "nothing
+                // happened", and only one of those is reassuring.
+                self.audit(
+                    AuditRecord::now(
+                        &plan.plugin,
+                        capability,
+                        ACTION_REFUSE,
+                        false,
+                        format!("{}: {reason}", path.display()),
+                    )
+                    .with_plan(&plan.id),
+                );
                 return Err(ExecuteError::Refused {
                     path: path.clone(),
                     reason,
                 });
             }
             if !path.exists() {
+                self.audit(
+                    AuditRecord::now(
+                        &plan.plugin,
+                        capability,
+                        ACTION_SKIP,
+                        true,
+                        format!("{}: already gone", path.display()),
+                    )
+                    .with_plan(&plan.id),
+                );
                 skipped.push(path.clone());
                 continue;
             }
             let entry = self.quarantine.move_in(path)?;
+            self.audit(
+                AuditRecord::now(
+                    &plan.plugin,
+                    capability,
+                    ACTION_TRASH,
+                    true,
+                    format!(
+                        "{} -> {} ({} bytes)",
+                        path.display(),
+                        entry.stored.display(),
+                        entry.bytes
+                    ),
+                )
+                .with_plan(&plan.id),
+            );
             applied.push(entry);
         }
 
@@ -187,10 +245,38 @@ impl Executor {
 
         let mut restored = 0;
         let mut failed = Vec::new();
+        // Undo is recorded under the same capability that caused the change:
+        // "who moved this back" matters as much as "who moved it".
+        let capability = crate::plan::Operation::Trash { paths: Vec::new() }.capability();
+
         for entry in &record.entries {
             match self.quarantine.restore(entry) {
-                Ok(()) => restored += 1,
-                Err(error) => failed.push((entry.original.clone(), error.to_string())),
+                Ok(()) => {
+                    restored += 1;
+                    self.audit(
+                        AuditRecord::now(
+                            &record.plugin,
+                            capability,
+                            ACTION_UNDO,
+                            true,
+                            format!("restored {}", entry.original.display()),
+                        )
+                        .with_plan(&record.plan_id),
+                    );
+                }
+                Err(error) => {
+                    self.audit(
+                        AuditRecord::now(
+                            &record.plugin,
+                            capability,
+                            ACTION_UNDO,
+                            false,
+                            format!("{}: {error}", entry.original.display()),
+                        )
+                        .with_plan(&record.plan_id),
+                    );
+                    failed.push((entry.original.clone(), error.to_string()));
+                }
             }
         }
 

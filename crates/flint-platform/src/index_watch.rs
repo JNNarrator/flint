@@ -1,0 +1,310 @@
+//! Keeping the index current without rebuilding it.
+//!
+//! A full scan of the disk takes about 14 seconds. Doing that on every file
+//! change is obviously wrong, and doing it periodically is only slightly less
+//! wrong. So the watcher takes the other road: it receives filesystem events,
+//! batches them, and applies each batch to the live index as a few upserts and
+//! tombstones.
+//!
+//! # What this does and does not catch
+//!
+//! `notify` maps to FSEvents on macOS and ReadDirectoryChangesW on Windows.
+//! Both report changes **while the process is running**. Neither replays what
+//! happened while it was closed - that is the USN Journal's job on Windows, and
+//! a full rescan on macOS. So the index is correct during a session and may be
+//! stale from the previous one; the startup scan closes that gap.
+//!
+//! Events are debounced because a single save can produce several of them, and
+//! because a build directory can produce thousands in a second.
+//!
+//! # Path form
+//!
+//! The paths in events are **resolved** by the OS: a change under `/var/...`
+//! arrives as `/private/var/...` because `/var` is a symlink. The index stores
+//! whatever the scanner produced, so the two only line up when the scan roots
+//! are themselves resolved. Callers should pass canonical roots.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use flint_core::{Kind, SlabIndex};
+use notify::{RecursiveMode, Watcher};
+
+/// How long to wait after the last event before applying a batch.
+const DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// How often a dirty index is written back to disk.
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Directories that produce more noise than signal. Watched roots are pruned
+/// the same way the scanner prunes them, so the two agree about what is indexed.
+const IGNORED_NAMES: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    ".cargo",
+    ".rustup",
+    "__pycache__",
+    ".venv",
+    "Caches",
+    "DerivedData",
+];
+
+pub struct IndexWatcher {
+    index: Arc<RwLock<SlabIndex>>,
+    roots: Vec<PathBuf>,
+}
+
+impl IndexWatcher {
+    pub fn new(index: Arc<RwLock<SlabIndex>>, roots: Vec<PathBuf>) -> Self {
+        Self { index, roots }
+    }
+
+    /// Start watching. Returns a handle that keeps the watcher alive.
+    ///
+    /// Dropping the handle stops watching; the background thread exits with it.
+    pub fn start(&self, save_path: PathBuf) -> Option<WatcherHandle> {
+        if self.roots.is_empty() {
+            return None;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else { return };
+                for path in event.paths {
+                    if !is_ignored(&path) {
+                        let _ = tx.send(path);
+                    }
+                }
+            })
+            .ok()?;
+
+        for root in &self.roots {
+            if root.exists() {
+                watcher.watch(root, RecursiveMode::Recursive).ok();
+            }
+        }
+
+        let index = self.index.clone();
+        let handle = WatcherHandle {
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let stop = handle.stop.clone();
+
+        std::thread::Builder::new()
+            .name("flint-index-watch".to_string())
+            .spawn(move || {
+                let mut pending: HashSet<PathBuf> = HashSet::new();
+                let mut last_event = Instant::now();
+                let mut last_save = Instant::now();
+                let mut dirty = false;
+
+                // `watcher` is moved into the thread so it lives as long as the
+                // loop; dropping it would stop delivery.
+                let _watcher = watcher;
+
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(path) => {
+                            pending.insert(path);
+                            last_event = Instant::now();
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    let quiet = last_event.elapsed() >= DEBOUNCE;
+                    if !pending.is_empty() && quiet {
+                        let batch: Vec<PathBuf> = pending.drain().collect();
+                        let applied = apply_batch(&index, &batch);
+                        if applied > 0 {
+                            dirty = true;
+                            tracing::debug!(target: "flint", applied, "index updated");
+                        }
+                    }
+
+                    if dirty && last_save.elapsed() >= SAVE_INTERVAL {
+                        // Save under a read lock: `save` only reads, and holding
+                        // the write lock for a file write would stall queries.
+                        if let Ok(index) = index.read()
+                            && index.save(&save_path).is_ok()
+                        {
+                            dirty = false;
+                            last_save = Instant::now();
+                        }
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(handle)
+    }
+}
+
+/// Stop watching when dropped.
+pub struct WatcherHandle {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Apply one debounced batch. Returns how many entries changed.
+fn apply_batch(index: &Arc<RwLock<SlabIndex>>, batch: &[PathBuf]) -> usize {
+    let Ok(mut index) = index.write() else {
+        return 0;
+    };
+    let mut changed = 0;
+    for path in batch {
+        if path.exists() {
+            let kind = classify(path);
+            if index.upsert_path(path, kind) {
+                changed += 1;
+            }
+        } else if index.remove_path(path) {
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn classify(path: &Path) -> Kind {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Kind::File;
+    };
+    if metadata.is_dir() {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return Kind::App;
+        }
+        Kind::Dir
+    } else if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app") || ext.eq_ignore_ascii_case("exe"))
+    {
+        Kind::App
+    } else {
+        Kind::File
+    }
+}
+
+fn is_ignored(path: &Path) -> bool {
+    path.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        IGNORED_NAMES
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("flint-watch-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn shared_index() -> Arc<RwLock<SlabIndex>> {
+        let mut index = SlabIndex::new();
+        let dir = index.intern_dir(Path::new("/tmp"));
+        index.push(dir, Kind::File, "seed.txt");
+        index.finalize();
+        Arc::new(RwLock::new(index))
+    }
+
+    #[test]
+    fn a_new_file_is_added_and_a_deleted_one_is_tombstoned() {
+        let base = temp("batch");
+        let index = shared_index();
+
+        let created = base.join("fresh.txt");
+        std::fs::write(&created, b"x").unwrap();
+        assert_eq!(apply_batch(&index, std::slice::from_ref(&created)), 1);
+        assert!(index.read().unwrap().find_path(&created).is_some());
+
+        std::fs::remove_file(&created).unwrap();
+        assert_eq!(apply_batch(&index, std::slice::from_ref(&created)), 1);
+        assert!(index.read().unwrap().find_path(&created).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_batch_that_changes_nothing_reports_zero() {
+        let index = shared_index();
+        // An unknown path that does not exist: neither added nor removed.
+        assert_eq!(
+            apply_batch(&index, &[PathBuf::from("/tmp/flint-never-existed")]),
+            0
+        );
+    }
+
+    #[test]
+    fn noisy_directories_are_ignored() {
+        assert!(is_ignored(Path::new(
+            "/Users/x/project/node_modules/react/index.js"
+        )));
+        assert!(is_ignored(Path::new("/Users/x/project/.git/HEAD")));
+        assert!(!is_ignored(Path::new("/Users/x/Documents/notes.md")));
+    }
+
+    #[test]
+    fn classify_distinguishes_apps_and_directories() {
+        let base = temp("classify");
+        let app = base.join("Thing.app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(classify(&app), Kind::App);
+
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(classify(&plain), Kind::Dir);
+
+        let file = base.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(classify(&file), Kind::File);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_watcher_picks_up_a_new_file() {
+        let base = temp("live");
+        let index = shared_index();
+        let watcher = IndexWatcher::new(index.clone(), vec![base.clone()]);
+        let save = base.join("index.bin");
+        let handle = watcher.start(save).expect("watcher must start");
+
+        let created = base.join("appeared.txt");
+        std::fs::write(&created, b"hello").unwrap();
+        // Events carry resolved paths, so compare against the resolved form.
+        let expected = created.canonicalize().unwrap();
+
+        // Debounce is 500 ms; allow a generous margin for CI.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if index.read().unwrap().find_path(&expected).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            index.read().unwrap().find_path(&expected).is_some(),
+            "a file created under a watched root must enter the index"
+        );
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
