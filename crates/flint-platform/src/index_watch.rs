@@ -280,7 +280,11 @@ mod tests {
 
     #[test]
     fn the_watcher_picks_up_a_new_file() {
-        let base = temp("live");
+        // Watch the resolved root, exactly as production does. Watching the
+        // unresolved one makes events arrive in a different form than the path
+        // the test looks up - on Windows the temp directory has an 8.3 short
+        // name that canonicalisation expands.
+        let base = temp("live").canonicalize().unwrap();
         let index = shared_index();
         let watcher = IndexWatcher::new(index.clone(), vec![base.clone()]);
         let save = base.join("index.bin");
@@ -290,7 +294,7 @@ mod tests {
         std::fs::write(&created, b"hello").unwrap();
         // Events carry resolved paths, so compare against the resolved form -
         // normalised the same way the index normalises everything else.
-        let expected = flint_core::slab::normalize(&created.canonicalize().unwrap());
+        let expected = flint_core::slab::normalize(&created);
 
         // Debounce is 500 ms; allow a generous margin for CI.
         let deadline = Instant::now() + Duration::from_secs(10);
