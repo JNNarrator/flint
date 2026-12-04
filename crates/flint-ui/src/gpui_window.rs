@@ -46,6 +46,14 @@ const NOTICE_HEIGHT: f32 = 26.0;
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, plugin window mode.
 const SETTINGS_ROWS: usize = 4;
+
+/// What the launcher starts with, read from `config.toml`.
+#[derive(Debug, Clone, Copy)]
+pub struct InitialSettings {
+    pub appearance: crate::theme::Appearance,
+    pub glass: crate::theme::GlassMode,
+    pub plugin_windows: flint_config::PluginWindowMode,
+}
 /// The input area a plugin page owns.
 const PAGE_INPUT_HEIGHT: f32 = 56.0;
 /// Height given to a plugin's output area.
@@ -155,7 +163,7 @@ impl LauncherView {
         index: Arc<std::sync::RwLock<SlabIndex>>,
         keymap: Keymap,
         index_watcher: Option<flint_platform::index_watch::WatcherHandle>,
-        plugin_window_mode: flint_config::PluginWindowMode,
+        settings: InitialSettings,
         cx: &mut Context<Self>,
     ) -> Self {
         let host = Host::new(
@@ -174,8 +182,14 @@ impl LauncherView {
             "host ready"
         );
 
+        let mut state = LauncherState::default();
+        // The file is the source of truth on startup; the in-memory defaults
+        // only fill in for a first run.
+        state.appearance = settings.appearance;
+        state.glass = settings.glass;
+
         let mut view = Self {
-            state: LauncherState::default(),
+            state,
             engine,
             host,
             focus_handle: cx.focus_handle(),
@@ -193,7 +207,7 @@ impl LauncherView {
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
-            plugin_window_mode,
+            plugin_window_mode: settings.plugin_windows,
             next_detached_id: 1000,
             notice_until: None,
             pending_page_event: None,
@@ -1268,6 +1282,35 @@ impl LauncherView {
         }
     }
 
+    /// Write one setting back to `config.toml`.
+    ///
+    /// Failure is logged, not surfaced: the change already took effect in this
+    /// session, and a modal about a file the user did not ask about would be
+    /// worse than the setting not surviving a restart.
+    fn persist(&self, setting: flint_config::persist::Setting) {
+        let path = flint_platform::config_path();
+        if let Err(error) = flint_config::persist::save(&path, setting) {
+            tracing::warn!(target: "flint", %error, path = %path.display(), "could not save the setting");
+        }
+    }
+
+    /// Persist the appearance and glass as they currently stand.
+    fn persist_look(&self) {
+        self.persist(flint_config::persist::Setting::Appearance(
+            match self.state.appearance {
+                crate::theme::Appearance::Light => flint_config::AppearancePref::Light,
+                crate::theme::Appearance::Dark => flint_config::AppearancePref::Dark,
+            },
+        ));
+        self.persist(flint_config::persist::Setting::Glass(
+            match self.state.glass {
+                crate::theme::GlassMode::Solid => flint_config::GlassPref::Solid,
+                crate::theme::GlassMode::Frosted => flint_config::GlassPref::Frosted,
+                crate::theme::GlassMode::Glass => flint_config::GlassPref::Glass,
+            },
+        ));
+    }
+
     /// Say why something did not happen, for a moment.
     fn notify(&mut self, message: impl Into<String>) {
         self.state.set_notice(message);
@@ -1476,10 +1519,19 @@ impl LauncherView {
                 }
                 Err(error) => tracing::warn!(target: "flint", %error, "autostart toggle failed"),
             },
-            1 => self.state.toggle_appearance(),
-            2 => self.state.cycle_glass(),
+            1 => {
+                self.state.toggle_appearance();
+                self.persist_look();
+            }
+            2 => {
+                self.state.cycle_glass();
+                self.persist_look();
+            }
             3 => {
                 self.plugin_window_mode = self.plugin_window_mode.next();
+                self.persist(flint_config::persist::Setting::PluginWindows(
+                    self.plugin_window_mode,
+                ));
                 tracing::info!(
                     target: "flint",
                     mode = self.plugin_window_mode.label(),
@@ -1680,8 +1732,14 @@ impl LauncherView {
                     self.sync_window_size(window);
                 }
             }
-            Some(Action::ToggleAppearance) => self.state.toggle_appearance(),
-            Some(Action::CycleGlass) => self.state.cycle_glass(),
+            Some(Action::ToggleAppearance) => {
+                self.state.toggle_appearance();
+                self.persist_look();
+            }
+            Some(Action::CycleGlass) => {
+                self.state.cycle_glass();
+                self.persist_look();
+            }
             Some(Action::Quit) => {
                 cx.quit();
                 return;
@@ -1866,7 +1924,23 @@ pub fn run(
     config: flint_config::Config,
 ) -> anyhow::Result<()> {
     let (keymap, problems) = config.keymap();
-    let plugin_window_mode = config.plugin_windows;
+    let initial = InitialSettings {
+        // "auto" follows the OS. Detecting it needs the window's appearance,
+        // which does not exist yet at this point; dark is the current default
+        // and the user can pin either value explicitly.
+        appearance: match config.appearance {
+            flint_config::AppearancePref::Auto | flint_config::AppearancePref::Dark => {
+                crate::theme::Appearance::Dark
+            }
+            flint_config::AppearancePref::Light => crate::theme::Appearance::Light,
+        },
+        glass: match config.glass {
+            flint_config::GlassPref::Solid => crate::theme::GlassMode::Solid,
+            flint_config::GlassPref::Frosted => crate::theme::GlassMode::Frosted,
+            flint_config::GlassPref::Glass => crate::theme::GlassMode::Glass,
+        },
+        plugin_windows: config.plugin_windows,
+    };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
         // binding is wrong is worse than a launcher with one dead key.
@@ -1973,13 +2047,7 @@ pub fn run(
                         let index = index.clone();
                         let watcher = watcher.take();
                         let view = cx.new(move |cx| {
-                            LauncherView::new(
-                                index,
-                                keymap.clone(),
-                                watcher,
-                                plugin_window_mode,
-                                cx,
-                            )
+                            LauncherView::new(index, keymap.clone(), watcher, initial, cx)
                         });
 
                         // Hide when the window loses focus: click anywhere else and

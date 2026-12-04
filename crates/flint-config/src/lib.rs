@@ -6,6 +6,7 @@
 
 pub mod chord;
 pub mod keymap;
+pub mod persist;
 
 pub use chord::{Chord, ChordError, Modifiers};
 pub use keymap::{Action, Keymap};
