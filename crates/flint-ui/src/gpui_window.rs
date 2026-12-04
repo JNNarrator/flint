@@ -182,11 +182,13 @@ impl LauncherView {
             "host ready"
         );
 
-        let mut state = LauncherState::default();
         // The file is the source of truth on startup; the in-memory defaults
         // only fill in for a first run.
-        state.appearance = settings.appearance;
-        state.glass = settings.glass;
+        let state = LauncherState {
+            appearance: settings.appearance,
+            glass: settings.glass,
+            ..LauncherState::default()
+        };
 
         let mut view = Self {
             state,
