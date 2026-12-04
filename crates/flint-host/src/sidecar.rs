@@ -53,6 +53,55 @@ pub enum SidecarError {
     Timeout(Duration),
 }
 
+/// What arrived on the pipe.
+///
+/// Both directions share one stream, so a message is identified by its shape:
+/// one carrying `method` is a request, one carrying `result`/`error` is an
+/// answer. Keeping this as a pure function means the routing rules can be
+/// tested without spawning a process.
+#[derive(Debug, PartialEq)]
+pub enum Incoming {
+    /// The plugin answering something we asked.
+    Response { id: u64, result: CallResult },
+    /// The plugin asking us to do something.
+    Request {
+        id: u64,
+        method: String,
+        params: Value,
+    },
+    /// Notifications and anything malformed.
+    Ignored,
+}
+
+/// Decide what a decoded frame is.
+pub fn classify(value: &Value) -> Incoming {
+    let Some(id) = value.get("id").and_then(Value::as_u64) else {
+        return Incoming::Ignored;
+    };
+
+    // `method` wins: a response never carries one, and a request never carries
+    // a result. Checking method first means a plugin that echoes a request back
+    // is still recognised as a request rather than being matched on its id.
+    if let Some(method) = value.get("method").and_then(Value::as_str) {
+        return Incoming::Request {
+            id,
+            method: method.to_string(),
+            params: value.get("params").cloned().unwrap_or(Value::Null),
+        };
+    }
+
+    match value.get("error") {
+        Some(error) => Incoming::Response {
+            id,
+            result: Err(error.as_str().unwrap_or("plugin error").to_string()),
+        },
+        None => Incoming::Response {
+            id,
+            result: Ok(value.get("result").cloned().unwrap_or(Value::Null)),
+        },
+    }
+}
+
 /// What a caller is waiting for: the plugin's result, or its error message.
 type CallResult = Result<Value, String>;
 type Reply = Sender<CallResult>;
@@ -98,7 +147,7 @@ pub struct Sidecar {
     /// Kept so the process can be spawned again after it dies.
     manifest: Manifest,
     dir: std::path::PathBuf,
-    process: Mutex<Option<Process>>,
+    process: Arc<Mutex<Option<Process>>>,
     pending: Pending,
     next_id: AtomicU64,
     timeout: Duration,
@@ -143,12 +192,13 @@ impl Sidecar {
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        spawn_reader(stdout, pending.clone(), dead.clone());
+        let process = Arc::new(Mutex::new(Some(Process { child, stdin })));
+        spawn_reader(stdout, pending.clone(), dead.clone(), process.clone());
 
         Ok(Arc::new(Self {
             manifest: manifest.clone(),
             dir: dir.to_path_buf(),
-            process: Mutex::new(Some(Process { child, stdin })),
+            process,
             pending,
             next_id: AtomicU64::new(1),
             timeout,
@@ -242,7 +292,12 @@ impl Sidecar {
 
         // The same pending map is reused: any caller already waiting gets
         // "plugin exited" from the old reader and retries on its own.
-        spawn_reader(stdout, self.pending.clone(), self.dead.clone());
+        spawn_reader(
+            stdout,
+            self.pending.clone(),
+            self.dead.clone(),
+            self.process.clone(),
+        );
 
         let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = slot.replace(Process { child, stdin }) {
@@ -290,21 +345,7 @@ impl Sidecar {
     }
 
     fn write_frame(&self, value: &Value) -> Result<(), SidecarError> {
-        let bytes =
-            serde_json::to_vec(value).map_err(|error| SidecarError::Protocol(error.to_string()))?;
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| SidecarError::Protocol("frame too large".into()))?;
-
-        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(process) = slot.as_mut() else {
-            return Err(SidecarError::Closed);
-        };
-        process
-            .stdin
-            .write_all(&len.to_be_bytes())
-            .and_then(|_| process.stdin.write_all(&bytes))
-            .and_then(|_| process.stdin.flush())
-            .map_err(|_| SidecarError::Closed)
+        write_frame_to(&self.process, value)
     }
 
     /// Kill the child process. Test-only: production code stops a plugin by
@@ -348,6 +389,7 @@ fn spawn_reader(
     mut stdout: std::process::ChildStdout,
     pending: Pending,
     dead: Arc<std::sync::atomic::AtomicBool>,
+    process: Arc<Mutex<Option<Process>>>,
 ) {
     std::thread::Builder::new()
         .name("flint-sidecar".to_string())
@@ -369,20 +411,28 @@ fn spawn_reader(
                 let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
                     continue;
                 };
-                let Some(id) = value.get("id").and_then(Value::as_u64) else {
-                    // Notifications without an id are ignored for now.
-                    continue;
-                };
-                let result = match value.get("error") {
-                    Some(error) => Err(error.as_str().unwrap_or("plugin error").to_string()),
-                    None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                if let Some(tx) = pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id)
-                {
-                    let _ = tx.send(result);
+
+                match classify(&value) {
+                    Incoming::Response { id, result } => {
+                        if let Some(tx) = pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&id)
+                        {
+                            let _ = tx.send(result);
+                        }
+                    }
+                    Incoming::Request { id, method, .. } => {
+                        // Step 7.2 fills in the handler. Until then every
+                        // request is refused: an unwired host must never
+                        // look like a permissive one.
+                        let reply = serde_json::json!({
+                            "id": id,
+                            "error": format!("host is not accepting {method} requests yet")
+                        });
+                        let _ = write_frame_to(&process, &reply);
+                    }
+                    Incoming::Ignored => {}
                 }
             }
             // Tells the next caller to respawn instead of writing into a pipe
@@ -396,6 +446,28 @@ fn spawn_reader(
             }
         })
         .ok();
+}
+
+/// Write one frame through the shared process handle.
+///
+/// Free function rather than a method because the reader thread needs it too,
+/// and it has no `&Sidecar` to call one on.
+fn write_frame_to(process: &Mutex<Option<Process>>, value: &Value) -> Result<(), SidecarError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| SidecarError::Protocol(error.to_string()))?;
+    let len =
+        u32::try_from(bytes.len()).map_err(|_| SidecarError::Protocol("frame too large".into()))?;
+
+    let mut slot = process.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(process) = slot.as_mut() else {
+        return Err(SidecarError::Closed);
+    };
+    process
+        .stdin
+        .write_all(&len.to_be_bytes())
+        .and_then(|_| process.stdin.write_all(&bytes))
+        .and_then(|_| process.stdin.flush())
+        .map_err(|_| SidecarError::Closed)
 }
 
 /// Bridges a sidecar process to the `Provider` trait.
@@ -546,5 +618,69 @@ mod restart_tests {
         // asserted here so a careless edit to it fails a test rather than
         // quietly making the launcher give up on the first hiccup.
         assert_eq!(MAX_CONSECUTIVE_FAILURES, 5);
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_result_frame_is_a_response() {
+        match classify(&json!({"id": 3, "result": {"ok": true}})) {
+            Incoming::Response { id, result } => {
+                assert_eq!(id, 3);
+                assert_eq!(result.unwrap()["ok"], json!(true));
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_error_frame_is_a_failed_response() {
+        match classify(&json!({"id": 4, "error": "boom"})) {
+            Incoming::Response { id, result } => {
+                assert_eq!(id, 4);
+                assert_eq!(result.unwrap_err(), "boom");
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_method_frame_is_a_request() {
+        match classify(&json!({"id": 7, "method": "host", "params": {"capability": "storage.kv"}}))
+        {
+            Incoming::Request { id, method, params } => {
+                assert_eq!(id, 7);
+                assert_eq!(method, "host");
+                assert_eq!(params["capability"], json!("storage.kv"));
+            }
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn method_wins_over_result() {
+        // A confused or hostile plugin could send both. Treating it as a
+        // response would let it answer a call it was not asked.
+        let frame = json!({"id": 1, "method": "host", "result": "spoofed"});
+        assert!(matches!(classify(&frame), Incoming::Request { .. }));
+    }
+
+    #[test]
+    fn a_frame_without_an_id_is_ignored() {
+        assert_eq!(classify(&json!({"method": "notify"})), Incoming::Ignored);
+        assert_eq!(classify(&json!({"result": 1})), Incoming::Ignored);
+        assert_eq!(classify(&json!("just a string")), Incoming::Ignored);
+    }
+
+    #[test]
+    fn a_request_without_params_still_classifies() {
+        match classify(&json!({"id": 9, "method": "host"})) {
+            Incoming::Request { params, .. } => assert_eq!(params, Value::Null),
+            other => panic!("expected a request, got {other:?}"),
+        }
     }
 }

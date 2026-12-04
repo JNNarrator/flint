@@ -379,6 +379,14 @@ fn truncate(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
+    fn plugin_page(plugin: &str) -> Page {
+        let mut page = Page::host(PageBody::Plugin {
+            id: plugin.to_string(),
+        });
+        page.title = plugin.rsplit('.').next().unwrap_or(plugin).to_uppercase();
+        page
+    }
+
     #[test]
     fn home_always_exists_and_cannot_be_closed() {
         let mut stack = PageStack::default();
@@ -419,11 +427,15 @@ mod tests {
     #[test]
     fn closing_a_page_before_the_active_one_shifts_the_index() {
         let mut stack = PageStack::default();
-        stack.open(Page::host(PageBody::Settings)).unwrap();
-        stack.open(Page::host(PageBody::Home)).unwrap();
+        // Two distinct plugin pages: opening a body that is already open
+        // switches to it instead of adding a second copy, so a duplicate Home
+        // would not give the stack a third slot to test with.
+        stack.open(plugin_page("dev.a")).unwrap();
+        stack.open(plugin_page("dev.b")).unwrap();
         stack.activate(2);
         assert!(stack.close(1));
         assert_eq!(stack.active_index(), 1, "the active page must stay active");
+        assert_eq!(stack.active().title, "B");
     }
 
     #[test]
