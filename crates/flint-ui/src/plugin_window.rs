@@ -18,7 +18,7 @@ use gpui::{
     Styled, Window, div, prelude::*, px,
 };
 
-use crate::gpui_window::{INPUT_PADDING_X, color, page_input_row, view_pane};
+use crate::gpui_window::{color, page_input_row, view_pane};
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
@@ -300,7 +300,6 @@ impl Render for PluginWindowView {
 
 /// Open a detached plugin window.
 pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) -> anyhow::Result<()> {
-    let title = spec.title.clone();
     let bounds = gpui::Bounds::centered(None, gpui::size(px(WINDOW_WIDTH), px(360.0)), cx);
     let spec_for_view = spec.clone();
     cx.open_window(
