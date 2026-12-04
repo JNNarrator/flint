@@ -1249,11 +1249,11 @@ impl LauncherView {
             self.notify("首页不能关闭");
             return;
         }
-        if let Some(page) = self.state.pages.pages().get(index) {
-            if let crate::page::PageBody::Plugin { id } = &page.body {
-                let (window, source) = (page.id, id.clone());
-                self.queue_page_close(window, source);
-            }
+        if let Some(page) = self.state.pages.pages().get(index)
+            && let crate::page::PageBody::Plugin { id } = &page.body
+        {
+            let (window, source) = (page.id, id.clone());
+            self.queue_page_close(window, source);
         }
         self.state.pages.close(index);
     }
