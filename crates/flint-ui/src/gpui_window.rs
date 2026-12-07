@@ -12,9 +12,10 @@ use flint_host::{Engine, Host};
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, Image, KeyDownEvent,
-    Keystroke, Render, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, img, point, prelude::*, px, size,
+    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, Image, ImageSource,
+    KeyDownEvent, Keystroke, Render, SharedString, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
+    prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
@@ -22,6 +23,9 @@ use crate::theme::{Theme, rgba};
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
+/// Interface glyphs are drawn on a 24pt grid; 18pt reads at the same weight as
+/// the 15pt text beside them without crowding the row.
+const UI_ICON_SIZE: f32 = 18.0;
 const INPUT_HEIGHT: f32 = 66.0;
 pub(crate) const INPUT_PADDING_X: f32 = 20.0;
 /// The buttons are hidden (see `mac_window::hide_traffic_lights`), but GPUI
@@ -100,7 +104,7 @@ pub struct LauncherView {
     /// borrowed" if that happens inside a render pass.
     icons: crate::icons::IconCache,
     /// Icons aligned with `state.results`, so rendering is a plain lookup.
-    row_icons: Vec<Option<Arc<Image>>>,
+    row_icons: Vec<Option<ImageSource>>,
     /// How many plugins contributed to the current results. Section headers
     /// are pointless with one source, so this decides whether to draw them.
     source_count: usize,
@@ -312,12 +316,22 @@ impl LauncherView {
         // runs inline. It must not happen during `render` (a read there can
         // stall a frame), which is why results resolve it here instead.
         let needed = (self.state.scroll + WINDOW_ROWS).min(self.state.results.len());
+        let artwork = crate::brand::Artwork::for_appearance(self.state.appearance);
         self.row_icons = self.state.results[..needed]
             .iter()
             .map(|item| {
-                item.path
-                    .as_deref()
-                    .and_then(|path| self.icons.get(std::path::Path::new(path)))
+                // A path gets the system icon (a real .app icon beats any
+                // generic glyph). Anything else falls back to the named symbol,
+                // which until now drew nothing at all.
+                if let Some(path) = item.path.as_deref() {
+                    if let Some(image) = self.icons.get(std::path::Path::new(path)) {
+                        return Some(ImageSource::Image(image));
+                    }
+                }
+                match &item.icon {
+                    flint_protocol::Icon::Symbol { name } => crate::ui_icons::icon(name, artwork),
+                    _ => None,
+                }
             })
             .collect();
     }
@@ -800,6 +814,13 @@ impl Render for LauncherView {
                         .h(px(INPUT_HEIGHT))
                         .px(px(INPUT_PADDING_X))
                         .gap_3()
+                        .when_some(
+                            crate::ui_icons::icon(
+                                "shield",
+                                crate::brand::Artwork::for_appearance(theme.appearance),
+                            ),
+                            |el, icon| el.child(img(icon).w(px(20.0)).h(px(20.0))),
+                        )
                         .child(
                             div()
                                 .text_size(px(17.0))
@@ -1005,9 +1026,10 @@ impl Render for LauncherView {
             let selected = self.state.settings_selection();
 
             let mut body = div().flex().flex_col().py(px(6.0));
-            for (index, (label, value)) in rows.iter().enumerate() {
+            let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
+            for (index, (label, value, glyph)) in rows.iter().enumerate() {
                 body = body.child(
-                    settings_row(label, value, index == selected, theme)
+                    settings_row(label, value, glyph, artwork, index == selected, theme)
                         .id(("setting", index))
                         .cursor_pointer()
                         .on_mouse_down(
@@ -1227,6 +1249,14 @@ fn page_strip(
         let title = match entry {
             StripEntry::Page { title } | StripEntry::Detached { title } => title.clone(),
         };
+        // Home is the search surface; everything else is a page a plugin or the
+        // host opened, so the window glyph fits both cases.
+        let glyph = match entry {
+            StripEntry::Detached { .. } => "window",
+            StripEntry::Page { .. } if slot == 0 => "search",
+            StripEntry::Page { .. } => "window",
+        };
+        let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
         let mut tab = div()
             .id(("strip", slot))
             .flex()
@@ -1246,16 +1276,26 @@ fn page_strip(
             )
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(color(if active {
-                        theme.item_text
-                    } else {
-                        // A detached window is not "here" even when it is the
-                        // one you are looking at, so it never takes the active
-                        // underline - it is listed and clickable instead.
-                        theme.item_subtitle
-                    }))
-                    .child(SharedString::from(title)),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when_some(crate::ui_icons::icon(glyph, artwork), |el, icon| {
+                        el.child(img(icon).w(px(12.0)).h(px(12.0)).flex_shrink_0())
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(color(if active {
+                                theme.item_text
+                            } else {
+                                // A detached window is not "here" even when it
+                                // is the one you are looking at, so it never
+                                // takes the active underline - it is listed and
+                                // clickable instead.
+                                theme.item_subtitle
+                            }))
+                            .child(SharedString::from(title)),
+                    ),
             );
         if active {
             tab = tab.child(
@@ -1358,16 +1398,29 @@ fn plugin_row(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(13.5))
-                        .text_color(color(if selected {
-                            theme.item_selected_text
-                        } else {
-                            theme.item_text
-                        }))
-                        .child(SharedString::from(format!(
-                            "{}  {}",
-                            info.name, info.version
-                        ))),
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when_some(
+                            crate::ui_icons::icon(
+                                "plugin",
+                                crate::brand::Artwork::for_appearance(theme.appearance),
+                            ),
+                            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(color(if selected {
+                                    theme.item_selected_text
+                                } else {
+                                    theme.item_text
+                                }))
+                                .child(SharedString::from(format!(
+                                    "{}  {}",
+                                    info.name, info.version
+                                ))),
+                        ),
                 )
                 .child(
                     div()
@@ -1480,17 +1533,25 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
             pane = pane.child(block);
         }
         Some(flint_protocol::View::Notice { level, message }) => {
-            let dot = match level {
-                flint_protocol::NoticeLevel::Info => theme.hint_text,
-                flint_protocol::NoticeLevel::Success => theme.accent,
-                flint_protocol::NoticeLevel::Warning => theme.accent,
-                flint_protocol::NoticeLevel::Error => theme.accent,
+            // The set has a glyph for each level; a coloured dot said "something
+            // happened" but not what kind.
+            let glyph = match level {
+                flint_protocol::NoticeLevel::Info => "info",
+                flint_protocol::NoticeLevel::Success => "check",
+                flint_protocol::NoticeLevel::Warning => "warning",
+                flint_protocol::NoticeLevel::Error => "error",
             };
             pane = pane
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color(dot)))
+                .when_some(
+                    crate::ui_icons::icon(
+                        glyph,
+                        crate::brand::Artwork::for_appearance(theme.appearance),
+                    ),
+                    |el, icon| el.child(img(icon).w(px(14.0)).h(px(14.0)).flex_shrink_0()),
+                )
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -1535,7 +1596,14 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
 }
 
 /// One settings row: label on the left, current value on the right.
-fn settings_row(label: &str, value: &str, selected: bool, theme: Theme) -> gpui::Div {
+fn settings_row(
+    label: &str,
+    value: &str,
+    glyph: &str,
+    artwork: crate::brand::Artwork,
+    selected: bool,
+    theme: Theme,
+) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -1543,15 +1611,38 @@ fn settings_row(label: &str, value: &str, selected: bool, theme: Theme) -> gpui:
         .h(px(ROW_HEIGHT))
         .px(px(INPUT_PADDING_X))
         .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .when(!selected, |el| {
+            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+        })
         .child(
             div()
-                .text_size(px(13.5))
-                .text_color(color(if selected {
-                    theme.item_selected_text
-                } else {
-                    theme.item_text
-                }))
-                .child(SharedString::from(label.to_string())),
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    // A fixed slot whether or not the glyph exists, so labels
+                    // never shift.
+                    div()
+                        .flex_none()
+                        .w(px(UI_ICON_SIZE))
+                        .h(px(UI_ICON_SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(crate::ui_icons::icon(glyph, artwork), |el, icon| {
+                            el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE)))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(color(if selected {
+                            theme.item_selected_text
+                        } else {
+                            theme.item_text
+                        }))
+                        .child(SharedString::from(label.to_string())),
+                ),
         )
         .child(
             div()
@@ -2091,9 +2182,13 @@ impl LauncherView {
     ///
     /// Values are read live: the autostart row asks the OS every time, because
     /// the user can change it in System Settings without telling us.
-    fn settings_rows(&self) -> Vec<(String, String)> {
+    fn settings_rows(&self) -> Vec<(String, String, &'static str)> {
         vec![
-            ("开机启动".to_string(), self.autostart.label().to_string()),
+            (
+                "开机启动".to_string(),
+                self.autostart.label().to_string(),
+                "power",
+            ),
             (
                 "明暗主题".to_string(),
                 match self.state.appearance {
@@ -2101,11 +2196,22 @@ impl LauncherView {
                     crate::theme::Appearance::Light => "浅色",
                 }
                 .to_string(),
+                // The row's icon shows what you get, not what you have: a sun
+                // means "switch to light", which is the action, not the state.
+                match self.state.appearance {
+                    crate::theme::Appearance::Dark => "sun",
+                    crate::theme::Appearance::Light => "moon",
+                },
             ),
-            ("玻璃效果".to_string(), self.state.glass.label().to_string()),
+            (
+                "玻璃效果".to_string(),
+                self.state.glass.label().to_string(),
+                "layers",
+            ),
             (
                 "插件窗口".to_string(),
                 self.plugin_window_mode.label().to_string(),
+                "window",
             ),
         ]
     }
@@ -2461,7 +2567,7 @@ impl LauncherView {
 fn row(
     title: String,
     subtitle: Option<String>,
-    icon: Option<Arc<Image>>,
+    icon: Option<ImageSource>,
     selected: bool,
     theme: Theme,
 ) -> gpui::Div {

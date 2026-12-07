@@ -13,6 +13,7 @@ pub mod recents;
 pub mod settings_provider;
 pub mod state;
 pub mod theme;
+pub mod ui_icons;
 
 #[cfg(feature = "gui")]
 pub mod double_shift;
