@@ -15,6 +15,7 @@ pub mod host;
 pub mod kv;
 pub mod lifecycle;
 pub mod manifest;
+pub mod package;
 pub mod plan;
 pub mod provider;
 pub mod quarantine;

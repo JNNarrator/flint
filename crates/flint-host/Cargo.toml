@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
 flint-protocol.workspace = true
 flint-platform.workspace = true
 dirs = "6"

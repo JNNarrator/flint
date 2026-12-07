@@ -109,6 +109,21 @@ enum PluginAction {
     Dir,
     /// Load the plugin directory once and report what changed.
     Sync,
+    /// Pack a plugin directory into a single .flintplugin file.
+    Pack {
+        /// The plugin directory (contains plugin.toml).
+        dir: PathBuf,
+        /// Where to write it. Defaults to <id>-<version>.flintplugin here.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Install a plugin from a .flintplugin archive or a directory.
+    Install {
+        path: PathBuf,
+        /// Replace an already installed plugin with the same id.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -530,6 +545,27 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
                     println!("{:<28} 原因: {reason}", "");
                 }
             }
+            Ok(())
+        }
+        PluginAction::Pack { dir, out } => {
+            let archive = flint_host::package::pack(&dir, out.as_deref())?;
+            println!("已打包：{}", archive.display());
+            Ok(())
+        }
+        PluginAction::Install { path, force } => {
+            let plugins = platform::plugins_dir();
+            let manifest = if path.is_dir() {
+                flint_host::package::install_dir(&path, &plugins, force)?
+            } else {
+                flint_host::package::install(&path, &plugins, force)?
+            };
+            println!(
+                "已安装：{} {} → {}",
+                manifest.name,
+                manifest.version,
+                plugins.join(&manifest.id).display()
+            );
+            println!("重启 Flint 或等两秒，热插拔会自动加载。");
             Ok(())
         }
         PluginAction::Sync => {
