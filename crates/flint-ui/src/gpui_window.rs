@@ -2993,6 +2993,10 @@ pub fn run(
                         // A launcher is a transient panel: the buttons are
                         // redundant and they crowd the search field.
                         crate::mac_window::hide_traffic_lights(window);
+                        // Below the input method's candidate window, above
+                        // everything else. GPUI's PopUp level would cover the
+                        // candidates when typing Chinese.
+                        crate::mac_window::lower_below_input_method(window);
 
                         let handle = view.read(cx).focus_handle(cx);
                         window.focus(&handle);

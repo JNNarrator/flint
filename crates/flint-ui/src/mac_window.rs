@@ -182,3 +182,22 @@ pub fn is_visible(window: &Window) -> bool {
     }
     unsafe { msg_send![native, isVisible] }
 }
+
+/// Put the panel above ordinary windows but **below the input method**.
+///
+/// GPUI opens a `PopUp` window at level 101, which is high enough to sit on
+/// top of everything - including the candidate window macOS draws at level 20
+/// when you type Chinese. The candidates were positioned correctly and then
+/// covered by the panel.
+///
+/// 8 is `NSModalPanelWindowLevel`: above normal windows, below the candidates.
+pub fn lower_below_input_method(window: &Window) -> bool {
+    unsafe {
+        let native = native_handle(window);
+        if !native.is_valid() {
+            return false;
+        }
+        let _: () = msg_send![native.0 as *mut AnyObject, setLevel: 8isize];
+        true
+    }
+}
