@@ -331,7 +331,28 @@ impl Sidecar {
         Ok(())
     }
 
+    /// A call that may legitimately block on the user.
+    ///
+    /// A plugin handling a window event can request a high-risk capability,
+    /// which shows a prompt and waits. That is tens of seconds, not hundreds of
+    /// milliseconds - the default timeout would discard the plugin's answer
+    /// while it was still waiting for a human.
+    pub const PATIENT_TIMEOUT: Duration = Duration::from_secs(40);
+
+    pub fn call_patient(&self, method: &str, params: Value) -> Result<Value, SidecarError> {
+        self.call_with_timeout(method, params, Self::PATIENT_TIMEOUT)
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value, SidecarError> {
+        self.call_with_timeout(method, params, self.timeout)
+    }
+
+    fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, SidecarError> {
         // A dead plugin gets one chance to come back before the call is
         // reported as failed.
         if self.dead.load(Ordering::Relaxed) {
@@ -354,7 +375,7 @@ impl Sidecar {
             return Err(error);
         }
 
-        match rx.recv_timeout(self.timeout) {
+        match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(message)) => Err(SidecarError::Plugin(message)),
             Err(_) => {
@@ -362,7 +383,7 @@ impl Sidecar {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
-                Err(SidecarError::Timeout(self.timeout))
+                Err(SidecarError::Timeout(timeout))
             }
         }
     }
@@ -637,6 +658,7 @@ impl Provider for SidecarProvider {
     }
 
     fn window_event(&self, window: u64, event: &WindowEvent) -> Option<WindowResponse> {
+        // Patient: this handler can block on a permission prompt.
         // Flattened, not nested: the wire shape is
         // `{"window":7,"kind":"Input","text":"..."}`, which is what a plugin
         // author reads in the docs. Wrapping it in an `event` object would be
@@ -645,7 +667,7 @@ impl Provider for SidecarProvider {
         if let Some(object) = params.as_object_mut() {
             object.insert("window".to_string(), serde_json::json!(window));
         }
-        match self.sidecar.call("window_event", params) {
+        match self.sidecar.call_patient("window_event", params) {
             Ok(value) => serde_json::from_value::<WindowResponse>(value).ok().or_else(|| {
                 // A timeout or a malformed reply keeps the previous view: a
                 // window that blanks while you type is worse than stale output.

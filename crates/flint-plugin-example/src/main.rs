@@ -282,6 +282,30 @@ fn handle_window_event(
         return Ok(json!({ "view": view }));
     }
 
+    // "run <program> [args]" exercises the last high-risk capability.
+    if let Some(rest) = text.trim().strip_prefix("run ") {
+        let mut parts = rest.split_whitespace();
+        let program = parts.next().unwrap_or("");
+        let argv: Vec<&str> = parts.collect();
+        let reply = ask_host(
+            reader,
+            writer,
+            &json!({
+                "capability": "shell.exec",
+                "args": { "program": program, "args": argv }
+            }),
+        )?;
+        let view = match reply.get("error") {
+            Some(error) => json!({ "Notice": { "level": "Error", "message": error } }),
+            None => {
+                let value = reply.get("value").cloned().unwrap_or(Value::Null);
+                let stdout = value.get("stdout").and_then(Value::as_str).unwrap_or("");
+                json!({ "Text": { "content": format!("输出：\n{stdout}"), "mono": true } })
+            }
+        };
+        return Ok(json!({ "view": view }));
+    }
+
     if text.trim() == "load" {
         let reply = ask_host(
             reader,
