@@ -182,8 +182,11 @@ fn bytes(name: &str, artwork: Artwork) -> Option<&'static [u8]> {
 ///
 /// Decoding a PNG on every frame would be absurd, and the set is immutable, so
 /// the first use pays for it and the rest are clones of an Arc.
-fn cache() -> &'static Mutex<HashMap<(String, bool), Arc<RenderImage>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Arc<RenderImage>>>> = OnceLock::new();
+/// Keyed by name and theme.
+type Cache = HashMap<(String, bool), Arc<RenderImage>>;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

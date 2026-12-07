@@ -323,10 +323,12 @@ impl LauncherView {
                 // A path gets the system icon (a real .app icon beats any
                 // generic glyph). Anything else falls back to the named symbol,
                 // which until now drew nothing at all.
-                if let Some(path) = item.path.as_deref() {
-                    if let Some(image) = self.icons.get(std::path::Path::new(path)) {
-                        return Some(ImageSource::Image(image));
-                    }
+                if let Some(image) = item
+                    .path
+                    .as_deref()
+                    .and_then(|path| self.icons.get(std::path::Path::new(path)))
+                {
+                    return Some(ImageSource::Image(image));
                 }
                 match &item.icon {
                     flint_protocol::Icon::Symbol { name } => crate::ui_icons::icon(name, artwork),
