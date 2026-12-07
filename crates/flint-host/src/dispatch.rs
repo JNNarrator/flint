@@ -20,6 +20,12 @@ use serde_json::Value;
 
 use crate::audit::{ACTION_CALL, ACTION_REFUSE, AuditLog, AuditRecord};
 
+/// How long a `shell.exec` command may run.
+///
+/// Long enough for a real task, short enough that a hung program cannot hold
+/// the plugin's request thread forever.
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Ceiling on `fs.read`. A capability that can pull a gigabyte into memory is a
 /// capability that can take the launcher down.
 const MAX_READ_BYTES: usize = 1024 * 1024;
@@ -177,6 +183,21 @@ impl Dispatcher {
                 }
                 Ok(())
             }
+            Capability::ShellExec => {
+                let program = args
+                    .get("program")
+                    .and_then(Value::as_str)
+                    .ok_or("shell.exec needs a \"program\" string")?;
+                if program.trim().is_empty() {
+                    return Err("shell.exec needs a program to run".to_string());
+                }
+                // Resolved here so a missing program is refused before the user
+                // is asked to approve running it.
+                if flint_platform::which(program).is_none() {
+                    return Err(format!("{program} was not found"));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -282,6 +303,7 @@ impl Dispatcher {
                 })
                 .map_err(|error| format!("could not list processes: {error}")),
             Capability::ProcessKill => self.kill_process(args),
+            Capability::ShellExec => self.run(args),
             Capability::FsRead => self.read_file(args),
             Capability::ClipboardRead => flint_platform::clipboard_text()
                 .map(|text| serde_json::json!({ "text": text }))
@@ -339,6 +361,43 @@ impl Dispatcher {
             "skipped": outcome.skipped.len(),
             "bytes": outcome.bytes,
             "undo": outcome.record_id,
+        }))
+    }
+
+    /// `shell.exec`: run one program, without a shell.
+    ///
+    /// The argv is passed through as an array. There is no string to parse, so
+    /// there is nothing to inject into - and the prompt the user approved is the
+    /// same argv that runs.
+    fn run(&self, args: &Value) -> Result<Value, String> {
+        let program = args
+            .get("program")
+            .and_then(Value::as_str)
+            .ok_or("shell.exec needs a \"program\" string")?;
+        let argv: Vec<String> = args
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from);
+
+        let output = flint_platform::run_command(program, &argv, cwd.as_deref(), COMMAND_TIMEOUT)
+            .map_err(|error| format!("could not run {program}: {error}"))?;
+
+        Ok(serde_json::json!({
+            "code": output.code,
+            "stdout": output.stdout,
+            "stderr": output.stderr,
+            "timed_out": output.timed_out,
         }))
     }
 
@@ -489,11 +548,32 @@ fn describe(capability: Capability, args: &Value) -> (String, Vec<String>) {
             )
         }
         Capability::ShellExec => {
-            let command = args
-                .get("command")
+            let program = args
+                .get("program")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            ("执行一条命令".to_string(), vec![command.to_string()])
+            let argv: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Show the resolved path, not just the name: "git" is not enough to
+            // decide on when the question is "may this run a program".
+            let resolved = flint_platform::which(program)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("{program}（未找到）"));
+            let mut details = vec![resolved];
+            if !argv.is_empty() {
+                details.push(format!("参数：{}", argv.join(" ")));
+            }
+            (format!("运行 {program}"), details)
         }
         _ => (
             format!("执行 {}", capability.as_str()),
@@ -975,6 +1055,95 @@ mod tests {
         );
         assert_eq!(headline, "卸载 Foo");
         assert!(details.iter().any(|line| line.contains("~/Library")));
+    }
+
+    fn shell_dispatcher() -> Dispatcher {
+        let mut d = dispatcher(&[Capability::ShellExec], None);
+        d.confirmer = Some(Arc::new(|request: crate::confirm::ConfirmationRequest| {
+            let _ = request.reply.send(true);
+        }));
+        d
+    }
+
+    #[test]
+    fn shell_exec_runs_a_program_and_captures_its_output() {
+        let d = shell_dispatcher();
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "shell.exec",
+                &serde_json::json!({ "program": "echo", "args": ["hello"] }),
+            )
+            .expect("echo exists on every platform this ships to");
+
+        assert_eq!(value["code"], serde_json::json!(0));
+        assert!(
+            value["stdout"].as_str().unwrap_or("").contains("hello"),
+            "got {value}"
+        );
+        assert_eq!(value["timed_out"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn shell_exec_does_not_go_through_a_shell() {
+        // If a shell were involved, the semicolon would run a second command.
+        // Passing argv directly means it is just an argument.
+        let d = shell_dispatcher();
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "shell.exec",
+                &serde_json::json!({ "program": "echo", "args": ["a; echo INJECTED"] }),
+            )
+            .expect("echo runs");
+
+        // Through a shell this would print "a" and then "INJECTED" on a second
+        // line. Passed as argv it is one literal argument.
+        let stdout = value["stdout"].as_str().unwrap_or("").trim();
+        assert_eq!(stdout, "a; echo INJECTED");
+    }
+
+    #[test]
+    fn a_missing_program_is_refused_before_the_prompt() {
+        // The prompt must never appear for a program that cannot run: the user
+        // would be asked to approve something that is already broken.
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let mut d = dispatcher(&[Capability::ShellExec], None);
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = request.reply.send(true);
+            },
+        ));
+
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "shell.exec",
+                &serde_json::json!({ "program": "definitely-not-a-real-program" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not found"), "got {error}");
+        assert!(
+            !asked.load(std::sync::atomic::Ordering::Relaxed),
+            "the user must not be prompted for a program that cannot run"
+        );
+    }
+
+    #[test]
+    fn the_prompt_names_the_resolved_program() {
+        let (headline, details) = describe(
+            Capability::ShellExec,
+            &serde_json::json!({ "program": "echo", "args": ["x"] }),
+        );
+        assert_eq!(headline, "运行 echo");
+        assert!(
+            details[0].starts_with('/'),
+            "the first line should be the resolved path: {:?}",
+            details
+        );
+        assert!(details[1].contains("x"));
     }
 
     #[test]

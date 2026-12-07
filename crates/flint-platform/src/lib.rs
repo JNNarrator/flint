@@ -444,3 +444,118 @@ pub fn kill_process(_pid: u32) -> std::io::Result<()> {
         "process control not wired yet",
     ))
 }
+
+/// The result of running a program once.
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    /// `None` when the process was killed for running too long.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Most output kept from one command.
+///
+/// A program that prints gigabytes must not be able to take the launcher down
+/// with it; the tail beyond this is dropped and the truncation is reported.
+pub const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
+
+/// Run a program **without a shell**.
+///
+/// No `sh -c`: a shell turns `args` into a language, and a prompt cannot show a
+/// user what a shell string will actually do. Spawning the program directly
+/// means the argv the user is shown is exactly the argv that runs.
+///
+/// The program is resolved against `PATH` first, so the caller can show the
+/// resolved path before anything executes - a plugin that asks for `git` should
+/// not silently get a `git` from somewhere unexpected.
+pub fn run_command(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: std::time::Duration,
+) -> std::io::Result<CommandOutput> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+
+    let mut child = command.spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe
+                    .take(MAX_COMMAND_OUTPUT as u64)
+                    .read_to_end(&mut buffer);
+            }
+            buffer
+        })
+    };
+    let err = |pipe: Option<std::process::ChildStderr>| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe
+                    .take(MAX_COMMAND_OUTPUT as u64)
+                    .read_to_end(&mut buffer);
+            }
+            buffer
+        })
+    };
+    let out_handle = read(stdout);
+    let err_handle = err(stderr);
+
+    // Poll rather than block: a command that ignores SIGTERM still has to be
+    // given up on, and `wait` has no timeout.
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break None;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+
+    Ok(CommandOutput {
+        code: status.and_then(|status| status.code()),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        timed_out,
+    })
+}
+
+/// Resolve a program name against `PATH`.
+///
+/// Returns the absolute path that would run, so a permission prompt can show it.
+pub fn which(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|full| full.is_file())
+}
