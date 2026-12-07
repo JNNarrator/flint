@@ -233,10 +233,9 @@ pub fn replay_journal(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_di
             .components()
             .next()
             .map(|c| PathBuf::from(c.as_os_str()))
+            && !volumes.contains(&volume)
         {
-            if !volumes.contains(&volume) {
-                volumes.push(volume);
-            }
+            volumes.push(volume);
         }
     }
 
