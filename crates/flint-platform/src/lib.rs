@@ -496,7 +496,7 @@ pub fn run_command(
     let read = |pipe: Option<std::process::ChildStdout>| {
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
+            if let Some(pipe) = pipe {
                 let _ = pipe
                     .take(MAX_COMMAND_OUTPUT as u64)
                     .read_to_end(&mut buffer);
@@ -507,7 +507,7 @@ pub fn run_command(
     let err = |pipe: Option<std::process::ChildStderr>| {
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            if let Some(mut pipe) = pipe {
+            if let Some(pipe) = pipe {
                 let _ = pipe
                     .take(MAX_COMMAND_OUTPUT as u64)
                     .read_to_end(&mut buffer);
