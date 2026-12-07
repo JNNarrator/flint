@@ -448,6 +448,23 @@ impl Host {
     }
 }
 
+/// Write the permanent permissions, atomically.
+fn save_always_grants(
+    path: &Path,
+    grants: &[(String, Vec<flint_protocol::Capability>)],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(grants)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    // Beside-then-rename: a crash mid-write leaves the old file rather than
+    // half of a new one that would silently drop permissions.
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, json)?;
+    std::fs::rename(&temporary, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,21 +514,4 @@ entry = "/bin/cat"
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Write the permanent permissions, atomically.
-fn save_always_grants(
-    path: &Path,
-    grants: &[(String, Vec<flint_protocol::Capability>)],
-) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_vec_pretty(grants)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    // Beside-then-rename: a crash mid-write leaves the old file rather than
-    // half of a new one that would silently drop permissions.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, json)?;
-    std::fs::rename(&temporary, path)
 }

@@ -567,7 +567,7 @@ fn an_approved_prompt_really_trashes_the_file() {
     host.set_confirmer(std::sync::Arc::new(
         |request: flint_host::ConfirmationRequest| {
             assert_eq!(request.capability, flint_protocol::Capability::FsTrash);
-            let _ = request.reply.send(true);
+            let _ = request.reply.send(flint_host::confirm::Decision::AllowOnce);
         },
     ));
     provider.set_handler(host.request_handler("dev.flint.example"));
@@ -614,7 +614,7 @@ fn a_declined_prompt_leaves_the_file_alone() {
         .grant("dev.flint.example", flint_protocol::Capability::FsTrash);
     host.set_confirmer(std::sync::Arc::new(
         |request: flint_host::ConfirmationRequest| {
-            let _ = request.reply.send(false);
+            let _ = request.reply.send(flint_host::confirm::Decision::Deny);
         },
     ));
     provider.set_handler(host.request_handler("dev.flint.example"));
