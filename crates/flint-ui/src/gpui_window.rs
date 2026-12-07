@@ -618,13 +618,30 @@ impl Render for LauncherView {
                     previous_source = Some(source);
                 }
 
-                list = list.child(row(
-                    item.title.clone(),
-                    item.subtitle.clone(),
-                    icon,
-                    selected,
-                    theme,
-                ));
+                // Clicking a result does what Enter does. A launcher that
+                // ignores the mouse makes the user reach for the keyboard for
+                // no reason - the pointer is already on the row.
+                let index = absolute;
+                list = list.child(
+                    row(
+                        item.title.clone(),
+                        item.subtitle.clone(),
+                        icon,
+                        selected,
+                        theme,
+                    )
+                    .id(("row", absolute))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                            view.state.selected = index;
+                            view.activate_selected(flint_protocol::ActionKind::Open, cx);
+                            view.sync_window_size(window);
+                            cx.notify();
+                        }),
+                    ),
+                );
             }
         }
 
@@ -662,7 +679,19 @@ impl Render for LauncherView {
                     .find(|(id, _)| *id == info.id)
                     .map(|(_, list)| list.clone())
                     .unwrap_or_default();
-                body = body.child(plugin_row(info, &allowed, index == selected, theme));
+                body = body.child(
+                    plugin_row(info, &allowed, index == selected, theme)
+                        .id(("plugin", index))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.toggle_plugin_at(index);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ),
+                );
             }
 
             return div()
@@ -806,6 +835,59 @@ impl Render for LauncherView {
                         ),
                 )
                 .child(body)
+                .child({
+                    // The three answers are buttons as well as keystrokes: a
+                    // prompt that only accepts the keyboard is a prompt that
+                    // gets answered wrong by anyone reaching for the mouse.
+                    let mut choices = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(INPUT_PADDING_X))
+                        .pb(px(10.0));
+                    for (index, (label, decision)) in [
+                        ("允许一次", flint_host::confirm::Decision::AllowOnce),
+                        ("始终允许", flint_host::confirm::Decision::AllowAlways),
+                        ("拒绝", flint_host::confirm::Decision::Deny),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let deny = decision == flint_host::confirm::Decision::Deny;
+                        choices = choices.child(
+                            div()
+                                .id(("choice", index))
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(color(if deny {
+                                    theme.separator
+                                } else {
+                                    theme.item_selected_bg
+                                }))
+                                .text_size(px(11.0))
+                                .text_color(color(if deny {
+                                    theme.item_subtitle
+                                } else {
+                                    theme.item_text
+                                }))
+                                .hover(move |style| style.bg(color(theme.accent)))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |view: &mut LauncherView, _event, window, cx| {
+                                            view.state.answer_prompt(decision);
+                                            view.sync_window_size(window);
+                                            cx.notify();
+                                        },
+                                    ),
+                                )
+                                .child(SharedString::from(label)),
+                        );
+                    }
+                    choices
+                })
                 .child(prompt_footer(theme, &self.keymap))
                 .into_any_element();
         }
@@ -826,6 +908,18 @@ impl Render for LauncherView {
                 let is_selected = index == selected;
                 body = body.child(
                     div()
+                        .id(("switcher", index))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.state.activate_page(index);
+                                view.state.close_switcher();
+                                view.refresh_idle();
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        )
                         .flex()
                         .items_center()
                         .justify_between()
@@ -912,7 +1006,19 @@ impl Render for LauncherView {
 
             let mut body = div().flex().flex_col().py(px(6.0));
             for (index, (label, value)) in rows.iter().enumerate() {
-                body = body.child(settings_row(label, value, index == selected, theme));
+                body = body.child(
+                    settings_row(label, value, index == selected, theme)
+                        .id(("setting", index))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.activate_setting(index, cx);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ),
+                );
             }
 
             return div()
@@ -1207,7 +1313,7 @@ fn plugin_row(
     permanent: &[flint_protocol::Capability],
     selected: bool,
     theme: Theme,
-) -> impl IntoElement {
+) -> gpui::Div {
     let state = match info.state {
         flint_host::PluginState::Enabled => ("已启用", theme.accent),
         flint_host::PluginState::Disabled => ("已禁用", theme.hint_text),
@@ -1242,6 +1348,9 @@ fn plugin_row(
         .h(px(PLUGIN_ROW_HEIGHT))
         .px(px(INPUT_PADDING_X))
         .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .when(!selected, |el| {
+            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+        })
         .child(
             div()
                 .flex()
@@ -1426,7 +1535,7 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
 }
 
 /// One settings row: label on the left, current value on the right.
-fn settings_row(label: &str, value: &str, selected: bool, theme: Theme) -> impl IntoElement {
+fn settings_row(label: &str, value: &str, selected: bool, theme: Theme) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -1875,6 +1984,25 @@ impl LauncherView {
 
     /// Run an action against the selected row. `Open` falls back to the item's
     /// own primary action so a plugin can define what Enter means for it.
+    /// Turn the plugin at `index` on or off. Shared by the keyboard and the
+    /// pointer so the two can never drift apart.
+    fn toggle_plugin_at(&mut self, index: usize) {
+        let Some(info) = self.host.plugins().get(index).cloned() else {
+            return;
+        };
+        self.state.pages.active_mut().state.selection = index;
+        let wanted = !info.state.is_enabled();
+        if self.host.set_plugin_enabled(&info.id, wanted) {
+            self.notify(format!(
+                "{} 已{}",
+                info.name,
+                if wanted { "启用" } else { "禁用" }
+            ));
+        } else {
+            self.notify("切换失败，看日志");
+        }
+    }
+
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
         // Cloned because opening a window mutates the page stack while the
         // item is still in use.
@@ -1928,13 +2056,16 @@ impl LauncherView {
                 if let Err(error) = flint_platform::open_path(&path) {
                     tracing::error!(target: "flint", %error, "open failed");
                 }
-                cx.quit();
+                // Hide, never quit. A launcher that exits after opening one
+                // file takes its hotkey with it, and the user has to start it
+                // again to open a second thing.
+                self.pending_hide = true;
             }
             ActionKind::Reveal => {
                 if let Err(error) = flint_platform::reveal_path(&path) {
                     tracing::error!(target: "flint", %error, "reveal failed");
                 }
-                cx.quit();
+                self.pending_hide = true;
             }
             ActionKind::CopyPath | ActionKind::Copy => {
                 if let Err(error) = flint_platform::copy_to_clipboard(&path.display().to_string()) {
@@ -2150,18 +2281,7 @@ impl LauncherView {
                 }
                 "enter" => {
                     let selected = self.state.pages.active().state.selection;
-                    if let Some(info) = self.host.plugins().get(selected).cloned() {
-                        let wanted = !info.state.is_enabled();
-                        if self.host.set_plugin_enabled(&info.id, wanted) {
-                            self.notify(format!(
-                                "{} 已{}",
-                                info.name,
-                                if wanted { "启用" } else { "禁用" }
-                            ));
-                        } else {
-                            self.notify("切换失败，看日志");
-                        }
-                    }
+                    self.toggle_plugin_at(selected);
                     cx.notify();
                     return;
                 }
@@ -2344,7 +2464,7 @@ fn row(
     icon: Option<Arc<Image>>,
     selected: bool,
     theme: Theme,
-) -> impl IntoElement {
+) -> gpui::Div {
     let text = if selected {
         theme.item_selected_text
     } else {
@@ -2361,6 +2481,11 @@ fn row(
         // shrink below its intrinsic width.
         .overflow_hidden()
         .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        // Rows are clickable, so they have to say so before the click: hovering
+        // previews the selection instead of leaving the pointer with no answer.
+        .when(!selected, |el| {
+            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+        })
         // Fixed slot whether or not there is an icon: rows must not shift
         // horizontally depending on what kind of file they point at.
         .child(
