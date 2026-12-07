@@ -7,18 +7,17 @@
 fn main() {
     #[cfg(windows)]
     {
-        let icon = std::path::Path::new("../../packaging/icons/icon-dark.ico");
-        if !icon.exists() {
-            println!(
-                "cargo:warning=packaging/icons/icon-dark.ico is missing; run scripts/build-icons.sh"
-            );
+        const ICON: &str = "../../packaging/icons/icon-dark.ico";
+        if !std::path::Path::new(ICON).exists() {
+            println!("cargo:warning={ICON} is missing; run scripts/build-icons.sh");
             return;
         }
 
         // A resource failure should not sink the build: the program works
         // without an icon, it just looks anonymous in Explorer.
         let mut resource = winres::WindowsResource::new();
-        resource.set_icon(icon);
+        // winres takes a path as a string, not a Path.
+        resource.set_icon(ICON);
         resource.set("ProductName", "Flint");
         resource.set("FileDescription", "Flint · 燧");
         resource.set("LegalCopyright", "MIT License");
