@@ -1065,6 +1065,23 @@ mod tests {
         d
     }
 
+    /// A program that exists as a real executable on both platforms.
+    ///
+    /// `echo` is a shell builtin on Windows, so a test using it fails there for
+    /// a reason that has nothing to do with the code under test.
+    fn a_real_program() -> &'static str {
+        if cfg!(windows) { "whoami" } else { "echo" }
+    }
+
+    /// Arguments for it: `echo` with no arguments prints only a newline.
+    fn a_real_args() -> Vec<&'static str> {
+        if cfg!(windows) {
+            Vec::new()
+        } else {
+            vec!["hello"]
+        }
+    }
+
     #[test]
     fn shell_exec_runs_a_program_and_captures_its_output() {
         let d = shell_dispatcher();
@@ -1072,19 +1089,20 @@ mod tests {
             .dispatch(
                 "dev.demo",
                 "shell.exec",
-                &serde_json::json!({ "program": "echo", "args": ["hello"] }),
+                &serde_json::json!({ "program": a_real_program(), "args": a_real_args() }),
             )
-            .expect("echo exists on every platform this ships to");
+            .expect("the program exists");
 
         assert_eq!(value["code"], serde_json::json!(0));
         assert!(
-            value["stdout"].as_str().unwrap_or("").contains("hello"),
+            !value["stdout"].as_str().unwrap_or("").trim().is_empty(),
             "got {value}"
         );
         assert_eq!(value["timed_out"], serde_json::json!(false));
     }
 
     #[test]
+    #[cfg(unix)]
     fn shell_exec_does_not_go_through_a_shell() {
         // If a shell were involved, the semicolon would run a second command.
         // Passing argv directly means it is just an argument.
@@ -1097,8 +1115,6 @@ mod tests {
             )
             .expect("echo runs");
 
-        // Through a shell this would print "a" and then "INJECTED" on a second
-        // line. Passed as argv it is one literal argument.
         let stdout = value["stdout"].as_str().unwrap_or("").trim();
         assert_eq!(stdout, "a; echo INJECTED");
     }
@@ -1135,11 +1151,11 @@ mod tests {
     fn the_prompt_names_the_resolved_program() {
         let (headline, details) = describe(
             Capability::ShellExec,
-            &serde_json::json!({ "program": "echo", "args": ["x"] }),
+            &serde_json::json!({ "program": a_real_program(), "args": ["x"] }),
         );
-        assert_eq!(headline, "运行 echo");
+        assert_eq!(headline, format!("运行 {}", a_real_program()));
         assert!(
-            details[0].starts_with('/'),
+            details[0].contains('/') || details[0].contains(':'),
             "the first line should be the resolved path: {:?}",
             details
         );
