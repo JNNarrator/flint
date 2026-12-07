@@ -3,6 +3,7 @@
 //! Kept deliberately thin: `state` owns behaviour, `theme` owns appearance, and
 //! `gpui_window` is the only file that knows a UI toolkit exists.
 
+pub mod brand;
 pub mod page;
 pub mod page_store;
 #[cfg(feature = "gui")]

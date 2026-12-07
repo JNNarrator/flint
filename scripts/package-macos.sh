@@ -20,6 +20,11 @@ chmod +x "$APP/Contents/MacOS/flint"
 
 sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 
+# The bundle icon. Regenerate with scripts/build-icons.sh; the committed .icns
+# is rendered from the brand SVG, because the PNGs shipped with the brand pack
+# carried an export watermark.
+cp packaging/icons/icon-dark.icns "$APP/Contents/Resources/icon.icns"
+
 # Ad-hoc signature so the bundle is internally consistent. This is NOT a
 # distribution signature: shipping to other machines needs a Developer ID and
 # notarisation, otherwise Gatekeeper blocks the first launch.

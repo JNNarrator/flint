@@ -492,10 +492,15 @@ impl Render for LauncherView {
             .pr(px(INPUT_PADDING_X))
             .gap_3()
             .child(
-                div()
-                    .text_size(px(19.0))
-                    .text_color(color(theme.accent))
-                    .child(SharedString::from("燧")),
+                // The flame mark rather than the character: it is the same
+                // artwork as the app icon, and it picks the light or dark
+                // variant so it reads on either panel.
+                gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
+                    theme.appearance,
+                )))
+                .w(px(19.0))
+                .h(px(19.0))
+                .flex_shrink_0(),
             )
             .child({
                 let search = self.state.search_text().to_string();

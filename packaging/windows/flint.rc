@@ -1,0 +1,2 @@
+// The taskbar and Explorer icon. winres compiles this into the executable.
+1 ICON "icons/icon-dark.ico"

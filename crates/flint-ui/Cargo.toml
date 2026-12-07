@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+smallvec = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 flint-protocol.workspace = true
 flint-core.workspace = true
 flint-host.workspace = true

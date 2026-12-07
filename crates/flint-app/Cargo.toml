@@ -26,3 +26,6 @@ tracing-subscriber.workspace = true
 [features]
 default = []
 gui = ["dep:flint-ui", "flint-ui/gui"]
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

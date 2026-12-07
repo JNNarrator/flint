@@ -45,10 +45,15 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
+        // The flame mark, as a template image: macOS recolours a template for
+        // light and dark menu bars, so one asset covers both instead of us
+        // guessing which theme the menu bar is in.
+        let (rgba, width, height) = crate::brand::tray_rgba();
+        let icon = tray_icon::Icon::from_rgba(rgba, width, height)?;
+
         let icon = TrayIconBuilder::new()
-            // The glyph doubles as the icon: no asset pipeline, no per-DPI
-            // bitmap, and it reads as "Flint" to anyone using the app.
-            .with_title("燧")
+            .with_icon(icon)
+            .with_icon_as_template(cfg!(target_os = "macos"))
             .with_tooltip("Flint")
             .with_menu(Box::new(menu))
             .build()?;
