@@ -330,8 +330,15 @@ impl LauncherView {
                     let path = std::path::Path::new(path);
                     return match crate::file_icons::glyph_for(path) {
                         Some(name) => crate::ui_icons::icon(name, artwork),
-                        // `.app`: ask the system.
-                        None => self.icons.get(path).map(ImageSource::Image),
+                        // `.app`: ask the system, and fall back to the
+                        // generic application glyph when the bundle carries no
+                        // icon - some prebuilt bundles do not, and a blank slot
+                        // reads as "broken" rather than "no artwork".
+                        None => self
+                            .icons
+                            .get(path)
+                            .map(ImageSource::Image)
+                            .or_else(|| crate::ui_icons::icon("app", artwork)),
                     };
                 }
                 match &item.icon {
