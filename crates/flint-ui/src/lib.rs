@@ -4,6 +4,7 @@
 //! `gpui_window` is the only file that knows a UI toolkit exists.
 
 pub mod brand;
+pub mod file_icons;
 pub mod page;
 pub mod page_store;
 #[cfg(feature = "gui")]

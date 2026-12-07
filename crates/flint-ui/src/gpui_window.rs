@@ -320,15 +320,19 @@ impl LauncherView {
         self.row_icons = self.state.results[..needed]
             .iter()
             .map(|item| {
-                // A path gets the system icon (a real .app icon beats any
-                // generic glyph). Anything else falls back to the named symbol,
-                // which until now drew nothing at all.
-                if let Some(image) = item
-                    .path
-                    .as_deref()
-                    .and_then(|path| self.icons.get(std::path::Path::new(path)))
-                {
-                    return Some(ImageSource::Image(image));
+                // Three sources, in order of how much they know:
+                //
+                // 1. an application bundle gets the system icon, because the
+                //    real artwork of the app beats any generic glyph;
+                // 2. a file or folder gets the glyph for its kind;
+                // 3. a plugin that named a symbol gets that symbol.
+                if let Some(path) = item.path.as_deref() {
+                    let path = std::path::Path::new(path);
+                    return match crate::file_icons::glyph_for(path) {
+                        Some(name) => crate::ui_icons::icon(name, artwork),
+                        // `.app`: ask the system.
+                        None => self.icons.get(path).map(ImageSource::Image),
+                    };
                 }
                 match &item.icon {
                     flint_protocol::Icon::Symbol { name } => crate::ui_icons::icon(name, artwork),
