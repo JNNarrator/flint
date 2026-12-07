@@ -305,6 +305,8 @@ mod tests {
 
     #[test]
     fn an_archive_without_a_manifest_is_refused() {
+        use std::io::Write;
+
         let base = temp("nomanifest");
         let archive = base.join("bad.flintplugin");
         {
