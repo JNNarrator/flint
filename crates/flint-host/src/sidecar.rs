@@ -339,6 +339,13 @@ impl Sidecar {
     /// while it was still waiting for a human.
     pub const PATIENT_TIMEOUT: Duration = Duration::from_secs(40);
 
+    /// Opening a window is one user action, not a hot path.
+    ///
+    /// The 400ms default exists so a stuck plugin cannot stall a *query*. A
+    /// window request happens once, on a click, and a cold process may need a
+    /// moment - failing it at 400ms just means the plugin "did nothing".
+    pub const WINDOW_TIMEOUT: Duration = Duration::from_secs(3);
+
     pub fn call_patient(&self, method: &str, params: Value) -> Result<Value, SidecarError> {
         self.call_with_timeout(method, params, Self::PATIENT_TIMEOUT)
     }
@@ -635,7 +642,10 @@ impl Provider for SidecarProvider {
         // title to decide what the window should contain, and asking for it in
         // a second round trip would double the open latency.
         let params = serde_json::json!({ "item": item });
-        match self.sidecar.call("open_window", params) {
+        match self
+            .sidecar
+            .call_with_timeout("open_window", params, Sidecar::WINDOW_TIMEOUT)
+        {
             Ok(value) => match serde_json::from_value::<WindowRequest>(value) {
                 Ok(request) => Some(request),
                 Err(error) => {
