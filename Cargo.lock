@@ -1906,6 +1906,7 @@ name = "flint-host"
 version = "1.1.1"
 dependencies = [
  "dirs 6.0.0",
+ "flint-platform",
  "flint-protocol",
  "serde",
  "serde_json",

@@ -27,6 +27,8 @@ pub enum PageBody {
     Home,
     /// Built-in settings.
     Settings,
+    /// Installed plugins, their state and their permissions.
+    Plugins,
     /// A window opened by a plugin. The id is the owning provider.
     Plugin { id: String },
 }
@@ -36,6 +38,7 @@ impl PageBody {
         match self {
             PageBody::Home => Some("首页"),
             PageBody::Settings => Some("设置"),
+            PageBody::Plugins => Some("插件"),
             PageBody::Plugin { .. } => None,
         }
     }
@@ -45,6 +48,7 @@ impl PageBody {
         match self {
             PageBody::Home => "home".to_string(),
             PageBody::Settings => "settings".to_string(),
+            PageBody::Plugins => "plugins".to_string(),
             PageBody::Plugin { id } => format!("plugin:{id}"),
         }
     }
@@ -52,7 +56,7 @@ impl PageBody {
     /// The host pages that can appear in recents. Plugin pages are not listed:
     /// reopening one needs the item that opened it, not just an id.
     pub fn host_pages() -> &'static [PageBody] {
-        &[PageBody::Settings]
+        &[PageBody::Settings, PageBody::Plugins]
     }
 
     pub fn from_key(key: &str) -> Option<PageBody> {
@@ -126,7 +130,7 @@ impl Page {
     pub fn host(body: PageBody) -> Self {
         let title = body.static_title().unwrap_or_default().to_string();
         let retention = match body {
-            PageBody::Settings => PageRetention::Persistent,
+            PageBody::Settings | PageBody::Plugins => PageRetention::Persistent,
             _ => PageRetention::Session,
         };
         Self {

@@ -172,6 +172,19 @@ impl Host {
         })
     }
 
+    /// Turn a plugin on or off at runtime.
+    ///
+    /// Disabling drops its grants with it: a plugin that is off must not keep
+    /// permissions it can no longer use, or re-enabling would silently restore
+    /// authority the user never re-granted.
+    pub fn set_plugin_enabled(&self, id: &str, enabled: bool) -> bool {
+        if enabled {
+            self.plugins.enable(id).is_ok()
+        } else {
+            self.plugins.disable(id)
+        }
+    }
+
     /// Install the prompt used for high-risk capabilities.
     ///
     /// Without one, such a capability is refused: a prompt nobody can see must

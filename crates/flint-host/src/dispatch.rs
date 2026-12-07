@@ -19,6 +19,10 @@ use flint_protocol::Capability;
 use serde_json::Value;
 
 use crate::audit::{ACTION_CALL, ACTION_REFUSE, AuditLog, AuditRecord};
+
+/// Ceiling on `fs.read`. A capability that can pull a gigabyte into memory is a
+/// capability that can take the launcher down.
+const MAX_READ_BYTES: usize = 1024 * 1024;
 use crate::gate::CapabilityGate;
 
 /// Everything a dispatch needs, bundled so the signature stays readable.
@@ -192,6 +196,16 @@ impl Dispatcher {
         match capability {
             Capability::StorageKv => self.storage(plugin, args),
             Capability::FsTrash => self.trash(plugin, args),
+            Capability::FsRead => self.read_file(args),
+            Capability::ClipboardRead => flint_platform::clipboard_text()
+                .map(|text| serde_json::json!({ "text": text }))
+                .map_err(|error| format!("could not read the clipboard: {error}")),
+            Capability::ClipboardWrite => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                flint_platform::copy_to_clipboard(text)
+                    .map(|()| serde_json::json!({ "written": text.chars().count() }))
+                    .map_err(|error| format!("could not write the clipboard: {error}"))
+            }
             _ => Err(format!(
                 "capability not implemented yet: {} (risk {:?})",
                 capability.as_str(),
@@ -242,6 +256,39 @@ impl Dispatcher {
         }))
     }
 
+    /// `fs.read`: the contents of one file, capped.
+    ///
+    /// The path goes through the same guard the destructive operations use: a
+    /// plugin may not read `/etc/shadow` just because reading is "low risk".
+    fn read_file(&self, args: &Value) -> Result<Value, String> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("fs.read needs a \"path\" string")?;
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(MAX_READ_BYTES as u64)
+            .min(MAX_READ_BYTES as u64) as usize;
+
+        let path = std::path::PathBuf::from(path);
+        crate::safety::PathGuard::standard()
+            .check(&path)
+            .map_err(|refusal| refusal.to_string())?;
+
+        let bytes = std::fs::read(&path).map_err(|error| format!("could not read: {error}"))?;
+        let truncated = bytes.len() > max_bytes;
+        let slice = &bytes[..bytes.len().min(max_bytes)];
+
+        Ok(serde_json::json!({
+            // Lossy on purpose: a plugin asking for a text file should get the
+            // best text we have rather than an error about encoding.
+            "content": String::from_utf8_lossy(slice),
+            "bytes": bytes.len(),
+            "truncated": truncated,
+        }))
+    }
+
     /// `storage.kv`: get, set, delete, list.
     fn storage(&self, plugin: &str, args: &Value) -> Result<Value, String> {
         let Some(data_dir) = &self.data_dir else {
@@ -288,6 +335,10 @@ mod tests {
     use crate::audit::AuditLog;
     use flint_protocol::Risk;
     use std::path::PathBuf;
+
+    /// The system clipboard is one global resource: two tests writing it in
+    /// parallel read each other's text. Serialise them.
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
 
     fn temp(name: &str) -> PathBuf {
         let dir =
@@ -409,14 +460,17 @@ mod tests {
 
     #[test]
     fn a_medium_risk_capability_passes_on_a_standing_grant() {
+        // No prompt is shown for medium risk: the grant was the consent.
+        let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let d = dispatcher(&[Capability::ClipboardWrite], None);
-        let error = d
-            .dispatch("dev.demo", "clipboard.write", &Value::Null)
-            .unwrap_err();
-        assert!(
-            error.contains("not implemented"),
-            "medium risk is gated by the grant, not by a per-call prompt: {error}"
-        );
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "clipboard.write",
+                &serde_json::json!({ "text": "medium risk" }),
+            )
+            .expect("a standing grant is enough");
+        assert_eq!(value["written"], serde_json::json!(11));
     }
 
     #[test]
@@ -478,6 +532,86 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("unknown storage operation"), "got {error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_read_returns_the_file_and_caps_the_size() {
+        let dir = temp("read");
+        let path = dir.join("note.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let d = dispatcher(&[Capability::FsRead], None);
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "fs.read",
+                &serde_json::json!({ "path": path.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(value["content"], serde_json::json!("hello"));
+        assert_eq!(value["truncated"], serde_json::json!(false));
+
+        // The cap is honoured, and says so.
+        let capped = d
+            .dispatch(
+                "dev.demo",
+                "fs.read",
+                &serde_json::json!({ "path": path.to_string_lossy(), "max_bytes": 2 }),
+            )
+            .unwrap();
+        assert_eq!(capped["content"], serde_json::json!("he"));
+        assert_eq!(capped["truncated"], serde_json::json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_read_refuses_a_protected_path() {
+        // Reading is "low risk" but not unlimited: the same guard applies.
+        let d = dispatcher(&[Capability::FsRead], None);
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.read",
+                &serde_json::json!({ "path": "/etc/passwd" }),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("protected") || error.contains("could not read"),
+            "got {error}"
+        );
+    }
+
+    #[test]
+    fn fs_read_needs_a_path() {
+        let d = dispatcher(&[Capability::FsRead], None);
+        assert!(d.dispatch("dev.demo", "fs.read", &Value::Null).is_err());
+    }
+
+    #[test]
+    fn clipboard_write_round_trips_through_the_system() {
+        let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let d = dispatcher(
+            &[Capability::ClipboardWrite, Capability::ClipboardRead],
+            None,
+        );
+        let marker = format!("flint-clipboard-probe-{}", std::process::id());
+
+        d.dispatch(
+            "dev.demo",
+            "clipboard.write",
+            &serde_json::json!({ "text": marker }),
+        )
+        .unwrap();
+
+        let read = d
+            .dispatch("dev.demo", "clipboard.read", &Value::Null)
+            .unwrap();
+        assert_eq!(
+            read["text"].as_str().unwrap_or("").trim_end(),
+            marker,
+            "the clipboard must hold what was just written"
+        );
     }
 
     #[test]

@@ -44,6 +44,8 @@ const SECTION_HEADER_HEIGHT: f32 = 30.0;
 const NOTICE_HEIGHT: f32 = 26.0;
 /// The permission prompt: header, capability, detail, footer.
 const PROMPT_HEIGHT: f32 = 210.0;
+/// A plugin row: name, version, state, permissions.
+const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, plugin window mode.
@@ -220,6 +222,8 @@ impl LauncherView {
         host.registry().register(Arc::new(FilesPlugin::new(index)));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
+        host.registry()
+            .register(Arc::new(crate::plugins_provider::PluginsProvider));
         host.discover();
         host.start_watcher();
         let engine = host.engine();
@@ -379,6 +383,21 @@ impl LauncherView {
         }
     }
 
+    /// Plugins page height: input, strip, one row per plugin, footer.
+    fn plugins_height(&self, rows: usize) -> f32 {
+        let strip = if self.state.strip_pages().is_empty() {
+            0.0
+        } else {
+            PAGE_STRIP_HEIGHT + 1.0
+        };
+        let body = if rows == 0 {
+            ROW_HEIGHT
+        } else {
+            rows as f32 * PLUGIN_ROW_HEIGHT
+        };
+        INPUT_HEIGHT + 1.0 + strip + 12.0 + body + FOOTER_HEIGHT
+    }
+
     /// Settings page height: input, separator, one row per setting, footer.
     fn settings_height(&self, rows: usize) -> f32 {
         let strip = if self.state.strip_pages().is_empty() {
@@ -400,6 +419,9 @@ impl LauncherView {
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
+        }
+        if self.state.active_body() == &crate::page::PageBody::Plugins {
+            return self.plugins_height(self.host.plugins().len());
         }
         if self.state.page_owns_input() {
             let strip = if self.state.strip_pages().is_empty() {
@@ -591,6 +613,64 @@ impl Render for LauncherView {
                     theme,
                 ));
             }
+        }
+
+        // The plugin manager: what is installed, whether it is on, and what it
+        // was allowed to do.
+        if self.state.active_body() == &crate::page::PageBody::Plugins {
+            let plugins = self.host.plugins();
+            let selected = self.state.pages.active().state.selection;
+            let rows = plugins.len();
+
+            let mut body = div().flex().flex_col().py(px(6.0));
+            if plugins.is_empty() {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(ROW_HEIGHT))
+                        .px(px(INPUT_PADDING_X))
+                        .text_size(px(12.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from(
+                            "还没有安装插件：放进插件目录即可，无需重启",
+                        )),
+                );
+            }
+            for (index, info) in plugins.iter().enumerate() {
+                body = body.child(plugin_row(info, index == selected, theme));
+            }
+
+            return div()
+                .id("plugins")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .w(px(PANEL_WIDTH))
+                .h(px(self.plugins_height(rows)))
+                .bg(color(theme.panel))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(color(theme.panel_border))
+                .shadow_2xl()
+                .overflow_hidden()
+                .child(input)
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(page_strip(
+                    &self.strip_entries(),
+                    self.state.active_strip_slot(),
+                    theme,
+                    cx,
+                ))
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(body)
+                .child(footer(theme, &self.keymap, true))
+                .into_any_element();
         }
 
         // A permission prompt covers everything: nothing behind it can be
@@ -1048,6 +1128,68 @@ fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
             hint(flint_config::Action::Dismiss, "Esc"),
         )))
         .child(SharedString::from("Flint"))
+}
+
+/// One plugin: name and state on top, permissions underneath.
+///
+/// Permissions are listed with their risk because "what can this thing do to my
+/// machine" is the question the page exists to answer.
+fn plugin_row(info: &flint_host::PluginInfo, selected: bool, theme: Theme) -> impl IntoElement {
+    let state = match info.state {
+        flint_host::PluginState::Enabled => ("已启用", theme.accent),
+        flint_host::PluginState::Disabled => ("已禁用", theme.hint_text),
+        flint_host::PluginState::Failed(_) => ("加载失败", theme.accent),
+    };
+
+    let permissions = if info.capabilities.is_empty() {
+        "无权限".to_string()
+    } else {
+        info.capabilities
+            .iter()
+            .map(|capability| format!("{} ({:?})", capability.as_str(), capability.risk()))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(3.0))
+        .h(px(PLUGIN_ROW_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(color(if selected {
+                            theme.item_selected_text
+                        } else {
+                            theme.item_text
+                        }))
+                        .child(SharedString::from(format!(
+                            "{}  {}",
+                            info.name, info.version
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(state.1))
+                        .child(SharedString::from(state.0)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(color(theme.item_subtitle))
+                .child(SharedString::from(permissions)),
+        )
 }
 
 /// One line of feedback for an action that did not happen.
@@ -1664,6 +1806,10 @@ impl LauncherView {
             self.open_page(crate::page::PageBody::Settings);
             return;
         }
+        if item.source.as_deref() == Some(crate::plugins_provider::PLUGIN_ID) {
+            self.open_page(crate::page::PageBody::Plugins);
+            return;
+        }
 
         // The idle list is made of pages, not files.
         if item.source.as_deref() == Some(RECENTS_SOURCE) {
@@ -1886,6 +2032,45 @@ impl LauncherView {
                         }
                         self.save_pages();
                         self.sync_window_size(window);
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // The plugin manager: arrows move, Enter turns a plugin on or off.
+        if self.state.active_body() == &crate::page::PageBody::Plugins {
+            let rows = self.host.plugins().len();
+            match keystroke.key.as_str() {
+                "up" => {
+                    let current = self.state.pages.active().state.selection;
+                    let next = current.saturating_sub(1);
+                    self.state.pages.active_mut().state.selection = next;
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let current = self.state.pages.active().state.selection;
+                    let next = (current + 1).min(rows.saturating_sub(1));
+                    self.state.pages.active_mut().state.selection = next;
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    let selected = self.state.pages.active().state.selection;
+                    if let Some(info) = self.host.plugins().get(selected).cloned() {
+                        let wanted = !info.state.is_enabled();
+                        if self.host.set_plugin_enabled(&info.id, wanted) {
+                            self.notify(format!(
+                                "{} 已{}",
+                                info.name,
+                                if wanted { "启用" } else { "禁用" }
+                            ));
+                        } else {
+                            self.notify("切换失败，看日志");
+                        }
                     }
                     cx.notify();
                     return;

@@ -254,8 +254,45 @@ pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     child.wait().map(|_| ())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    // `clip` ships with Windows; passing stdin avoids quoting the text into a
+    // command line, where a quote or newline would corrupt it.
+    let mut child = std::process::Command::new("clip")
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    child.wait().map(|_| ())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn copy_to_clipboard(_text: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "clipboard not wired yet",
+    ))
+}
+
+/// Read the system clipboard as text.
+#[cfg(target_os = "macos")]
+pub fn clipboard_text() -> std::io::Result<String> {
+    let output = std::process::Command::new("/usr/bin/pbpaste").output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "windows")]
+pub fn clipboard_text() -> std::io::Result<String> {
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .output()?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn clipboard_text() -> std::io::Result<String> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "clipboard not wired yet",
