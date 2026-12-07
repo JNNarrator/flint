@@ -213,6 +213,66 @@ fn is_ignored(path: &Path) -> bool {
     })
 }
 
+/// Replay what changed while the launcher was closed (Windows only).
+///
+/// Called before the watcher starts. Anything the journal reports is applied
+/// through the same `apply_batch` the watcher uses, so a replayed change and a
+/// live one cannot diverge.
+///
+/// A failure here is logged and ignored: the startup scan already ran, and the
+/// index is correct for everything it saw. Replay is an optimisation for the
+/// gap, not the source of truth.
+#[cfg(windows)]
+pub fn replay_journal(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_dir: &Path) -> usize {
+    let mut applied = 0;
+
+    // One journal per volume, so group the roots by drive.
+    let mut volumes: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if let Some(volume) = root
+            .components()
+            .next()
+            .map(|c| PathBuf::from(c.as_os_str()))
+        {
+            if !volumes.contains(&volume) {
+                volumes.push(volume);
+            }
+        }
+    }
+
+    for volume in volumes {
+        let state_path = crate::usn::state_path(data_dir, &volume.display().to_string());
+        let previous = crate::usn::load_state(&state_path);
+
+        match crate::usn::read_changes(&volume, previous) {
+            Ok((paths, state)) => {
+                if !paths.is_empty() {
+                    applied += apply_batch(index, &paths);
+                    tracing::info!(
+                        target: "flint",
+                        volume = %volume.display(),
+                        changed = paths.len(),
+                        "replayed changes from the USN journal"
+                    );
+                }
+                if let Err(error) = crate::usn::save_state(&state_path, &state) {
+                    tracing::warn!(target: "flint", %error, "could not save the journal position");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "flint",
+                    volume = %volume.display(),
+                    %error,
+                    "could not read the USN journal; relying on the scan"
+                );
+            }
+        }
+    }
+
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,64 +380,4 @@ mod tests {
         drop(handle);
         let _ = std::fs::remove_dir_all(&base);
     }
-}
-
-/// Replay what changed while the launcher was closed (Windows only).
-///
-/// Called before the watcher starts. Anything the journal reports is applied
-/// through the same `apply_batch` the watcher uses, so a replayed change and a
-/// live one cannot diverge.
-///
-/// A failure here is logged and ignored: the startup scan already ran, and the
-/// index is correct for everything it saw. Replay is an optimisation for the
-/// gap, not the source of truth.
-#[cfg(windows)]
-pub fn replay_journal(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_dir: &Path) -> usize {
-    let mut applied = 0;
-
-    // One journal per volume, so group the roots by drive.
-    let mut volumes: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        if let Some(volume) = root
-            .components()
-            .next()
-            .map(|c| PathBuf::from(c.as_os_str()))
-        {
-            if !volumes.contains(&volume) {
-                volumes.push(volume);
-            }
-        }
-    }
-
-    for volume in volumes {
-        let state_path = crate::usn::state_path(data_dir, &volume.display().to_string());
-        let previous = crate::usn::load_state(&state_path);
-
-        match crate::usn::read_changes(&volume, previous) {
-            Ok((paths, state)) => {
-                if !paths.is_empty() {
-                    applied += apply_batch(index, &paths);
-                    tracing::info!(
-                        target: "flint",
-                        volume = %volume.display(),
-                        changed = paths.len(),
-                        "replayed changes from the USN journal"
-                    );
-                }
-                if let Err(error) = crate::usn::save_state(&state_path, &state) {
-                    tracing::warn!(target: "flint", %error, "could not save the journal position");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "flint",
-                    volume = %volume.display(),
-                    %error,
-                    "could not read the USN journal; relying on the scan"
-                );
-            }
-        }
-    }
-
-    applied
 }
