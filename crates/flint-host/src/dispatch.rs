@@ -58,6 +58,14 @@ impl Dispatcher {
             return Err(format!("unknown capability {capability:?}"));
         };
 
+        // 1b. Arguments are checked before the user is asked. Prompting for
+        //     approval of something that cannot work wastes the one resource
+        //     this system depends on: the user reading the prompt.
+        if let Err(reason) = self.precheck(parsed, args) {
+            self.record_refusal(plugin, parsed, reason.clone());
+            return Err(reason);
+        }
+
         // 2. The gate is the only place that decides.
         //
         //    `confirmed: false` because there is no confirmation flow yet: a
@@ -112,6 +120,44 @@ impl Dispatcher {
             }
         }
         outcome
+    }
+
+    /// Reject malformed requests before anything is shown to the user.
+    fn precheck(&self, capability: Capability, args: &Value) -> Result<(), String> {
+        match capability {
+            Capability::AppUninstall => {
+                let bundle = args
+                    .get("bundle")
+                    .and_then(Value::as_str)
+                    .ok_or("app.uninstall needs a \"bundle\" string")?;
+                let path = std::path::PathBuf::from(bundle);
+                let is_bundle = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                    && path.is_dir();
+                if !is_bundle {
+                    return Err(format!("{bundle} is not an application bundle"));
+                }
+                Ok(())
+            }
+            Capability::FsTrash => {
+                let has_paths = args
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| !paths.is_empty());
+                if !has_paths {
+                    return Err("fs.trash needs a non-empty \"paths\" array".to_string());
+                }
+                Ok(())
+            }
+            Capability::FsRead => {
+                if args.get("path").and_then(Value::as_str).is_none() {
+                    return Err("fs.read needs a \"path\" string".to_string());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Show a prompt and wait for the answer.
@@ -196,6 +242,7 @@ impl Dispatcher {
         match capability {
             Capability::StorageKv => self.storage(plugin, args),
             Capability::FsTrash => self.trash(plugin, args),
+            Capability::AppUninstall => self.uninstall(plugin, args),
             Capability::FsRead => self.read_file(args),
             Capability::ClipboardRead => flint_platform::clipboard_text()
                 .map(|text| serde_json::json!({ "text": text }))
@@ -253,6 +300,35 @@ impl Dispatcher {
             "skipped": outcome.skipped.len(),
             "bytes": outcome.bytes,
             "undo": outcome.record_id,
+        }))
+    }
+
+    /// `app.uninstall`: the bundle goes to the quarantine, like anything else.
+    fn uninstall(&self, plugin: &str, args: &Value) -> Result<Value, String> {
+        let Some(executor) = &self.executor else {
+            return Err("uninstall is not available in this host".to_string());
+        };
+        let bundle = args
+            .get("bundle")
+            .and_then(Value::as_str)
+            .ok_or("app.uninstall needs a \"bundle\" string")?;
+
+        let operation = crate::plan::Operation::Uninstall {
+            bundle: std::path::PathBuf::from(bundle),
+        };
+        let plan =
+            crate::plan::Plan::build(plugin, operation, &crate::safety::PathGuard::standard())
+                .map_err(|error| error.to_string())?;
+
+        let mut executor = executor.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = executor.apply(&plan).map_err(|error| error.to_string())?;
+
+        Ok(serde_json::json!({
+            "plan": plan.id,
+            "uninstalled": outcome.applied.len(),
+            "bytes": outcome.bytes,
+            "undo": outcome.record_id,
+            "warnings": plan.warnings,
         }))
     }
 
@@ -388,7 +464,11 @@ mod tests {
     fn a_high_risk_capability_without_confirmation_is_refused() {
         let d = dispatcher(&[Capability::FsTrash], None);
         let error = d
-            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .dispatch(
+                "dev.demo",
+                "fs.trash",
+                &serde_json::json!({ "paths": ["/tmp/flint-probe"] }),
+            )
             .unwrap_err();
         assert!(error.contains("confirmation"), "got {error}");
         assert_eq!(Capability::FsTrash.risk(), Risk::High);
@@ -413,7 +493,11 @@ mod tests {
     #[test]
     fn a_high_risk_capability_asks_and_runs_when_approved() {
         let d = with_confirmer(Some(true));
-        let result = d.dispatch("dev.demo", "fs.trash", &Value::Null);
+        let result = d.dispatch(
+            "dev.demo",
+            "fs.trash",
+            &serde_json::json!({ "paths": ["/tmp/flint-probe"] }),
+        );
 
         // This test host has no executor, so reaching "not available" is
         // exactly the proof that the prompt said yes and the gate reopened.
@@ -425,7 +509,11 @@ mod tests {
     fn a_declined_prompt_refuses_and_is_audited() {
         let d = with_confirmer(Some(false));
         let error = d
-            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .dispatch(
+                "dev.demo",
+                "fs.trash",
+                &serde_json::json!({ "paths": ["/tmp/flint-probe"] }),
+            )
             .unwrap_err();
         assert!(error.contains("user declined"), "got {error}");
 
@@ -443,7 +531,11 @@ mod tests {
     fn an_unanswered_prompt_is_a_refusal() {
         let d = with_confirmer(None);
         let error = d
-            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .dispatch(
+                "dev.demo",
+                "fs.trash",
+                &serde_json::json!({ "paths": ["/tmp/flint-probe"] }),
+            )
             .unwrap_err();
         assert!(error.contains("nobody answered"), "got {error}");
     }
@@ -453,7 +545,11 @@ mod tests {
         // The default must never be "yes".
         let d = dispatcher(&[Capability::FsTrash], None);
         let error = d
-            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .dispatch(
+                "dev.demo",
+                "fs.trash",
+                &serde_json::json!({ "paths": ["/tmp/flint-probe"] }),
+            )
             .unwrap_err();
         assert!(error.contains("no way to ask"), "got {error}");
     }
@@ -620,6 +716,67 @@ mod tests {
             marker,
             "the clipboard must hold what was just written"
         );
+    }
+
+    #[test]
+    fn uninstall_quarantines_a_bundle_and_says_what_it_left() {
+        let dir = temp("uninstall");
+        let bundle = dir.join("Fake.app");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        std::fs::write(bundle.join("Contents/payload"), b"1234").unwrap();
+
+        let host = crate::host::Host::new(None, Some(dir.join("data")));
+        host.gate()
+            .lock()
+            .unwrap()
+            .grant("dev.demo", Capability::AppUninstall);
+        host.set_confirmer(Arc::new(|request: crate::confirm::ConfirmationRequest| {
+            let _ = request.reply.send(true);
+        }));
+
+        let value = host.request_handler("dev.demo")(
+            "host",
+            &serde_json::json!({
+                "capability": "app.uninstall",
+                "args": { "bundle": bundle.to_string_lossy() }
+            }),
+        )
+        .expect("an approved uninstall succeeds");
+
+        assert_eq!(value["uninstalled"], serde_json::json!(1));
+        assert!(!bundle.exists(), "the bundle must leave its place");
+        assert!(
+            value["warnings"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty()),
+            "it must say what was left behind: {value}"
+        );
+
+        let undo = value["undo"].as_str().unwrap().to_string();
+        assert_eq!(host.executor().undo(&undo).unwrap().restored, 1);
+        assert!(bundle.exists(), "and it can be put back");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_refuses_something_that_is_not_a_bundle() {
+        let dir = temp("notabundle");
+        let plain = dir.join("notes.txt");
+        std::fs::write(&plain, b"x").unwrap();
+
+        let d = dispatcher(&[Capability::AppUninstall], None);
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "app.uninstall",
+                &serde_json::json!({ "bundle": plain.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not an application bundle"), "got {error}");
+        assert!(plain.exists(), "nothing may move");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

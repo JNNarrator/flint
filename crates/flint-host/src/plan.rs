@@ -24,18 +24,28 @@ pub enum Operation {
     /// Move paths into the quarantine. The user-facing meaning is "delete", but
     /// nothing is unlinked until retention expires.
     Trash { paths: Vec<PathBuf> },
+    /// Remove an application bundle.
+    ///
+    /// The bundle goes to the quarantine like anything else - "uninstall" is a
+    /// label for the user, not a licence to unlink. Support files under
+    /// `~/Library` are deliberately left alone and reported as a warning:
+    /// deleting them needs knowledge of the specific app, and guessing would
+    /// destroy settings that belong to a different version.
+    Uninstall { bundle: PathBuf },
 }
 
 impl Operation {
     pub fn capability(&self) -> Capability {
         match self {
             Operation::Trash { .. } => Capability::FsTrash,
+            Operation::Uninstall { .. } => Capability::AppUninstall,
         }
     }
 
     pub fn paths(&self) -> &[PathBuf] {
         match self {
             Operation::Trash { paths } => paths,
+            Operation::Uninstall { bundle } => std::slice::from_ref(bundle),
         }
     }
 }
@@ -63,6 +73,8 @@ pub struct Plan {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
+    #[error("{} is not an application bundle", .0.display())]
+    NotABundle(PathBuf),
     #[error("plugin {plugin:?} may not perform this: {reason}")]
     NotPermitted { plugin: String, reason: String },
     #[error("nothing to do")]
@@ -82,16 +94,34 @@ impl Plan {
             return Err(PlanError::Empty);
         }
 
+        // Uninstall has one extra precondition: the target must actually be an
+        // application bundle. Trashing a stray file because a plugin called it
+        // an app would be a surprise nobody recovers from.
+        if let Operation::Uninstall { bundle } = &operation {
+            let is_bundle = bundle
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && bundle.is_dir();
+            if !is_bundle {
+                return Err(PlanError::NotABundle(bundle.clone()));
+            }
+        }
+
         let refusals = guard.check_all(paths);
         if let Some((path, reason)) = refusals.into_iter().next() {
             return Err(PlanError::Refused { path, reason });
         }
 
         let risk = operation.capability().risk();
+        let uninstalling = matches!(operation, Operation::Uninstall { .. });
         let steps: Vec<Step> = paths
             .iter()
             .map(|path| Step {
-                description: format!("移入隔离区：{}", path.display()),
+                description: if uninstalling {
+                    format!("卸载应用：{}", path.display())
+                } else {
+                    format!("移入隔离区：{}", path.display())
+                },
                 risk,
                 target: path.clone(),
             })
@@ -102,6 +132,9 @@ impl Plan {
         let missing = paths.iter().filter(|path| !path.exists()).count();
         if missing > 0 {
             warnings.push(format!("{missing} 个路径已不存在，将被跳过"));
+        }
+        if uninstalling {
+            warnings.push("只移动应用本身；~/Library 下的偏好、缓存与容器不会清理".to_string());
         }
 
         Ok(Self {

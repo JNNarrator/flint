@@ -130,10 +130,14 @@ impl Capability {
             FsRead | FsList | FsScan | FsHash | AppList | AppLaunch | ProcessList
             | ClipboardRead | StorageKv | UiDetail | UiForm | UiWindow | Notify => Risk::Low,
 
-            ProcessKill | ProcessSetPriority | ClipboardWrite | FsQuarantine | NetHttp
-            | AppUninstall => Risk::Medium,
+            ProcessKill | ProcessSetPriority | ClipboardWrite | FsQuarantine | NetHttp => {
+                Risk::Medium
+            }
 
-            FsTrash | ShellExec => Risk::High,
+            // Uninstalling moves an application out of the system, which is the
+            // same kind of act as trashing a file - so the same risk, and the
+            // same per-call confirmation.
+            FsTrash | ShellExec | AppUninstall => Risk::High,
             ShellElevate => Risk::Critical,
         }
     }
