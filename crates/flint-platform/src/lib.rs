@@ -554,8 +554,33 @@ pub fn which(program: &str) -> Option<PathBuf> {
     if candidate.is_absolute() {
         return candidate.is_file().then(|| candidate.to_path_buf());
     }
+
+    // On Windows a bare name means `name.exe` and friends, not `name`. Without
+    // this, `which("git")` reports "not found" on a machine where `git.exe` is
+    // sitting right there in PATH.
+    let extensions: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(program))
-        .find(|full| full.is_file())
+    for dir in std::env::split_paths(&path) {
+        let bare = dir.join(program);
+        if bare.is_file() {
+            return Some(bare);
+        }
+        for extension in &extensions {
+            let with_extension = dir.join(format!("{program}{extension}"));
+            if with_extension.is_file() {
+                return Some(with_extension);
+            }
+        }
+    }
+    None
 }
