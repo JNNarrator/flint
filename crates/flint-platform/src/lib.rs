@@ -338,3 +338,109 @@ pub fn config_path() -> PathBuf {
 pub fn plugins_dir() -> PathBuf {
     data_dir().join("plugins")
 }
+
+/// One running process, as much as a launcher needs to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// List running processes.
+///
+/// Shells out rather than walking the OS APIs: `ps` and `tasklist` are stable,
+/// already installed, and this runs on an explicit user request - not in a
+/// query hot path.
+#[cfg(target_os = "macos")]
+pub fn list_processes() -> std::io::Result<Vec<ProcessInfo>> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,comm="])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_process_list(&text))
+}
+
+#[cfg(windows)]
+pub fn list_processes() -> std::io::Result<Vec<ProcessInfo>> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/fo", "csv", "/nh"])
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_process_list(&text))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn list_processes() -> std::io::Result<Vec<ProcessInfo>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "process listing not wired yet",
+    ))
+}
+
+/// Parse `ps -axo pid=,comm=` or `tasklist /fo csv /nh`.
+///
+/// Both formats start with a pid and end with a name; splitting on the first
+/// separator and trimming quotes covers both. Kept separate from the command so
+/// it can be tested on any platform.
+pub fn parse_process_list(text: &str) -> Vec<ProcessInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            // CSV form: "name","1234","Console",...
+            if line.starts_with('"') {
+                let fields: Vec<&str> = line
+                    .split('"')
+                    .filter(|f| !f.is_empty() && *f != ",")
+                    .collect();
+                let name = fields.first()?.to_string();
+                let pid = fields.get(1)?.trim_matches(',').trim().parse().ok()?;
+                return Some(ProcessInfo { pid, name });
+            }
+            // ps form: "  1234 /usr/bin/thing"
+            let mut parts = line.splitn(2, char::is_whitespace);
+            let pid = parts.next()?.trim().parse().ok()?;
+            let name = parts.next().unwrap_or("").trim().to_string();
+            (!name.is_empty()).then_some(ProcessInfo { pid, name })
+        })
+        .collect()
+}
+
+/// Ask a process to stop.
+///
+/// SIGTERM rather than SIGKILL: the process gets a chance to save and clean up,
+/// which is the difference between "closed" and "crashed".
+#[cfg(unix)]
+pub fn kill_process(pid: u32) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub fn kill_process(pid: u32) -> std::io::Result<()> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string()])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("taskkill exited with {status}"),
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn kill_process(_pid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "process control not wired yet",
+    ))
+}

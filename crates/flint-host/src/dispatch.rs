@@ -156,6 +156,16 @@ impl Dispatcher {
                 }
                 Ok(())
             }
+            Capability::ProcessKill => {
+                let pid = args
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "process.kill needs a \"pid\" number".to_string())?;
+                if pid <= 1 || pid == u64::from(std::process::id()) {
+                    return Err(format!("refusing to kill pid {pid}"));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -243,6 +253,20 @@ impl Dispatcher {
             Capability::StorageKv => self.storage(plugin, args),
             Capability::FsTrash => self.trash(plugin, args),
             Capability::AppUninstall => self.uninstall(plugin, args),
+            Capability::ProcessList => flint_platform::list_processes()
+                .map(|processes| {
+                    serde_json::json!({
+                        "processes": processes
+                            .iter()
+                            .map(|process| serde_json::json!({
+                                "pid": process.pid,
+                                "name": process.name,
+                            }))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .map_err(|error| format!("could not list processes: {error}")),
+            Capability::ProcessKill => self.kill_process(args),
             Capability::FsRead => self.read_file(args),
             Capability::ClipboardRead => flint_platform::clipboard_text()
                 .map(|text| serde_json::json!({ "text": text }))
@@ -301,6 +325,30 @@ impl Dispatcher {
             "bytes": outcome.bytes,
             "undo": outcome.record_id,
         }))
+    }
+
+    /// `process.kill`: stop one process.
+    ///
+    /// Three pids are never allowed, whatever the plugin says: init (1), pid 0,
+    /// and this process. The first two would take the machine down, and the
+    /// third would let a plugin commit suicide by proxy.
+    fn kill_process(&self, args: &Value) -> Result<Value, String> {
+        let pid = args
+            .get("pid")
+            .and_then(Value::as_u64)
+            .ok_or("process.kill needs a \"pid\" number")?;
+
+        let pid = u32::try_from(pid).map_err(|_| "pid is out of range".to_string())?;
+        if pid <= 1 {
+            return Err(format!("refusing to kill pid {pid}"));
+        }
+        if pid == std::process::id() {
+            return Err("refusing to kill the launcher itself".to_string());
+        }
+
+        flint_platform::kill_process(pid)
+            .map(|()| serde_json::json!({ "signalled": pid }))
+            .map_err(|error| format!("could not signal pid {pid}: {error}"))
     }
 
     /// `app.uninstall`: the bundle goes to the quarantine, like anything else.
@@ -777,6 +825,51 @@ mod tests {
         assert!(plain.exists(), "nothing may move");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_list_returns_something_and_the_launcher_is_in_it() {
+        let d = dispatcher(&[Capability::ProcessList], None);
+        let value = d
+            .dispatch("dev.demo", "process.list", &Value::Null)
+            .unwrap();
+        let processes = value["processes"].as_array().expect("a list");
+        assert!(!processes.is_empty(), "a running machine has processes");
+
+        let own = std::process::id();
+        assert!(
+            processes
+                .iter()
+                .any(|process| process["pid"].as_u64() == Some(u64::from(own))),
+            "the test process must appear in its own listing"
+        );
+    }
+
+    #[test]
+    fn killing_init_or_this_process_is_refused() {
+        let d = dispatcher(&[Capability::ProcessKill], None);
+        for pid in [0u64, 1, u64::from(std::process::id())] {
+            let error = d
+                .dispatch(
+                    "dev.demo",
+                    "process.kill",
+                    &serde_json::json!({ "pid": pid }),
+                )
+                .unwrap_err();
+            assert!(
+                error.contains("refusing"),
+                "pid {pid} must be refused, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_kill_needs_a_pid() {
+        let d = dispatcher(&[Capability::ProcessKill], None);
+        assert!(
+            d.dispatch("dev.demo", "process.kill", &Value::Null)
+                .is_err()
+        );
     }
 
     #[test]
