@@ -46,7 +46,10 @@ pub enum ManifestError {
     #[error("parsing {path}: {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        /// Boxed because `toml::de::Error` is large, and an error enum is
+        /// returned by value from every `? ` in this module - clippy refuses
+        /// a `Result` whose error outweighs its success value.
+        source: Box<toml::de::Error>,
     },
     #[error("unsupported schema {found:?}, this host speaks {expected:?}")]
     Schema { found: String, expected: String },
@@ -68,7 +71,7 @@ impl Manifest {
         })?;
         let manifest: Manifest = toml::from_str(&text).map_err(|source| ManifestError::Parse {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })?;
         manifest.validate()?;
         Ok(manifest)
