@@ -566,19 +566,27 @@ mod tests {
     }
 
     #[test]
-    fn fs_read_refuses_a_protected_path() {
+    fn fs_read_refuses_a_path_the_guard_rejects() {
         // Reading is "low risk" but not unlimited: the same guard applies.
+        //
+        // The path is the filesystem root, which every platform has and every
+        // platform's guard refuses. An earlier version used /etc/passwd, which
+        // Windows reports as "not absolute" instead - the test failed for the
+        // wrong reason.
+        let here = std::env::current_dir().expect("a working directory");
+        let root = here.ancestors().last().expect("a filesystem root");
+
         let d = dispatcher(&[Capability::FsRead], None);
         let error = d
             .dispatch(
                 "dev.demo",
                 "fs.read",
-                &serde_json::json!({ "path": "/etc/passwd" }),
+                &serde_json::json!({ "path": root.to_string_lossy() }),
             )
             .unwrap_err();
         assert!(
-            error.contains("protected") || error.contains("could not read"),
-            "got {error}"
+            error.contains("root") || error.contains("protected"),
+            "the guard must refuse a filesystem root, got {error}"
         );
     }
 
