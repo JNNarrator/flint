@@ -645,8 +645,19 @@ impl Render for LauncherView {
                         )),
                 );
             }
+            let permanent: Vec<(String, Vec<flint_protocol::Capability>)> = self
+                .host
+                .gate()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .always_all();
             for (index, info) in plugins.iter().enumerate() {
-                body = body.child(plugin_row(info, index == selected, theme));
+                let allowed = permanent
+                    .iter()
+                    .find(|(id, _)| *id == info.id)
+                    .map(|(_, list)| list.clone())
+                    .unwrap_or_default();
+                body = body.child(plugin_row(info, &allowed, index == selected, theme));
             }
 
             return div()
@@ -1186,7 +1197,12 @@ fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
 ///
 /// Permissions are listed with their risk because "what can this thing do to my
 /// machine" is the question the page exists to answer.
-fn plugin_row(info: &flint_host::PluginInfo, selected: bool, theme: Theme) -> impl IntoElement {
+fn plugin_row(
+    info: &flint_host::PluginInfo,
+    permanent: &[flint_protocol::Capability],
+    selected: bool,
+    theme: Theme,
+) -> impl IntoElement {
     let state = match info.state {
         flint_host::PluginState::Enabled => ("已启用", theme.accent),
         flint_host::PluginState::Disabled => ("已禁用", theme.hint_text),
@@ -1198,7 +1214,17 @@ fn plugin_row(info: &flint_host::PluginInfo, selected: bool, theme: Theme) -> im
     } else {
         info.capabilities
             .iter()
-            .map(|capability| format!("{} ({:?})", capability.as_str(), capability.risk()))
+            .map(|capability| {
+                // A permission the user said "always allow" to is worth showing
+                // as such: it is the difference between "will ask" and "will not".
+                let always = permanent.contains(capability);
+                format!(
+                    "{} ({:?}{})",
+                    capability.as_str(),
+                    capability.risk(),
+                    if always { ", 永久" } else { "" }
+                )
+            })
             .collect::<Vec<_>>()
             .join(" · ")
     };
