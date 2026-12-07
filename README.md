@@ -204,6 +204,33 @@ capabilities = ["ui.window", "storage.kv"]
 2. **插件不能直接动系统**：只能请求能力，宿主决定执不执行。
 3. **`query` 在每次按键时调用**：只做内存计算。
 
+## 品牌与图标
+
+「燧」是取火之器，燧石即 flint。图标是两块石头相击之后的一对火舌：主焰高、向左侧收尖，副焰矮、贴右侧——一个内核，加一枚可拼装的模块，正好是插件化的隐喻。
+
+矢量源在 [`packaging/brand/`](packaging/brand/)，生成物在 [`packaging/icons/`](packaging/icons/)。**改图标改 SVG，不要改 PNG。**
+
+```bash
+./scripts/build-icons.sh    # SVG → PNG 梯度 / .icns / .ico / 托盘模板
+```
+
+### 落在哪里
+
+| 位置 | 用哪张 | 说明 |
+| --- | --- | --- |
+| macOS 应用包 | `icon-dark.icns` | Finder、DMG、启动台 |
+| Windows exe | `icon-dark.ico` | 任务栏、资源管理器（16–256 全尺寸） |
+| 菜单栏 | `tray-template.png` | **模板图**：系统按明暗自动反色，一张顶两张 |
+| 界面左上角 | `mark-{dark,light}-256.png` | 跟随主题切换，编译进二进制 |
+
+明暗两套不是备选，是**必须**：浅色版把渐变压深，深色版带暖光晕。把浅色版放到深色底上，是品牌手册明确列为错误的做法。
+
+### 一个教训
+
+品牌包里附带的 PNG **右下角烧了「AI 生成」水印**，而 SVG 是干净的。所以这些图标不是直接拷贝，而是从矢量重新渲染——见 [`scripts/build-icons.sh`](scripts/build-icons.sh)。
+
+GPUI 的图片是 **BGRA** 不是 RGBA。忘了换通道不会报错，只会把橙色火焰渲染成蓝色。
+
 ## 仓库结构
 
 ```text
