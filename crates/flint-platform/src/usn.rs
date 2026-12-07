@@ -111,82 +111,6 @@ pub fn save_state(path: &Path, state: &JournalState) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build one `USN_RECORD_V2` for a name.
-    fn record(name: &str, reason: u32) -> Vec<u8> {
-        let units: Vec<u16> = name.encode_utf16().collect();
-        let name_bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        let length = RECORD_HEADER + name_bytes.len();
-
-        let mut bytes = vec![0u8; length];
-        bytes[0..4].copy_from_slice(&(length as u32).to_le_bytes());
-        // version 2 at offset 4, file reference and parent at 8/16, usn at 24
-        bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
-        bytes[40..44].copy_from_slice(&reason.to_le_bytes());
-        bytes[56..58].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        bytes[58..60].copy_from_slice(&(RECORD_HEADER as u16).to_le_bytes());
-        bytes[RECORD_HEADER..].copy_from_slice(&name_bytes);
-        bytes
-    }
-
-    #[test]
-    fn one_record_becomes_one_path() {
-        let buffer = record("notes.txt", 0);
-        let paths = parse_records(&buffer, Path::new("C:\\"));
-        assert_eq!(paths, vec![Path::new("C:\\").join("notes.txt")]);
-    }
-
-    #[test]
-    fn several_records_are_all_read() {
-        let mut buffer = record("a.txt", 0);
-        buffer.extend(record("dir/b.txt", 0));
-        let paths = parse_records(&buffer, Path::new("C:\\"));
-        assert_eq!(paths.len(), 2);
-        assert_eq!(paths[1], Path::new("C:\\").join("dir/b.txt"));
-    }
-
-    #[test]
-    fn a_truncated_record_stops_the_walk() {
-        let mut buffer = record("a.txt", 0);
-        buffer.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
-        let paths = parse_records(&buffer, Path::new("C:\\"));
-        assert_eq!(
-            paths.len(),
-            1,
-            "the complete record is kept, the stub is not"
-        );
-    }
-
-    #[test]
-    fn an_empty_buffer_yields_nothing() {
-        assert!(parse_records(&[], Path::new("C:\\")).is_empty());
-    }
-
-    #[test]
-    fn state_round_trips() {
-        let dir = std::env::temp_dir().join(format!("flint-usn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = state_path(&dir, "C:");
-
-        let state = JournalState {
-            journal_id: 42,
-            next_usn: 9_000,
-        };
-        save_state(&path, &state).unwrap();
-        assert_eq!(load_state(&path), Some(state));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_missing_state_file_is_not_an_error() {
-        assert_eq!(load_state(Path::new("/nonexistent/usn.json")), None);
-    }
-}
-
 /// The Windows half: ask the volume what changed since `state`.
 ///
 /// One batch only. If the volume changed more than `MAX_REPLAY_BYTES` since the
@@ -326,4 +250,80 @@ pub fn read_changes(
         CloseHandle(handle);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build one `USN_RECORD_V2` for a name.
+    fn record(name: &str, reason: u32) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let length = RECORD_HEADER + name_bytes.len();
+
+        let mut bytes = vec![0u8; length];
+        bytes[0..4].copy_from_slice(&(length as u32).to_le_bytes());
+        // version 2 at offset 4, file reference and parent at 8/16, usn at 24
+        bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+        bytes[40..44].copy_from_slice(&reason.to_le_bytes());
+        bytes[56..58].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        bytes[58..60].copy_from_slice(&(RECORD_HEADER as u16).to_le_bytes());
+        bytes[RECORD_HEADER..].copy_from_slice(&name_bytes);
+        bytes
+    }
+
+    #[test]
+    fn one_record_becomes_one_path() {
+        let buffer = record("notes.txt", 0);
+        let paths = parse_records(&buffer, Path::new("C:\\"));
+        assert_eq!(paths, vec![Path::new("C:\\").join("notes.txt")]);
+    }
+
+    #[test]
+    fn several_records_are_all_read() {
+        let mut buffer = record("a.txt", 0);
+        buffer.extend(record("dir/b.txt", 0));
+        let paths = parse_records(&buffer, Path::new("C:\\"));
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[1], Path::new("C:\\").join("dir/b.txt"));
+    }
+
+    #[test]
+    fn a_truncated_record_stops_the_walk() {
+        let mut buffer = record("a.txt", 0);
+        buffer.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+        let paths = parse_records(&buffer, Path::new("C:\\"));
+        assert_eq!(
+            paths.len(),
+            1,
+            "the complete record is kept, the stub is not"
+        );
+    }
+
+    #[test]
+    fn an_empty_buffer_yields_nothing() {
+        assert!(parse_records(&[], Path::new("C:\\")).is_empty());
+    }
+
+    #[test]
+    fn state_round_trips() {
+        let dir = std::env::temp_dir().join(format!("flint-usn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = state_path(&dir, "C:");
+
+        let state = JournalState {
+            journal_id: 42,
+            next_usn: 9_000,
+        };
+        save_state(&path, &state).unwrap();
+        assert_eq!(load_state(&path), Some(state));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_state_file_is_not_an_error() {
+        assert_eq!(load_state(Path::new("/nonexistent/usn.json")), None);
+    }
 }

@@ -431,10 +431,9 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("taskkill exited with {status}"),
-        ))
+        Err(std::io::Error::other(format!(
+            "taskkill exited with {status}"
+        )))
     }
 }
 
