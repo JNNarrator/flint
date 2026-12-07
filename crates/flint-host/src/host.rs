@@ -59,6 +59,8 @@ pub struct Host {
     /// Installed by the UI once it can draw a prompt. Until then a high-risk
     /// capability is refused rather than assumed.
     confirmer: Mutex<Option<crate::confirm::Confirmer>>,
+    /// Where "always allow" answers are remembered.
+    grants_path: Option<PathBuf>,
     /// Manifest mtimes, so a changed file triggers exactly one reload. Kept
     /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
     /// manager should not need to know a poller exists.
@@ -98,7 +100,7 @@ impl Host {
         )
         .with_audit(audit.clone());
 
-        Arc::new(Self {
+        let host = Arc::new(Self {
             registry,
             gate,
             plugins: Arc::new(manager),
@@ -107,8 +109,13 @@ impl Host {
             executor: Arc::new(Mutex::new(executor)),
             data_dir: data_dir.clone(),
             confirmer: Mutex::new(None),
+            grants_path: data_dir.as_ref().map(|dir| dir.join("permissions.json")),
             stamps: Mutex::new(HashMap::new()),
-        })
+        });
+
+        // "Always allow" answers are the user's, not the session's.
+        host.load_always_grants();
+        host
     }
 
     pub fn engine(&self) -> Arc<Engine> {
@@ -152,6 +159,18 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             executor: Some(self.executor.clone()),
+            persist_always: {
+                let path = self.grants_path.clone();
+                let gate = self.gate.clone();
+                path.map(|path| {
+                    std::sync::Arc::new(move |_: &str, _: flint_protocol::Capability| {
+                        let snapshot = gate.lock().unwrap_or_else(|e| e.into_inner()).always_all();
+                        if let Err(error) = save_always_grants(&path, &snapshot) {
+                            tracing::warn!(target: "flint", %error, "could not save permissions");
+                        }
+                    }) as crate::dispatch::PersistAlways
+                })
+            },
         };
         // The plugin's identity is captured here, not read from the request.
         // A plugin that could name itself could claim another's capabilities.
@@ -201,6 +220,29 @@ impl Host {
     /// not be answered by default.
     pub fn set_confirmer(&self, confirmer: crate::confirm::Confirmer) {
         *self.confirmer.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirmer);
+    }
+
+    /// Re-read the permanent permissions from disk.
+    fn load_always_grants(&self) {
+        let Some(path) = &self.grants_path else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(saved) =
+            serde_json::from_str::<Vec<(String, Vec<flint_protocol::Capability>)>>(&text)
+        else {
+            tracing::warn!(target: "flint", path = %path.display(), "permissions file is unreadable");
+            return;
+        };
+
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        for (plugin, capabilities) in saved {
+            for capability in capabilities {
+                gate.grant_always(&plugin, capability);
+            }
+        }
     }
 
     /// Open a plugin's window, if it declared `ui.window`.
@@ -455,4 +497,21 @@ entry = "/bin/cat"
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Write the permanent permissions, atomically.
+fn save_always_grants(
+    path: &Path,
+    grants: &[(String, Vec<flint_protocol::Capability>)],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(grants)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    // Beside-then-rename: a crash mid-write leaves the old file rather than
+    // half of a new one that would silently drop permissions.
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, json)?;
+    std::fs::rename(&temporary, path)
 }

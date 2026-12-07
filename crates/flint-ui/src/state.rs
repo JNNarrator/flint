@@ -148,12 +148,12 @@ impl LauncherState {
     }
 
     /// Answer the open prompt and forget it.
-    pub fn answer_prompt(&mut self, allow: bool) -> bool {
+    pub fn answer_prompt(&mut self, decision: flint_host::confirm::Decision) -> bool {
         let Some(request) = self.prompt.take() else {
             return false;
         };
         // A failed send means the plugin already gave up waiting; nothing to do.
-        let _ = request.reply.send(allow);
+        let _ = request.reply.send(decision);
         true
     }
 

@@ -31,6 +31,9 @@ const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_READ_BYTES: usize = 1024 * 1024;
 use crate::gate::CapabilityGate;
 
+/// Called when a permanent permission should be written down.
+pub type PersistAlways = Arc<dyn Fn(&str, Capability) + Send + Sync>;
+
 /// Everything a dispatch needs, bundled so the signature stays readable.
 pub struct Dispatcher {
     pub gate: Arc<Mutex<CapabilityGate>>,
@@ -43,6 +46,9 @@ pub struct Dispatcher {
     pub confirmer: Option<crate::confirm::Confirmer>,
     /// The same executor the command line uses. `None` in tests.
     pub executor: Option<Arc<Mutex<crate::executor::Executor>>>,
+    /// Called when the user says "always allow", so the answer survives a
+    /// restart. `None` keeps it in memory only.
+    pub persist_always: Option<PersistAlways>,
 }
 
 impl Dispatcher {
@@ -240,7 +246,18 @@ impl Dispatcher {
 
         let decision = answer.recv_timeout(crate::confirm::CONFIRM_TIMEOUT);
         match decision {
-            Ok(true) => {
+            Ok(crate::confirm::Decision::AllowOnce) | Ok(crate::confirm::Decision::AllowAlways) => {
+                if matches!(decision, Ok(crate::confirm::Decision::AllowAlways)) {
+                    // Remember it, and say so in the audit log: a permanent
+                    // allowance is a security decision, not a UI detail.
+                    self.gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .grant_always(plugin, capability);
+                    if let Some(persist) = &self.persist_always {
+                        persist(plugin, capability);
+                    }
+                }
                 // The gate is re-checked with the confirmation in hand: the
                 // grant could have been revoked while the prompt was open.
                 let recheck = self
@@ -256,7 +273,7 @@ impl Dispatcher {
                     }
                 }
             }
-            Ok(false) => {
+            Ok(crate::confirm::Decision::Deny) => {
                 self.record_refusal(plugin, capability, format!("{reason}: user declined"));
                 Err(format!("{reason}: user declined"))
             }
@@ -639,6 +656,7 @@ mod tests {
             data_dir,
             confirmer: None,
             executor: None,
+            persist_always: None,
         }
     }
 
@@ -684,7 +702,10 @@ mod tests {
             move |request: crate::confirm::ConfirmationRequest| {
                 match answer {
                     Some(value) => {
-                        let _ = request.reply.send(value);
+                        let _ = request.reply.send(match value {
+                            true => crate::confirm::Decision::AllowOnce,
+                            false => crate::confirm::Decision::Deny,
+                        });
                     }
                     // Dropping the sender simulates "nobody is listening".
                     None => drop(request.reply),
@@ -935,7 +956,7 @@ mod tests {
             .unwrap()
             .grant("dev.demo", Capability::AppUninstall);
         host.set_confirmer(Arc::new(|request: crate::confirm::ConfirmationRequest| {
-            let _ = request.reply.send(true);
+            let _ = request.reply.send(crate::confirm::Decision::AllowOnce);
         }));
 
         let value = host.request_handler("dev.demo")(
@@ -1060,7 +1081,7 @@ mod tests {
     fn shell_dispatcher() -> Dispatcher {
         let mut d = dispatcher(&[Capability::ShellExec], None);
         d.confirmer = Some(Arc::new(|request: crate::confirm::ConfirmationRequest| {
-            let _ = request.reply.send(true);
+            let _ = request.reply.send(crate::confirm::Decision::AllowOnce);
         }));
         d
     }
@@ -1129,7 +1150,7 @@ mod tests {
         d.confirmer = Some(Arc::new(
             move |request: crate::confirm::ConfirmationRequest| {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = request.reply.send(true);
+                let _ = request.reply.send(crate::confirm::Decision::AllowOnce);
             },
         ));
 
@@ -1160,6 +1181,95 @@ mod tests {
             details
         );
         assert!(details[1].contains("x"));
+    }
+
+    #[test]
+    fn always_allow_stops_the_second_prompt() {
+        // The first call asks; the answer is "always"; the second call must not
+        // ask again - that is the whole point of the option.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let mut d = dispatcher(&[Capability::FsTrash], None);
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = request.reply.send(crate::confirm::Decision::AllowAlways);
+            },
+        ));
+
+        let args = serde_json::json!({ "paths": ["/tmp/flint-always"] });
+        let _ = d.dispatch("dev.demo", "fs.trash", &args);
+        let _ = d.dispatch("dev.demo", "fs.trash", &args);
+
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a permanent allowance must not ask twice"
+        );
+        assert!(
+            d.gate
+                .lock()
+                .unwrap()
+                .is_always("dev.demo", Capability::FsTrash)
+        );
+    }
+
+    #[test]
+    fn allow_once_asks_again_next_time() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let mut d = dispatcher(&[Capability::FsTrash], None);
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = request.reply.send(crate::confirm::Decision::AllowOnce);
+            },
+        ));
+
+        let args = serde_json::json!({ "paths": ["/tmp/flint-once"] });
+        let _ = d.dispatch("dev.demo", "fs.trash", &args);
+        let _ = d.dispatch("dev.demo", "fs.trash", &args);
+
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "allow once must ask every time"
+        );
+        assert!(
+            !d.gate
+                .lock()
+                .unwrap()
+                .is_always("dev.demo", Capability::FsTrash)
+        );
+    }
+
+    #[test]
+    fn a_permanent_allowance_does_not_leak_to_other_plugins() {
+        // Both plugins hold the capability, so the only thing that could stop
+        // the second one being asked is the permanent allowance leaking.
+        let mut d = dispatcher(&[Capability::FsTrash], None);
+        {
+            let mut gate = d.gate.lock().unwrap();
+            gate.grant("dev.other", Capability::FsTrash);
+            gate.grant_always("dev.demo", Capability::FsTrash);
+        }
+
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = request.reply.send(crate::confirm::Decision::Deny);
+            },
+        ));
+
+        let args = serde_json::json!({ "paths": ["/tmp/flint-other"] });
+        let _ = d.dispatch("dev.other", "fs.trash", &args);
+
+        assert!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            "another plugin must still be asked"
+        );
     }
 
     #[test]

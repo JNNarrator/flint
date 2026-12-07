@@ -1174,7 +1174,8 @@ fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
         .text_size(px(10.5))
         .text_color(color(theme.hint_text))
         .child(SharedString::from(format!(
-            "{} 允许 · {} 拒绝",
+            "{} 允许一次 · ⌘{} 始终允许 · {} 拒绝",
+            hint(flint_config::Action::Open, "⏎"),
             hint(flint_config::Action::Open, "⏎"),
             hint(flint_config::Action::Dismiss, "Esc"),
         )))
@@ -2019,12 +2020,19 @@ impl LauncherView {
         // gets a keystroke while it is open.
         if self.state.prompt_open() {
             match keystroke.key.as_str() {
+                // Enter allows once; ⌘Enter stops the question coming back.
                 "enter" => {
-                    self.state.answer_prompt(true);
+                    let decision = if keystroke.modifiers.platform {
+                        flint_host::confirm::Decision::AllowAlways
+                    } else {
+                        flint_host::confirm::Decision::AllowOnce
+                    };
+                    self.state.answer_prompt(decision);
                     self.sync_window_size(window);
                 }
                 "escape" => {
-                    self.state.answer_prompt(false);
+                    self.state
+                        .answer_prompt(flint_host::confirm::Decision::Deny);
                     self.sync_window_size(window);
                 }
                 _ => {}

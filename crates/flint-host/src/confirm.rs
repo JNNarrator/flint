@@ -16,6 +16,16 @@ use std::sync::mpsc::Sender;
 
 use flint_protocol::{Capability, Risk};
 
+/// What the user chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Run it this time; ask again next time.
+    AllowOnce,
+    /// Run it, and stop asking for this plugin and this capability.
+    AllowAlways,
+    Deny,
+}
+
 /// How long a plugin waits for the user to decide.
 ///
 /// Long enough to read the prompt and think, short enough that a plugin which
@@ -39,8 +49,8 @@ pub struct ConfirmationRequest {
     pub headline: String,
     /// The specifics: paths, process names, application names.
     pub details: Vec<String>,
-    /// The user's answer. `true` runs the capability.
-    pub reply: Sender<bool>,
+    /// The user's answer.
+    pub reply: Sender<Decision>,
 }
 
 impl ConfirmationRequest {

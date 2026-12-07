@@ -30,6 +30,13 @@ pub enum Denial {
 #[derive(Debug, Default)]
 pub struct CapabilityGate {
     grants: HashMap<String, HashSet<Capability>>,
+    /// Capabilities the user said "always allow" for.
+    ///
+    /// Separate from `grants` because they mean different things: a grant is
+    /// "the manifest declared this and it was accepted", an `always` is "a human
+    /// looked at this specific action and said do not ask again". Only the
+    /// second one satisfies a per-call confirmation.
+    always: HashMap<String, HashSet<Capability>>,
     safe_mode: bool,
 }
 
@@ -53,6 +60,54 @@ impl CapabilityGate {
             .entry(plugin.to_string())
             .or_default()
             .insert(capability);
+    }
+
+    /// Remember that the user said "always allow" for this plugin and action.
+    pub fn grant_always(&mut self, plugin: &str, capability: Capability) {
+        self.always
+            .entry(plugin.to_string())
+            .or_default()
+            .insert(capability);
+    }
+
+    pub fn is_always(&self, plugin: &str, capability: Capability) -> bool {
+        self.always
+            .get(plugin)
+            .is_some_and(|set| set.contains(&capability))
+    }
+
+    /// Everything the user has permanently allowed, for the settings screen.
+    pub fn always_for(&self, plugin: &str) -> Vec<Capability> {
+        let mut out: Vec<Capability> = self
+            .always
+            .get(plugin)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        out.sort_by_key(|capability| capability.as_str());
+        out
+    }
+
+    /// Every permanent allowance, for writing to disk.
+    pub fn always_all(&self) -> Vec<(String, Vec<Capability>)> {
+        let mut out: Vec<(String, Vec<Capability>)> = self
+            .always
+            .iter()
+            .map(|(plugin, set)| {
+                let mut list: Vec<Capability> = set.iter().copied().collect();
+                list.sort_by_key(|capability| capability.as_str());
+                (plugin.clone(), list)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Drop a permanent allowance. Used by "forget this plugin" and by a user
+    /// who changed their mind.
+    pub fn revoke_always(&mut self, plugin: &str, capability: Capability) -> bool {
+        self.always
+            .get_mut(plugin)
+            .is_some_and(|set| set.remove(&capability))
     }
 
     pub fn revoke(&mut self, plugin: &str, capability: Capability) -> bool {
@@ -102,7 +157,9 @@ impl CapabilityGate {
                 capability,
             });
         }
-        if capability.needs_confirmation() && !confirmed {
+        // "Always allow" is a standing confirmation for this plugin and this
+        // capability - the user already answered the question.
+        if capability.needs_confirmation() && !confirmed && !self.is_always(plugin, capability) {
             return Err(Denial::NeedsConfirmation {
                 plugin: plugin.to_string(),
                 capability,
