@@ -28,6 +28,11 @@ pub struct Dispatcher {
     /// Where per-plugin storage lives. `None` in tests that only exercise the
     /// gate.
     pub data_dir: Option<std::path::PathBuf>,
+    /// Installed by the UI. `None` means high-risk capabilities are refused:
+    /// a prompt nobody can see must not be answered by default.
+    pub confirmer: Option<crate::confirm::Confirmer>,
+    /// The same executor the command line uses. `None` in tests.
+    pub executor: Option<Arc<Mutex<crate::executor::Executor>>>,
 }
 
 impl Dispatcher {
@@ -60,17 +65,23 @@ impl Dispatcher {
             .unwrap_or_else(|e| e.into_inner())
             .check(plugin, parsed, false);
         if let Err(denial) = checked {
-            self.audit
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record(AuditRecord::now(
-                    plugin,
-                    parsed,
-                    ACTION_REFUSE,
-                    false,
-                    denial.to_string(),
-                ));
-            return Err(denial.to_string());
+            // A high-risk capability is not refused outright any more: it asks.
+            // Everything else is a hard no.
+            if matches!(denial, crate::gate::Denial::NeedsConfirmation { .. }) {
+                self.ask(plugin, parsed, args, &denial.to_string())?;
+            } else {
+                self.audit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(AuditRecord::now(
+                        plugin,
+                        parsed,
+                        ACTION_REFUSE,
+                        false,
+                        denial.to_string(),
+                    ));
+                return Err(denial.to_string());
+            }
         }
 
         // 3. Execute.
@@ -99,6 +110,80 @@ impl Dispatcher {
         outcome
     }
 
+    /// Show a prompt and wait for the answer.
+    ///
+    /// Returns `Ok(())` only when the user said yes. Every other path - no
+    /// confirmer, a denial, a timeout, a dropped channel - is a refusal, and
+    /// all of them are recorded.
+    fn ask(
+        &self,
+        plugin: &str,
+        capability: Capability,
+        args: &Value,
+        reason: &str,
+    ) -> Result<(), String> {
+        let Some(confirmer) = &self.confirmer else {
+            self.record_refusal(
+                plugin,
+                capability,
+                format!("{reason} (no prompt available)"),
+            );
+            return Err(format!(
+                "{reason}; the host has no way to ask the user right now"
+            ));
+        };
+
+        let (reply, answer) = std::sync::mpsc::channel();
+        confirmer(crate::confirm::ConfirmationRequest {
+            plugin: plugin.to_string(),
+            plugin_name: plugin.to_string(),
+            capability,
+            detail: summarise(args),
+            reply,
+        });
+
+        let decision = answer.recv_timeout(crate::confirm::CONFIRM_TIMEOUT);
+        match decision {
+            Ok(true) => {
+                // The gate is re-checked with the confirmation in hand: the
+                // grant could have been revoked while the prompt was open.
+                let recheck = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check(plugin, capability, true);
+                match recheck {
+                    Ok(()) => Ok(()),
+                    Err(denial) => {
+                        self.record_refusal(plugin, capability, denial.to_string());
+                        Err(denial.to_string())
+                    }
+                }
+            }
+            Ok(false) => {
+                self.record_refusal(plugin, capability, format!("{reason}: user declined"));
+                Err(format!("{reason}: user declined"))
+            }
+            Err(_) => {
+                self.record_refusal(plugin, capability, format!("{reason}: no answer in time"));
+                Err(format!("{reason}: nobody answered in time"))
+            }
+        }
+    }
+
+    fn record_refusal(&self, plugin: &str, capability: Capability, detail: String) {
+        self.audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(AuditRecord::now(
+                plugin,
+                capability,
+                ACTION_REFUSE,
+                false,
+                detail,
+            ));
+    }
+
     /// Run the capability.
     ///
     /// Everything not implemented says so explicitly. Silence would let a
@@ -106,12 +191,55 @@ impl Dispatcher {
     fn execute(&self, plugin: &str, capability: Capability, args: &Value) -> Result<Value, String> {
         match capability {
             Capability::StorageKv => self.storage(plugin, args),
+            Capability::FsTrash => self.trash(plugin, args),
             _ => Err(format!(
                 "capability not implemented yet: {} (risk {:?})",
                 capability.as_str(),
                 capability.risk()
             )),
         }
+    }
+
+    /// `fs.trash`: the whole Plan → quarantine → undo pipeline, finally driven
+    /// by a plugin instead of by the command line.
+    ///
+    /// Everything is reused: the same path guard, the same quarantine, the same
+    /// undo journal. A plugin does not get a shortcut around any of it.
+    fn trash(&self, plugin: &str, args: &Value) -> Result<Value, String> {
+        let Some(executor) = &self.executor else {
+            return Err("trash is not available in this host".to_string());
+        };
+
+        let paths: Vec<std::path::PathBuf> = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return Err("fs.trash needs a non-empty \"paths\" array".to_string());
+        }
+
+        let operation = crate::plan::Operation::Trash { paths };
+        let plan =
+            crate::plan::Plan::build(plugin, operation, &crate::safety::PathGuard::standard())
+                .map_err(|error| error.to_string())?;
+
+        let mut executor = executor.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = executor.apply(&plan).map_err(|error| error.to_string())?;
+
+        Ok(serde_json::json!({
+            "plan": plan.id,
+            "trashed": outcome.applied.len(),
+            "skipped": outcome.skipped.len(),
+            "bytes": outcome.bytes,
+            "undo": outcome.record_id,
+        }))
     }
 
     /// `storage.kv`: get, set, delete, list.
@@ -178,6 +306,8 @@ mod tests {
             gate,
             audit: Arc::new(Mutex::new(AuditLog::new(100))),
             data_dir,
+            confirmer: None,
+            executor: None,
         }
     }
 
@@ -211,6 +341,70 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("confirmation"), "got {error}");
         assert_eq!(Capability::FsTrash.risk(), Risk::High);
+    }
+
+    fn with_confirmer(answer: Option<bool>) -> Dispatcher {
+        let mut d = dispatcher(&[Capability::FsTrash], None);
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                match answer {
+                    Some(value) => {
+                        let _ = request.reply.send(value);
+                    }
+                    // Dropping the sender simulates "nobody is listening".
+                    None => drop(request.reply),
+                }
+            },
+        ));
+        d
+    }
+
+    #[test]
+    fn a_high_risk_capability_asks_and_runs_when_approved() {
+        let d = with_confirmer(Some(true));
+        let result = d.dispatch("dev.demo", "fs.trash", &Value::Null);
+
+        // This test host has no executor, so reaching "not available" is
+        // exactly the proof that the prompt said yes and the gate reopened.
+        let error = result.unwrap_err();
+        assert!(error.contains("not available"), "got {error}");
+    }
+
+    #[test]
+    fn a_declined_prompt_refuses_and_is_audited() {
+        let d = with_confirmer(Some(false));
+        let error = d
+            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .unwrap_err();
+        assert!(error.contains("user declined"), "got {error}");
+
+        let records = d.audit.lock().unwrap();
+        assert!(
+            records
+                .records()
+                .iter()
+                .any(|record| !record.allowed && record.detail.contains("declined")),
+            "a denial must be auditable"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_prompt_is_a_refusal() {
+        let d = with_confirmer(None);
+        let error = d
+            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .unwrap_err();
+        assert!(error.contains("nobody answered"), "got {error}");
+    }
+
+    #[test]
+    fn without_a_confirmer_high_risk_is_still_refused() {
+        // The default must never be "yes".
+        let d = dispatcher(&[Capability::FsTrash], None);
+        let error = d
+            .dispatch("dev.demo", "fs.trash", &Value::Null)
+            .unwrap_err();
+        assert!(error.contains("no way to ask"), "got {error}");
     }
 
     #[test]

@@ -255,6 +255,31 @@ fn handle_window_event(
         return Ok(json!({ "view": view }));
     }
 
+    // "trash <path>" asks for a high-risk capability: the host must show the
+    // user a prompt before anything moves.
+    if let Some(target) = text.trim().strip_prefix("trash ") {
+        let reply = ask_host(
+            reader,
+            writer,
+            &json!({
+                "capability": "fs.trash",
+                "args": { "paths": [target.trim()] }
+            }),
+        )?;
+        let view = match reply.get("error") {
+            Some(error) => json!({ "Notice": { "level": "Error", "message": error } }),
+            None => {
+                let count = reply
+                    .get("value")
+                    .and_then(|value| value.get("trashed"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                json!({ "Notice": { "level": "Success", "message": format!("已移入隔离区 {count} 项") } })
+            }
+        };
+        return Ok(json!({ "view": view }));
+    }
+
     if text.trim() == "load" {
         let reply = ask_host(
             reader,

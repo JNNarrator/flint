@@ -42,6 +42,8 @@ const PAGE_STRIP_HEIGHT: f32 = 28.0;
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 /// One line of feedback under the window strip.
 const NOTICE_HEIGHT: f32 = 26.0;
+/// The permission prompt: header, capability, detail, footer.
+const PROMPT_HEIGHT: f32 = 210.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, plugin window mode.
@@ -140,6 +142,12 @@ pub struct LauncherView {
     /// They are not pages: their content is not rendered here, and the strip
     /// only needs enough to list and focus them.
     detached: Vec<DetachedWindow>,
+    /// Set when a prompt just appeared: focus is taken on the next frame,
+    /// after the element that receives keystrokes exists.
+    focus_prompt: bool,
+    /// Prompts the host is waiting on. The host has no idea what a window is,
+    /// so it hands them here and the controller loop picks them up.
+    prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
@@ -194,6 +202,21 @@ impl LauncherView {
             Some(flint_platform::plugins_dir()),
             Some(flint_platform::data_dir()),
         );
+        // The host asks through this queue; the controller loop turns it into a
+        // prompt. Nothing in the host crate knows this window exists.
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let queue = prompts.clone();
+            host.set_confirmer(std::sync::Arc::new(
+                move |request: flint_host::ConfirmationRequest| {
+                    queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(request);
+                },
+            ));
+        }
         host.registry().register(Arc::new(FilesPlugin::new(index)));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
@@ -236,6 +259,8 @@ impl LauncherView {
             plugin_window_mode: settings.plugin_windows,
             next_detached_id: 1000,
             notice_until: None,
+            focus_prompt: false,
+            prompts,
             detached: Vec::new(),
             pending_page_event: None,
         };
@@ -368,6 +393,10 @@ impl LauncherView {
     /// The panel grows and shrinks with the result count instead of leaving a
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
+        // A permission prompt replaces everything and has its own size.
+        if self.state.prompt_open() {
+            return PROMPT_HEIGHT;
+        }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
@@ -562,6 +591,76 @@ impl Render for LauncherView {
                     theme,
                 ));
             }
+        }
+
+        // A permission prompt covers everything: nothing behind it can be
+        // answered while a plugin is waiting on a yes or a no.
+        if let Some(prompt) = &self.state.prompt {
+            let plugin = prompt.plugin.clone();
+            let capability = prompt.capability.as_str().to_string();
+            let detail = prompt.detail.clone();
+
+            return div()
+                .id("prompt")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .w(px(PANEL_WIDTH))
+                .h(px(PROMPT_HEIGHT))
+                .bg(color(theme.panel))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(color(theme.accent))
+                .shadow_2xl()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(INPUT_HEIGHT))
+                        .px(px(INPUT_PADDING_X))
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(17.0))
+                                .text_color(color(theme.accent))
+                                .child(SharedString::from("插件请求权限")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from(plugin)),
+                        ),
+                )
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px(px(INPUT_PADDING_X))
+                        .py(px(14.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .text_color(color(theme.item_text))
+                                .child(SharedString::from(capability)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(theme.item_subtitle))
+                                .child(SharedString::from(detail)),
+                        ),
+                )
+                .child(prompt_footer(theme, &self.keymap))
+                .into_any_element();
         }
 
         // The window switcher: every open surface in one list, including home.
@@ -923,6 +1022,34 @@ fn page_strip(
 ///
 /// Deliberately separate from the launcher's search box: one box cannot be both
 /// a search field and a JSON editor without making "what am I typing into"
+/// The footer for a permission prompt.
+///
+/// Not the normal hints: "↓ select · ⏎ open" would be actively misleading on a
+/// panel whose only answers are yes and no.
+fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
+    let hint = |action: flint_config::Action, fallback: &str| {
+        keymap
+            .chord_for(action)
+            .map(|chord| chord.display())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(FOOTER_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .text_size(px(10.5))
+        .text_color(color(theme.hint_text))
+        .child(SharedString::from(format!(
+            "{} 允许 · {} 拒绝",
+            hint(flint_config::Action::Open, "⏎"),
+            hint(flint_config::Action::Dismiss, "Esc"),
+        )))
+        .child(SharedString::from("Flint"))
+}
+
 /// One line of feedback for an action that did not happen.
 fn notice_row(message: &str, theme: Theme) -> impl IntoElement {
     div()
@@ -1691,6 +1818,24 @@ impl LauncherView {
     }
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // A permission prompt is the most modal thing there is: nothing else
+        // gets a keystroke while it is open.
+        if self.state.prompt_open() {
+            match keystroke.key.as_str() {
+                "enter" => {
+                    self.state.answer_prompt(true);
+                    self.sync_window_size(window);
+                }
+                "escape" => {
+                    self.state.answer_prompt(false);
+                    self.sync_window_size(window);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
         // The switcher is modal: it takes the arrows, Enter and Escape, and
         // lets everything else fall through to the keymap.
         if self.state.switcher_open() {
@@ -2333,6 +2478,45 @@ pub fn run(
                             }
                         });
                     }
+
+                    // Turn a pending host request into a prompt, and bring the
+                    // window forward: a question nobody can see is not a
+                    // question.
+                    let _ = window_handle.update(cx, |view, window, cx| {
+                        if view.state.prompt_open() {
+                            return;
+                        }
+                        let next = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                        if let Some(request) = next {
+                            view.state.prompt = Some(request);
+                            // The root element changes when a prompt appears, and
+                            // with it the focus target. Focusing here is too
+                            // early - the element does not exist yet - so this
+                            // is deferred one frame.
+                            view.focus_prompt = true;
+                            // Bring the window forward: a question nobody can
+                            // see is not a question.
+                            view.pending_show = true;
+                            view.suppress_hide_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(400),
+                            );
+                            view.sync_window_size(window);
+                            cx.notify();
+                        }
+                    });
+
+                    // Take focus once the prompt has actually rendered, and make
+                    // sure this app is the one receiving keys: a prompt that
+                    // appears behind another window cannot be answered.
+                    let raised = window_handle.update(cx, |view, window, cx| {
+                        if view.focus_prompt {
+                            view.focus_prompt = false;
+                            let handle = view.focus_handle.clone();
+                            window.focus(&handle);
+                            cx.activate(true);
+                        }
+                    });
+                    let _ = raised;
 
                     // Forget windows that have closed since the last tick.
                     let pruned = window_handle

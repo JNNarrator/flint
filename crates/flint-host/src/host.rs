@@ -52,10 +52,13 @@ pub struct Host {
     /// The only component that touches the user's disk. Behind a mutex because
     /// destructive work is serialised by design: two plans must never run at
     /// the same time.
-    executor: Mutex<Executor>,
+    executor: Arc<Mutex<Executor>>,
     /// Where plugin storage lives. `None` for a host with no data directory,
     /// which makes `storage.kv` refuse rather than write somewhere unexpected.
     data_dir: Option<PathBuf>,
+    /// Installed by the UI once it can draw a prompt. Until then a high-risk
+    /// capability is refused rather than assumed.
+    confirmer: Mutex<Option<crate::confirm::Confirmer>>,
     /// Manifest mtimes, so a changed file triggers exactly one reload. Kept
     /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
     /// manager should not need to know a poller exists.
@@ -101,8 +104,9 @@ impl Host {
             plugins: Arc::new(manager),
             audit,
             engine,
-            executor: Mutex::new(executor),
+            executor: Arc::new(Mutex::new(executor)),
             data_dir: data_dir.clone(),
+            confirmer: Mutex::new(None),
             stamps: Mutex::new(HashMap::new()),
         })
     }
@@ -142,6 +146,12 @@ impl Host {
             gate: self.gate.clone(),
             audit: self.audit.clone(),
             data_dir: self.data_dir.clone(),
+            confirmer: self
+                .confirmer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            executor: Some(self.executor.clone()),
         };
         // The plugin's identity is captured here, not read from the request.
         // A plugin that could name itself could claim another's capabilities.
@@ -160,6 +170,14 @@ impl Host {
                 .unwrap_or(serde_json::Value::Null);
             dispatcher.dispatch(&plugin, capability, &args)
         })
+    }
+
+    /// Install the prompt used for high-risk capabilities.
+    ///
+    /// Without one, such a capability is refused: a prompt nobody can see must
+    /// not be answered by default.
+    pub fn set_confirmer(&self, confirmer: crate::confirm::Confirmer) {
+        *self.confirmer.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirmer);
     }
 
     /// Open a plugin's window, if it declared `ui.window`.

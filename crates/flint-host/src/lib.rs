@@ -6,6 +6,7 @@
 //! gate says yes.
 
 pub mod audit;
+pub mod confirm;
 pub mod dispatch;
 pub mod engine;
 pub mod executor;
@@ -21,6 +22,7 @@ pub mod safety;
 pub mod sidecar;
 
 pub use audit::{AuditLog, AuditRecord};
+pub use confirm::{CONFIRM_TIMEOUT, ConfirmationRequest, Confirmer};
 pub use engine::{Engine, Scope};
 pub use executor::{ExecuteError, Executor, Journal, Outcome, UndoOutcome};
 pub use gate::{CapabilityGate, Denial};

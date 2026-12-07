@@ -554,3 +554,91 @@ fn the_demo_plugin_declares_what_it_uses() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_approved_prompt_really_trashes_the_file() {
+    let (provider, dir) = provider("trashyes");
+    let data_dir = dir.join("data");
+    let host = flint_host::Host::new(None, Some(data_dir.clone()));
+    host.gate()
+        .lock()
+        .unwrap()
+        .grant("dev.flint.example", flint_protocol::Capability::FsTrash);
+    host.set_confirmer(std::sync::Arc::new(
+        |request: flint_host::ConfirmationRequest| {
+            assert_eq!(request.capability, flint_protocol::Capability::FsTrash);
+            let _ = request.reply.send(true);
+        },
+    ));
+    provider.set_handler(host.request_handler("dev.flint.example"));
+
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"payload").unwrap();
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({
+                "capability": "fs.trash",
+                "args": { "paths": [victim.to_string_lossy()] }
+            }),
+        )
+        .expect("the plugin answers");
+
+    assert!(
+        reply.get("error").is_none(),
+        "an approved trash must succeed: {reply}"
+    );
+    assert_eq!(reply["value"]["trashed"], serde_json::json!(1), "{reply}");
+    assert!(!victim.exists(), "the file must be gone from where it was");
+
+    let undo = reply["value"]["undo"].as_str().unwrap().to_string();
+    assert!(!undo.is_empty(), "an undo record must be produced");
+
+    // And it can be put back, through the same journal the CLI uses.
+    let restored = host.executor().undo(&undo).unwrap();
+    assert_eq!(restored.restored, 1);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"payload");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_declined_prompt_leaves_the_file_alone() {
+    let (provider, dir) = provider("trashno");
+    let data_dir = dir.join("data");
+    let host = flint_host::Host::new(None, Some(data_dir));
+    host.gate()
+        .lock()
+        .unwrap()
+        .grant("dev.flint.example", flint_protocol::Capability::FsTrash);
+    host.set_confirmer(std::sync::Arc::new(
+        |request: flint_host::ConfirmationRequest| {
+            let _ = request.reply.send(false);
+        },
+    ));
+    provider.set_handler(host.request_handler("dev.flint.example"));
+
+    let victim = dir.join("safe.txt");
+    std::fs::write(&victim, b"payload").unwrap();
+
+    let reply = provider
+        .call(
+            "ask_host",
+            serde_json::json!({
+                "capability": "fs.trash",
+                "args": { "paths": [victim.to_string_lossy()] }
+            }),
+        )
+        .expect("the plugin answers");
+
+    assert!(
+        reply
+            .get("error")
+            .is_some_and(|error| error.as_str().unwrap_or("").contains("declined")),
+        "a declined prompt must refuse: {reply}"
+    );
+    assert!(victim.exists(), "nothing may move without permission");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

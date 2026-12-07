@@ -34,6 +34,11 @@ pub struct LauncherState {
     pub detail: Option<Detail>,
     /// Selected row in the window switcher, when it is open.
     pub switcher: Option<usize>,
+    /// A plugin is asking permission to do something dangerous.
+    ///
+    /// While this is set the launcher is a modal: arrows and text go nowhere,
+    /// Enter means "yes" and Escape means "no".
+    pub prompt: Option<flint_host::ConfirmationRequest>,
     /// A transient line of feedback, e.g. "too many windows open".
     ///
     /// Set when an action is refused. Silence would be the worst outcome: the
@@ -62,6 +67,7 @@ impl Default for LauncherState {
             detail: None,
             switcher: None,
             notice: None,
+            prompt: None,
             pages: crate::page::PageStack::default(),
         }
     }
@@ -137,6 +143,20 @@ impl LauncherState {
     /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
+    pub fn prompt_open(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// Answer the open prompt and forget it.
+    pub fn answer_prompt(&mut self, allow: bool) -> bool {
+        let Some(request) = self.prompt.take() else {
+            return false;
+        };
+        // A failed send means the plugin already gave up waiting; nothing to do.
+        let _ = request.reply.send(allow);
+        true
+    }
+
     pub fn set_notice(&mut self, message: impl Into<String>) {
         self.notice = Some(message.into());
     }
