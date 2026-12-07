@@ -742,7 +742,7 @@ impl Render for LauncherView {
                 ))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
-                .child(footer(theme, &self.keymap, true))
+                .child(footer(theme, &self.keymap, true, false))
                 .into_any_element();
         }
 
@@ -1020,7 +1020,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true))
+                .child(footer(theme, &self.keymap, true, false))
                 .into_any_element();
         }
 
@@ -1088,6 +1088,7 @@ impl Render for LauncherView {
                     theme,
                     &self.keymap,
                     self.state.active_body() == &crate::page::PageBody::Settings,
+                    false,
                 ))
                 .into_any_element();
         }
@@ -1139,7 +1140,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true))
+                .child(footer(theme, &self.keymap, true, false))
                 .into_any_element();
         }
 
@@ -1226,6 +1227,9 @@ impl Render for LauncherView {
                 theme,
                 &self.keymap,
                 self.state.active_body() == &crate::page::PageBody::Settings,
+                self.state
+                    .selected_item()
+                    .is_some_and(|item| item.path.is_some()),
             ))
             .into_any_element()
     }
@@ -2637,7 +2641,7 @@ fn row(
 
 /// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
 /// keep lying after the user edits their config.
-fn footer(theme: Theme, keymap: &Keymap, settings: bool) -> impl IntoElement {
+fn footer(theme: Theme, keymap: &Keymap, settings: bool, file_selected: bool) -> impl IntoElement {
     let hint = |action: Action, fallback: &str| {
         keymap
             .chord_for(action)
@@ -2657,6 +2661,17 @@ fn footer(theme: Theme, keymap: &Keymap, settings: bool) -> impl IntoElement {
                 "{} 选择 · {} 切换 · {} 返回",
                 hint(Action::MoveDown, "↓"),
                 hint(Action::Open, "⏎"),
+                hint(Action::Dismiss, "Esc"),
+            )
+        } else if file_selected {
+            // The secondary actions on a file exist but were invisible: nobody
+            // discovers ⌥⏎ or ⌘⇧C from a footer that never mentions them.
+            format!(
+                "{} 打开 · {} 显示 · {} 复制路径 · {} 明暗 · {} 隐藏",
+                hint(Action::Open, "⏎"),
+                hint(Action::Reveal, "⌥⏎"),
+                hint(Action::CopyPath, "⌘⇧C"),
+                hint(Action::ToggleAppearance, "Tab"),
                 hint(Action::Dismiss, "Esc"),
             )
         } else {

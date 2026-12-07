@@ -1,14 +1,24 @@
-# Flint · 燧
+<p align="center">
+  <img src="packaging/icons/icon-dark-256.png" width="104" alt="Flint">
+</p>
 
-一划即燃的跨平台启动器。macOS + Windows，Rust 内核，能力靠插件扩展。
+<h1 align="center">Flint · 燧</h1>
+
+<p align="center">
+  一划即燃的跨平台启动器 · macOS + Windows · Rust 内核 · 能力靠插件扩展
+</p>
 
 按下热键，面板出现；输入即搜索，回车即打开。没有 Dock 图标，没有启动动画，没有"正在加载"。
+
+<p align="center">
+  <img src="docs/images/panel.png" width="720" alt="Flint 面板">
+</p>
 
 > 技术方案见 [docs/Flint-项目技术方案.md](docs/Flint-项目技术方案.md)
 
 ## 功能
 
-### 搜索
+### <img src="packaging/icons/ui-light/search-96.png" width="20" align="center"> 搜索
 
 - **全盘索引**：字符串池 + 定长记录表，每条约 54 字节；建库一次，之后查询全在内存里完成。
 - **两条查询路径**：1–2 个 ASCII 字符走前缀索引（二分查找），其余走 SIMD 子串预筛 + 模糊打分。p95 0.28 ms，远在单帧之内。
@@ -16,7 +26,7 @@
 - **关键词作用域**：`f chrome` 只在「文件与应用」插件里搜。关键词后必须有空格。
 - **多来源合并**：多个插件的结果按分数合并；来源超过一个时自动加分组标题。
 
-### 面板
+### <img src="packaging/icons/ui-light/window-96.png" width="20" align="center"> 面板
 
 - 无边框浮层，失焦即隐藏，`Esc` 分层退出（详情 → 查询 → 窗口）。
 - **输入光标**：闪烁，且始终占位——出现/消失不会把文字推来推去。
@@ -27,15 +37,15 @@
 - 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作。
 - 应用显示真实图标：直接解析 `.icns` / 可执行文件，不走系统图标服务。
 
-### 唤出
+### <img src="packaging/icons/ui-light/keyboard-96.png" width="20" align="center"> 唤出
 
 - **全局热键**：macOS `⌘⇧Space`，Windows `Ctrl+Shift+Space`。被别的软件占用时自动回退到备选组合，并在日志里写明实际生效的键。
 - **双击 `Shift` 呼出**（Windows）：不占任何快捷键。
 - **单实例**：重复启动不会开第二个窗口，而是把已有窗口叫出来。
-- **托盘图标**：菜单栏常驻「燧」，右键菜单可显示窗口或退出。热键被别的软件抢走时，至少还有地方能点。
+- **托盘图标**：菜单栏常驻火焰标志，右键菜单可显示窗口、打开插件管理或退出。热键被别的软件抢走时，至少还有地方能点。
 - 两个平台都用原生显示/隐藏，不最小化、不进 Dock / 任务栏。
 
-### 插件
+### <img src="packaging/icons/ui-light/plugin-96.png" width="20" align="center"> 插件
 
 - **sidecar 进程**：插件是独立进程，JSON-RPC over stdio（4 字节大端长度前缀），单次调用 400 ms 超时。**任何语言都能写**。
 - **热插拔**：插件目录轮询（2 秒）。拖进去就加载，删掉就卸载，不重启。
@@ -45,7 +55,7 @@
 
 完整接口说明见 [docs/插件开发.md](docs/插件开发.md)。
 
-### 插件窗口
+### <img src="packaging/icons/ui-light/window-96.png" width="20" align="center"> 插件窗口
 
 插件不能画像素，只能返回结构化内容（文本 / 列表 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
 
@@ -54,7 +64,7 @@
 - **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走。
 - 输入事件 80 ms 防抖后发给插件，传**全量文本**；插件慢或超时不闪屏，保留上一次结果。
 
-### 插件能做事了
+### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 插件能做事了
 
 插件不能直接动系统，只能请求宿主，由宿主检查后执行：
 
@@ -69,7 +79,7 @@
 - 高风险能力（删除、执行命令）每次都要用户确认；确认界面还没做，所以目前一律拒绝。
 - 当前可用：`storage.kv`（插件私有键值存储，有大小上限）、`ui.window`。
 
-### 高危操作框架
+### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
 
 设计文档里那条红线已经落成代码：**插件只能提案，宿主负责执行**。
 
@@ -93,7 +103,7 @@ flint undo undo-1796348705       # 撤销
 
 能力名用点号（`fs.read`、`process.set_priority`），因为它是给人看的——插件清单、审计日志、权限弹窗里都是它。
 
-### 配置
+### <img src="packaging/icons/ui-light/config-96.png" width="20" align="center"> 配置
 
 - **设置页可搜索**：输入「设置」或 settings，回车打开。
 - **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
@@ -224,6 +234,23 @@ capabilities = ["ui.window", "storage.kv"]
 | 界面左上角 | `mark-{dark,light}-256.png` | 跟随主题切换，编译进二进制 |
 
 明暗两套不是备选，是**必须**：浅色版把渐变压深，深色版带暖光晕。把浅色版放到深色底上，是品牌手册明确列为错误的做法。
+
+### 界面图标
+
+49 枚 24x24 线条图标，明暗各一套，覆盖功能入口、文件对象与常见文件格式。矢量源在 [packaging/brand/](packaging/brand/)，生成物在 [packaging/icons/ui-dark/](packaging/icons/ui-dark) 与 [ui-light/](packaging/icons/ui-light)。
+
+落在这些地方：
+
+| 位置 | 用到的图标 |
+| --- | --- |
+| 结果行 | 按扩展名取 doc / txt / pdf / sheet / slides / image / video / audio / archive / code / config / font / link / db / package / executable；文件夹取 folder |
+| 应用包 | **保留系统图标** —— 真实的 .app 图标比任何通用图形都好看 |
+| 设置页 | power、sun / moon、layers、window |
+| 页面标签 | search、window |
+| 通知 | check、warning、error、info |
+| 权限提示 | shield |
+
+插件通过 Icon::Symbol 指名要哪一枚，名字就是文件名（plugin、settings、config……）。全部编译进二进制：少一张图是编译错误，而不是界面上的空洞。
 
 ### 一个教训
 
