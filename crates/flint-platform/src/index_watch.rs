@@ -78,6 +78,13 @@ impl IndexWatcher {
             replay_journal(&self.index, &self.roots, data_dir);
         }
 
+        // macOS has the same gap and the same answer: ask the system log what
+        // changed instead of walking the disk again.
+        #[cfg(target_os = "macos")]
+        if let Some(data_dir) = save_path.parent() {
+            replay_events(&self.index, &self.roots, data_dir);
+        }
+
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -270,6 +277,45 @@ pub fn replay_journal(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_di
     }
 
     applied
+}
+
+/// Replay what changed while the launcher was closed (macOS only).
+///
+/// The macOS counterpart of [`replay_journal`]: same contract, same
+/// idempotent `apply_batch`, same "log it and carry on" failure policy.
+#[cfg(target_os = "macos")]
+pub fn replay_events(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_dir: &Path) -> usize {
+    let state_path = crate::fsevents::state_path(data_dir);
+    let previous = crate::fsevents::load_state(&state_path);
+
+    match crate::fsevents::read_changes(roots, previous) {
+        Ok((paths, state)) => {
+            let applied = if paths.is_empty() {
+                0
+            } else {
+                apply_batch(index, &paths)
+            };
+            if applied > 0 {
+                tracing::info!(
+                    target: "flint",
+                    changed = applied,
+                    "replayed changes from the FSEvents log"
+                );
+            }
+            if let Err(error) = crate::fsevents::save_state(&state_path, &state) {
+                tracing::warn!(target: "flint", %error, "could not save the FSEvents position");
+            }
+            applied
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "flint",
+                %error,
+                "could not read the FSEvents log; relying on the scan"
+            );
+            0
+        }
+    }
 }
 
 #[cfg(test)]

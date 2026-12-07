@@ -5,6 +5,7 @@
 //! API directly, and this crate never knows about UI.
 
 pub mod autostart;
+pub mod fsevents;
 pub mod index_watch;
 pub mod instance;
 pub mod usn;
