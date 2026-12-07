@@ -2759,6 +2759,18 @@ pub fn run(
                                         );
                                     });
                                 }
+                                crate::tray::TrayAction::ShowPlugins => {
+                                    let _ = window_handle.update(cx, |view, window, cx| {
+                                        view.pending_show = true;
+                                        view.suppress_hide_until = Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_millis(400),
+                                        );
+                                        view.open_page(crate::page::PageBody::Plugins);
+                                        view.sync_window_size(window);
+                                        cx.notify();
+                                    });
+                                }
                                 crate::tray::TrayAction::Quit => tray_quit = true,
                             }
                         }

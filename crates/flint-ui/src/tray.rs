@@ -16,6 +16,8 @@ use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    /// Show the launcher on the plugin manager page.
+    ShowPlugins,
     Quit,
 }
 
@@ -24,6 +26,7 @@ pub struct Tray {
     /// the application does.
     _icon: TrayIcon,
     show_id: MenuId,
+    plugins_id: MenuId,
     quit_id: MenuId,
 }
 
@@ -33,10 +36,12 @@ impl Tray {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let menu = Menu::new();
         let show = MenuItem::new("显示 Flint", true, None);
+        let plugins = MenuItem::new("插件…", true, None);
         let quit = MenuItem::new("退出", true, None);
         // `menu::Error` and `tray_icon::Error` are separate types; boxing keeps
         // the caller from having to care which half failed.
         menu.append(&show)?;
+        menu.append(&plugins)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
@@ -51,6 +56,7 @@ impl Tray {
         Ok(Self {
             _icon: icon,
             show_id: show.id().clone(),
+            plugins_id: plugins.id().clone(),
             quit_id: quit.id().clone(),
         })
     }
@@ -60,6 +66,9 @@ impl Tray {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.show_id {
                 return Some(TrayAction::Show);
+            }
+            if event.id == self.plugins_id {
+                return Some(TrayAction::ShowPlugins);
             }
             if event.id == self.quit_id {
                 return Some(TrayAction::Quit);
