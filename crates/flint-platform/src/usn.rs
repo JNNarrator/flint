@@ -71,8 +71,10 @@ pub fn parse_records(buffer: &[u8], volume_root: &Path) -> Vec<PathBuf> {
         let name_end = name_start + name_length;
         if name_length > 0 && name_end <= offset + record_length {
             let units: Vec<u16> = buffer[name_start..name_end]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .collect();
             let name = String::from_utf16_lossy(&units);
             if !name.is_empty() {
