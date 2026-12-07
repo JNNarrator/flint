@@ -492,6 +492,107 @@ impl LauncherView {
     }
 }
 
+impl gpui::EntityInputHandler for LauncherView {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // The launcher has no selection model: the whole field is the text, and
+        // the caret is always at the end.
+        Some(self.state.display_text())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        let length = self.state.display_text().encode_utf16().count();
+        Some(gpui::UTF16Selection {
+            range: length..length,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        if self.state.marked.is_empty() {
+            return None;
+        }
+        let committed = self.state.display_text().encode_utf16().count()
+            - self.state.marked.encode_utf16().count();
+        Some(committed..committed + self.state.marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.state.marked.clear();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A committed string, possibly replacing a composition. Appending is
+        // right for both cases because the composition was never in the input.
+        self.state.commit_text(text);
+        if self.state.page_owns_input() {
+            self.queue_page_event();
+        }
+        self.refresh_idle();
+        self.sync_window_size(window);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _selected: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Composition in progress: shown, not committed.
+        self.state.marked = new_text.to_string();
+        self.sync_window_size(window);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _element_bounds: Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<gpui::Pixels>> {
+        // Where the input method puts its candidate window. Without this the
+        // system has no idea where our hand-drawn field is and drops the
+        // candidates in the window's bottom-left corner.
+        Some(Bounds::new(
+            point(px(INPUT_PADDING_X), px(0.0)),
+            size(px(PANEL_WIDTH - INPUT_PADDING_X * 2.0), px(INPUT_HEIGHT)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Focusable for LauncherView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -505,6 +606,19 @@ impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.state.theme();
         self.sync_window_size(window);
+
+        // Tell the platform where our text field is. Text arrives through this
+        // handler, and so does the input method: it uses `bounds_for_range` to
+        // place the candidate window, which otherwise lands in a corner.
+        let input_bounds = Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(PANEL_WIDTH), px(INPUT_HEIGHT)),
+        );
+        window.handle_input(
+            &self.focus_handle,
+            gpui::ElementInputHandler::new(input_bounds, cx.entity()),
+            cx,
+        );
 
         // The search row is now the topmost element of the panel - there is no
         // titlebar above it any more - so it carries the visual weight: more
@@ -530,7 +644,9 @@ impl Render for LauncherView {
                 .flex_shrink_0(),
             )
             .child({
-                let search = self.state.search_text().to_string();
+                // Committed text plus any input-method composition, so the
+                // user sees the pinyin they are still choosing from.
+                let search = self.state.display_text();
                 let empty = search.is_empty();
                 let on_home = self.state.is_home();
                 // The caret always occupies its 2px of layout and only its
@@ -2540,36 +2656,10 @@ impl LauncherView {
             Some(Action::Reveal) => self.activate_selected(ActionKind::Reveal, cx),
             Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),
             None => {
-                // Control keys can still carry a `key_char` (`Tab` arrives as
-                // "\t", `Escape` as "\u{1b}"). Only printable characters are
-                // text; anything else would be typed into the query.
-                let typed: Vec<char> = keystroke
-                    .key_char
-                    .as_deref()
-                    .unwrap_or_default()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                if !typed.is_empty() {
-                    if self.state.page_owns_input() {
-                        // A plugin page owns its input: the search query must
-                        // stay exactly as the user left it.
-                        let page = self.state.pages.active_mut();
-                        for c in typed {
-                            page.state.input.push(c);
-                        }
-                        // Text is on screen immediately; the plugin is asked
-                        // after the debounce window.
-                        self.queue_page_event();
-                        cx.notify();
-                        return;
-                    }
-                    for c in typed {
-                        self.state.push_char(c);
-                    }
-                    self.run_query(cx);
-                    return;
-                }
+                // Text does not arrive here any more: it comes through the
+                // input handler (see `EntityInputHandler`), which is also what
+                // gives the input method somewhere to put its candidates. A
+                // keystroke that is neither bound nor text is simply ignored.
                 tracing::debug!(
                     target: "flint",
                     key = %keystroke.key,

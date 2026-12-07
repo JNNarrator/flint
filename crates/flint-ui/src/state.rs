@@ -34,6 +34,11 @@ pub struct LauncherState {
     pub detail: Option<Detail>,
     /// Selected row in the window switcher, when it is open.
     pub switcher: Option<usize>,
+    /// Text the input method is still composing.
+    ///
+    /// Shown after the committed text and never fed to the search: while the
+    /// user is typing pinyin, "shezhi" must not filter the results.
+    pub marked: String,
     /// A plugin is asking permission to do something dangerous.
     ///
     /// While this is set the launcher is a modal: arrows and text go nowhere,
@@ -67,6 +72,7 @@ impl Default for LauncherState {
             detail: None,
             switcher: None,
             notice: None,
+            marked: String::new(),
             prompt: None,
             pages: crate::page::PageStack::default(),
         }
@@ -143,6 +149,31 @@ impl LauncherState {
     /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
+    /// What the input row shows: committed text plus the composition.
+    pub fn display_text(&self) -> String {
+        if self.page_owns_input() {
+            let mut text = self.pages.active().state.input.clone();
+            text.push_str(&self.marked);
+            text
+        } else {
+            let mut text = self.search_text().to_string();
+            text.push_str(&self.marked);
+            text
+        }
+    }
+
+    /// Commit text from the input method.
+    pub fn commit_text(&mut self, text: &str) {
+        self.marked.clear();
+        for character in text.chars() {
+            if self.page_owns_input() {
+                self.pages.active_mut().state.input.push(character);
+            } else {
+                self.push_char(character);
+            }
+        }
+    }
+
     pub fn prompt_open(&self) -> bool {
         self.prompt.is_some()
     }
