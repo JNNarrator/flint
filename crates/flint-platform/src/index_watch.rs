@@ -337,8 +337,9 @@ pub fn replay_events(index: &Arc<RwLock<SlabIndex>>, roots: &[PathBuf], data_dir
 /// the panel still opens immediately - and swap the result in.
 ///
 /// This runs at most once per installation: the replay writes a position on
-/// that same first launch, so the next start takes the fast path.
-#[cfg(target_os = "macos")]
+/// that same first launch, so the next start takes the fast path. It is also
+/// what a first launch with no index at all uses - a launcher that tells the
+/// user to run a CLI command first is not a launcher.
 pub fn rescan_in_background(
     index: Arc<RwLock<SlabIndex>>,
     roots: Vec<crate::Root>,

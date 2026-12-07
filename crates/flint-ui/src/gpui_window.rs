@@ -2707,6 +2707,7 @@ pub(crate) fn color(packed: u32) -> gpui::Rgba {
 pub fn run(
     index: Arc<std::sync::RwLock<SlabIndex>>,
     config: flint_config::Config,
+    needs_build: bool,
 ) -> anyhow::Result<()> {
     let (keymap, problems) = config.keymap();
     let initial = InitialSettings {
@@ -2797,6 +2798,24 @@ pub fn run(
                 .into_iter()
                 .map(|root| root.path.canonicalize().unwrap_or(root.path))
                 .collect();
+
+            // First launch with no index: build it now, in the background, and
+            // let the panel open immediately. Doing it on the main thread would
+            // freeze a window that does not exist yet - the user sees nothing
+            // for however long a full disk takes.
+            if needs_build {
+                tracing::info!(target: "flint", "no index yet; building one in the background");
+                let scan_roots: Vec<flint_platform::Root> = roots
+                    .iter()
+                    .map(|path| flint_platform::Root::new(path.clone(), usize::MAX))
+                    .collect();
+                flint_platform::index_watch::rescan_in_background(
+                    index.clone(),
+                    scan_roots,
+                    flint_platform::index_path(),
+                );
+            }
+
             flint_platform::index_watch::IndexWatcher::new(index.clone(), roots)
                 .start(flint_platform::index_path())
         };

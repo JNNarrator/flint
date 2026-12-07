@@ -222,6 +222,27 @@ fn load_index() -> Result<Arc<std::sync::RwLock<SlabIndex>>> {
     Ok(Arc::new(std::sync::RwLock::new(index)))
 }
 
+/// Load the index for the GUI, which must start even when there is none.
+///
+/// A command line tool may refuse and tell you to run something else. A
+/// launcher cannot: the user double-clicked an icon, and the only thing they
+/// would see is nothing at all. An empty index plus a background build turns
+/// "silently dead" into "ready in a few seconds".
+fn load_index_for_gui() -> (Arc<std::sync::RwLock<SlabIndex>>, bool) {
+    let path = platform::index_path();
+    match SlabIndex::load(&path) {
+        Ok(mut index) => {
+            index.finalize();
+            (Arc::new(std::sync::RwLock::new(index)), false)
+        }
+        Err(_) => {
+            let mut empty = SlabIndex::new();
+            empty.finalize();
+            (Arc::new(std::sync::RwLock::new(empty)), true)
+        }
+    }
+}
+
 /// Build the host: the built-in file provider plus whatever is installed.
 ///
 /// The built-in goes through the same registry as sidecar plugins, so there is
@@ -613,7 +634,8 @@ fn cmd_gui() -> Result<()> {
         let _ = config.save(&config_path);
         eprintln!("wrote default config to {}", config_path.display());
     }
-    flint_ui::run(load_index()?, config)
+    let (index, needs_build) = load_index_for_gui();
+    flint_ui::run(index, config, needs_build)
 }
 
 fn truncate(value: &str, max: usize) -> String {
