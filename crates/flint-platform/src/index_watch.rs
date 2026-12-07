@@ -82,7 +82,20 @@ impl IndexWatcher {
         // changed instead of walking the disk again.
         #[cfg(target_os = "macos")]
         if let Some(data_dir) = save_path.parent() {
+            let known = crate::fsevents::load_state(&crate::fsevents::state_path(data_dir));
             replay_events(&self.index, &self.roots, data_dir);
+
+            // No position before this start means the gap between building the
+            // index and opening the app is unknown. Walk the disk once, off the
+            // main thread, instead of trusting an index of unknown age.
+            if known.is_none() {
+                let roots: Vec<crate::Root> = self
+                    .roots
+                    .iter()
+                    .map(|path| crate::Root::new(path.clone(), usize::MAX))
+                    .collect();
+                rescan_in_background(self.index.clone(), roots, save_path.clone());
+            }
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
@@ -425,4 +438,39 @@ mod tests {
         drop(handle);
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+/// The first launch after `flint index` has no FSEvents position to replay
+/// from, so the gap between building the index and opening the app is
+/// unknowable. Rather than guess, walk the disk once - in the background, so
+/// the panel still opens immediately - and swap the result in.
+///
+/// This runs at most once per installation: the replay writes a position on
+/// that same first launch, so the next start takes the fast path.
+#[cfg(target_os = "macos")]
+pub fn rescan_in_background(
+    index: Arc<RwLock<SlabIndex>>,
+    roots: Vec<crate::Root>,
+    save_path: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let mut fresh = SlabIndex::new();
+        let stats = crate::scan_into(&mut fresh, &roots, usize::MAX);
+        fresh.finalize();
+
+        if let Ok(mut current) = index.write() {
+            *current = fresh;
+        }
+        if let Ok(guard) = index.read()
+            && let Err(error) = guard.save(&save_path)
+        {
+            tracing::warn!(target: "flint", %error, "could not save the rescanned index");
+        }
+
+        tracing::info!(
+            target: "flint",
+            entries = stats.entries,
+            "rescanned the disk on first launch"
+        );
+    });
 }
