@@ -7,6 +7,7 @@
 pub mod autostart;
 pub mod index_watch;
 pub mod instance;
+pub mod usn;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
