@@ -257,13 +257,15 @@ fn handle_window_event(
 
     // "trash <path>" asks for a high-risk capability: the host must show the
     // user a prompt before anything moves.
-    if let Some(target) = text.trim().strip_prefix("trash ") {
+    if let Some(rest) = text.trim().strip_prefix("trash ") {
+        // One argument may name several paths, separated by spaces.
+        let paths: Vec<&str> = rest.split_whitespace().collect();
         let reply = ask_host(
             reader,
             writer,
             &json!({
                 "capability": "fs.trash",
-                "args": { "paths": [target.trim()] }
+                "args": { "paths": paths }
             }),
         )?;
         let view = match reply.get("error") {

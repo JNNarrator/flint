@@ -42,6 +42,17 @@ pub struct Dispatcher {
 impl Dispatcher {
     /// Answer one `host` request from a plugin.
     pub fn dispatch(&self, plugin: &str, capability: &str, args: &Value) -> Result<Value, String> {
+        self.dispatch_named(plugin, plugin, capability, args)
+    }
+
+    /// Same as [`dispatch`](Self::dispatch) with the name the user should see.
+    pub fn dispatch_named(
+        &self,
+        plugin: &str,
+        plugin_name: &str,
+        capability: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
         // 1. Parse. An unknown capability is a refusal, not a crash and not a
         //    passthrough.
         let Ok(parsed) = Capability::from_str(capability) else {
@@ -80,7 +91,7 @@ impl Dispatcher {
             // A high-risk capability is not refused outright any more: it asks.
             // Everything else is a hard no.
             if matches!(denial, crate::gate::Denial::NeedsConfirmation { .. }) {
-                self.ask(plugin, parsed, args, &denial.to_string())?;
+                self.ask(plugin, plugin_name, parsed, args, &denial.to_string())?;
             } else {
                 self.audit
                     .lock()
@@ -178,6 +189,7 @@ impl Dispatcher {
     fn ask(
         &self,
         plugin: &str,
+        plugin_name: &str,
         capability: Capability,
         args: &Value,
         reason: &str,
@@ -194,11 +206,14 @@ impl Dispatcher {
         };
 
         let (reply, answer) = std::sync::mpsc::channel();
+        let (headline, details) = describe(capability, args);
         confirmer(crate::confirm::ConfirmationRequest {
             plugin: plugin.to_string(),
-            plugin_name: plugin.to_string(),
+            plugin_name: plugin_name.to_string(),
             capability,
-            detail: summarise(args),
+            risk: capability.risk(),
+            headline,
+            details,
             reply,
         });
 
@@ -438,6 +453,67 @@ impl Dispatcher {
             other => Err(format!("unknown storage operation {other:?}")),
         }
     }
+}
+
+/// Turn a capability and its arguments into a sentence and a list.
+///
+/// The user is deciding whether to let something happen to their files. That
+/// decision needs the objects, not the JSON: "移入隔离区：/Users/me/a.txt" is
+/// answerable, `{"paths":["/Users/me/a.txt"]}` is a puzzle.
+fn describe(capability: Capability, args: &Value) -> (String, Vec<String>) {
+    match capability {
+        Capability::FsTrash => {
+            let paths = string_list(args, "paths");
+            let headline = if paths.len() == 1 {
+                "把这个文件移入隔离区".to_string()
+            } else {
+                format!("把这 {} 个文件移入隔离区", paths.len())
+            };
+            (headline, paths)
+        }
+        Capability::AppUninstall => {
+            let bundle = args
+                .get("bundle")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = std::path::Path::new(bundle)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| bundle.to_string());
+            (
+                format!("卸载 {name}"),
+                vec![
+                    bundle.to_string(),
+                    "~/Library 下的偏好、缓存与容器不会清理".to_string(),
+                ],
+            )
+        }
+        Capability::ShellExec => {
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            ("执行一条命令".to_string(), vec![command.to_string()])
+        }
+        _ => (
+            format!("执行 {}", capability.as_str()),
+            vec![summarise(args)],
+        ),
+    }
+}
+
+/// Pull a list of strings out of `args[key]`.
+fn string_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A short, log-safe description of the arguments.
@@ -870,6 +946,35 @@ mod tests {
             d.dispatch("dev.demo", "process.kill", &Value::Null)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_prompt_describes_the_objects_not_the_payload() {
+        let (headline, details) = describe(
+            Capability::FsTrash,
+            &serde_json::json!({ "paths": ["/a/one.txt", "/a/two.txt"] }),
+        );
+        assert_eq!(headline, "把这 2 个文件移入隔离区");
+        assert_eq!(details, vec!["/a/one.txt", "/a/two.txt"]);
+    }
+
+    #[test]
+    fn one_file_reads_in_the_singular() {
+        let (headline, _) = describe(
+            Capability::FsTrash,
+            &serde_json::json!({ "paths": ["/a/one.txt"] }),
+        );
+        assert_eq!(headline, "把这个文件移入隔离区");
+    }
+
+    #[test]
+    fn uninstall_names_the_app_and_says_what_it_leaves() {
+        let (headline, details) = describe(
+            Capability::AppUninstall,
+            &serde_json::json!({ "bundle": "/Applications/Foo.app" }),
+        );
+        assert_eq!(headline, "卸载 Foo");
+        assert!(details.iter().any(|line| line.contains("~/Library")));
     }
 
     #[test]

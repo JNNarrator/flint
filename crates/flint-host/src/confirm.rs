@@ -14,7 +14,7 @@
 
 use std::sync::mpsc::Sender;
 
-use flint_protocol::Capability;
+use flint_protocol::{Capability, Risk};
 
 /// How long a plugin waits for the user to decide.
 ///
@@ -23,16 +23,29 @@ use flint_protocol::Capability;
 pub const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One prompt to show.
+///
+/// The host fills in what it knows - the capability, its risk, the concrete
+/// objects involved - so the UI can render a sentence instead of dumping the
+/// plugin's arguments as JSON. A user deciding whether to allow a deletion
+/// should be reading a list of paths, not parsing a payload.
 #[derive(Debug, Clone)]
 pub struct ConfirmationRequest {
     pub plugin: String,
     /// Human-readable name, when the host knows it.
     pub plugin_name: String,
     pub capability: Capability,
-    /// What the plugin wants to do, in the plugin's own words where possible.
-    pub detail: String,
+    pub risk: Risk,
+    /// One line: what is about to happen, in the user's terms.
+    pub headline: String,
+    /// The specifics: paths, process names, application names.
+    pub details: Vec<String>,
     /// The user's answer. `true` runs the capability.
     pub reply: Sender<bool>,
+}
+
+impl ConfirmationRequest {
+    /// How many detail lines to show before collapsing the rest into a count.
+    pub const MAX_DETAILS: usize = 6;
 }
 
 /// Installed by the UI.

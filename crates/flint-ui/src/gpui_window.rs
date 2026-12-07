@@ -43,7 +43,9 @@ const SECTION_HEADER_HEIGHT: f32 = 30.0;
 /// One line of feedback under the window strip.
 const NOTICE_HEIGHT: f32 = 26.0;
 /// The permission prompt: header, capability, detail, footer.
-const PROMPT_HEIGHT: f32 = 210.0;
+const PROMPT_BASE_HEIGHT: f32 = 210.0;
+/// One detail line in a permission prompt.
+const PROMPT_LINE_HEIGHT: f32 = 16.0;
 /// A plugin row: name, version, state, permissions.
 const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 /// How long a notice stays before the controller loop clears it.
@@ -414,7 +416,13 @@ impl LauncherView {
     fn panel_height(&self) -> f32 {
         // A permission prompt replaces everything and has its own size.
         if self.state.prompt_open() {
-            return PROMPT_HEIGHT;
+            let shown = self.state.prompt.as_ref().map_or(0, |prompt| {
+                prompt
+                    .details
+                    .len()
+                    .min(flint_host::ConfirmationRequest::MAX_DETAILS)
+            });
+            return PROMPT_BASE_HEIGHT + shown as f32 * PROMPT_LINE_HEIGHT;
         }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
@@ -676,9 +684,51 @@ impl Render for LauncherView {
         // A permission prompt covers everything: nothing behind it can be
         // answered while a plugin is waiting on a yes or a no.
         if let Some(prompt) = &self.state.prompt {
-            let plugin = prompt.plugin.clone();
+            let plugin = prompt.plugin_name.clone();
             let capability = prompt.capability.as_str().to_string();
-            let detail = prompt.detail.clone();
+            let risk = match prompt.risk {
+                flint_protocol::Risk::Low => "低风险",
+                flint_protocol::Risk::Medium => "中风险",
+                flint_protocol::Risk::High => "高风险",
+                flint_protocol::Risk::Critical => "极高风险",
+            };
+            let headline = prompt.headline.clone();
+            let details = prompt.details.clone();
+            let shown = details
+                .len()
+                .min(flint_host::ConfirmationRequest::MAX_DETAILS);
+
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .px(px(INPUT_PADDING_X))
+                .py(px(14.0));
+            body = body.child(
+                div()
+                    .text_size(px(15.0))
+                    .text_color(color(theme.item_text))
+                    .child(SharedString::from(headline)),
+            );
+            for line in details.iter().take(shown) {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_subtitle))
+                        .child(SharedString::from(line.clone())),
+                );
+            }
+            if details.len() > shown {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from(format!(
+                            "还有 {} 项",
+                            details.len() - shown
+                        ))),
+                );
+            }
 
             return div()
                 .id("prompt")
@@ -691,7 +741,7 @@ impl Render for LauncherView {
                 .flex()
                 .flex_col()
                 .w(px(PANEL_WIDTH))
-                .h(px(PROMPT_HEIGHT))
+                .h(px(PROMPT_BASE_HEIGHT + shown as f32 * PROMPT_LINE_HEIGHT))
                 .bg(color(theme.panel))
                 .rounded(px(14.0))
                 .border_1()
@@ -722,23 +772,24 @@ impl Render for LauncherView {
                 .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap_2()
                         .px(px(INPUT_PADDING_X))
-                        .py(px(14.0))
+                        .pt(px(10.0))
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .text_color(color(theme.item_text))
+                                .text_size(px(11.0))
+                                .text_color(color(theme.accent))
                                 .child(SharedString::from(capability)),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .text_color(color(theme.item_subtitle))
-                                .child(SharedString::from(detail)),
+                                .text_size(px(10.5))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from(risk)),
                         ),
                 )
+                .child(body)
                 .child(prompt_footer(theme, &self.keymap))
                 .into_any_element();
         }

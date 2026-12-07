@@ -156,6 +156,16 @@ impl Host {
         // The plugin's identity is captured here, not read from the request.
         // A plugin that could name itself could claim another's capabilities.
         let plugin = plugin.to_string();
+        // The name shown to the user is the manifest's, not the id: a prompt
+        // that says "dev.flint.example wants to delete your files" makes the
+        // user work to answer it.
+        let display_name = self
+            .plugins
+            .list()
+            .iter()
+            .find(|info| info.id == plugin)
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| plugin.clone());
         std::sync::Arc::new(move |method: &str, params: &serde_json::Value| {
             if method != "host" {
                 return Err(format!("unknown host method {method:?}"));
@@ -168,7 +178,7 @@ impl Host {
                 .get("args")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            dispatcher.dispatch(&plugin, capability, &args)
+            dispatcher.dispatch_named(&plugin, &display_name, capability, &args)
         })
     }
 
