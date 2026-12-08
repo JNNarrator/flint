@@ -51,12 +51,29 @@ jobs:
       - name: Package
         run: ./scripts/package-macos.sh "${{ steps.version.outputs.value }}" target/release dist
 
+      # The example plugin ships with the app so the registry has something
+      # real in it. Universal, like the app: one file serves both Macs.
+      - name: Pack the example plugin
+        run: |
+          cargo build --release -p flint-plugin-example --target aarch64-apple-darwin
+          cargo build --release -p flint-plugin-example --target x86_64-apple-darwin
+          mkdir -p dist/plugin
+          cp crates/flint-plugin-example/plugin.toml dist/plugin/
+          lipo -create -output dist/plugin/flint-plugin-example \
+            target/aarch64-apple-darwin/release/flint-plugin-example \
+            target/x86_64-apple-darwin/release/flint-plugin-example
+          chmod +x dist/plugin/flint-plugin-example
+          ./target/release/flint plugin pack dist/plugin \
+            --out dist/example-${{ steps.version.outputs.value }}-macos-universal.flintplugin
+          echo "::notice::registry entry needs release = v${{ steps.version.outputs.value }} and sha256 = $(shasum -a 256 dist/example-*.flintplugin | cut -d' ' -f1)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: flint-macos-universal
           path: |
             dist/Flint-*.dmg
             dist/Flint.app
+            dist/*.flintplugin
 
   windows:
     runs-on: windows-latest
@@ -104,7 +121,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' \) \
+          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' -o -name '*.flintplugin' \) \
             -exec cp {} release/ \;
           ls -la release
 
