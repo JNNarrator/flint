@@ -73,6 +73,14 @@ pub struct Entry {
     /// Repository the releases live in.
     pub repo: String,
     pub version: String,
+    /// The release tag the assets hang off, when it differs from `v<version>`.
+    ///
+    /// Needed when one release carries several plugins (a monorepo, or this
+    /// repository's own example): the plugin's version and the release tag are
+    /// then independent numbers, and deriving one from the other would point at
+    /// a tag that does not exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
     /// The exact commit that was reviewed.
     pub commit: String,
     pub protocol: u32,
@@ -146,12 +154,19 @@ impl Entry {
         Ok(())
     }
 
+    /// The release tag the assets hang off.
+    pub fn tag(&self) -> String {
+        self.release
+            .clone()
+            .unwrap_or_else(|| format!("v{}", self.version))
+    }
+
     /// Where a given platform's asset is downloaded from.
     pub fn download_url(&self, asset: &Asset) -> String {
         format!(
-            "{}/releases/download/v{}/{}",
+            "{}/releases/download/{}/{}",
             self.repo.trim_end_matches('/'),
-            self.version,
+            self.tag(),
             asset.file
         )
     }
@@ -285,6 +300,7 @@ mod tests {
             summary: "does a thing".to_string(),
             repo: "https://github.com/you/plugin".to_string(),
             version: "0.1.0".to_string(),
+            release: None,
             commit: "9f2c1a3".to_string(),
             protocol: PROTOCOL,
             license: "MIT".to_string(),

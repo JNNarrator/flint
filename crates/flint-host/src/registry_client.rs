@@ -170,6 +170,7 @@ mod tests {
             summary: "does a thing".to_string(),
             repo: repo.to_string(),
             version: "0.1.0".to_string(),
+            release: None,
             commit: "9f2c1a3".to_string(),
             protocol: PROTOCOL,
             license: "MIT".to_string(),
