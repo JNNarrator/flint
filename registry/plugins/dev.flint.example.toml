@@ -5,7 +5,7 @@ summary = "演示插件能做什么：一条示例查询、一个窗口、一个
 repo = "https://github.com/JNNarrator/flint"
 version = "0.1.0"
 # 插件版本和发版 tag 是两件事：这个产物挂在应用自己的 release 上。
-release = "v1.3.0"
+release = "v1.3.1"
 commit = "4a7140b"
 protocol = 1
 license = "MIT"
@@ -16,10 +16,10 @@ capabilities = ["ui.window", "storage.kv", "fs.trash", "shell.exec"]
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]
 platform = "macos-aarch64"
-file = "example-1.3.0-macos-universal.flintplugin"
-sha256 = "7ecc87e41e26ac4190a1cfb920dc96a1b6a977ef7e05e0bbdbe549439cb36e09"
+file = "example-1.3.1-macos-universal.flintplugin"
+sha256 = "f8b6fadf229f0ef501d4852d050d00325497a78648fc1ea7f7d59a86d8e5e7b0"
 
 [[assets]]
 platform = "macos-x86_64"
-file = "example-1.3.0-macos-universal.flintplugin"
-sha256 = "7ecc87e41e26ac4190a1cfb920dc96a1b6a977ef7e05e0bbdbe549439cb36e09"
+file = "example-1.3.1-macos-universal.flintplugin"
+sha256 = "f8b6fadf229f0ef501d4852d050d00325497a78648fc1ea7f7d59a86d8e5e7b0"
