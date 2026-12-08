@@ -71,6 +71,12 @@ enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Check GitHub for a newer release of Flint itself.
+    Update {
+        /// Download the installer and verify it, instead of only reporting.
+        #[arg(long)]
+        download: bool,
+    },
     /// Move paths into the quarantine, with a preview and an undo record.
     Trash {
         paths: Vec<PathBuf>,
@@ -186,6 +192,7 @@ fn main() -> Result<()> {
             max_entries,
         } => cmd_index(root, depth, max_entries),
         Command::Search { query, limit, json } => cmd_search(&query, limit, json),
+        Command::Update { download } => cmd_update(download),
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
         Command::Plugin { action } => cmd_plugin(action),
@@ -297,6 +304,94 @@ fn start_index_watch(
         .map(|root| root.path.canonicalize().unwrap_or(root.path))
         .collect();
     flint_platform::index_watch::IndexWatcher::new(index, roots).start(platform::index_path())
+}
+
+/// Report, and optionally download, a newer release.
+///
+/// Deliberately does not install: the bundle is ad-hoc signed, and an app
+/// that replaces itself has no way back if the write is interrupted.
+fn cmd_update(download: bool) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    println!("当前版本 {current}");
+
+    let release = flint_host::update::fetch_latest()?;
+    let outcome = flint_host::update::compare(current, &release)?;
+
+    let (_current, _latest, release) = match outcome {
+        flint_host::update::Outcome::UpToDate { .. } => {
+            println!("已是最新。");
+            return Ok(());
+        }
+        flint_host::update::Outcome::Available {
+            current,
+            latest,
+            release,
+        } => {
+            println!("有新版本：{current} → {latest}\n");
+            (current, latest, release)
+        }
+    };
+
+    if !release.body.trim().is_empty() {
+        // The release notes are the "why bother" - print them rather than
+        // making the user open a browser to find out.
+        for line in release.body.lines().take(30) {
+            println!("{line}");
+        }
+        println!();
+    }
+    println!("{}", release.html_url);
+
+    let platform = flint_platform::platform_key();
+    let Some(asset) = release.asset_for(platform) else {
+        println!("\n这个 release 没有适用于 {platform} 的安装包。");
+        return Ok(());
+    };
+
+    if !download {
+        println!("\n下载：{}", asset.browser_download_url);
+        println!("（加 --download 可以直接下到 ~/Downloads 并校验）");
+        return Ok(());
+    }
+
+    let target = flint_platform::downloads_dir().join(&asset.name);
+    println!("\n下载 {} …", asset.name);
+    flint_platform::fetch::to_file(&asset.browser_download_url, &target)?;
+
+    // Verify against the release checksums when they exist. Without them the
+    // only guarantee is HTTPS, which is worth saying out loud.
+    match release.checksums() {
+        Some(checksums) => {
+            let text = flint_platform::fetch::text(&checksums.browser_download_url)?;
+            let expected = text.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next()?;
+                let name = parts.next()?.trim_start_matches("*");
+                (name == asset.name).then(|| hash.to_lowercase())
+            });
+            match expected {
+                Some(expected) => {
+                    let bytes = std::fs::read(&target)?;
+                    let actual = flint_host::sha256::hex_digest(&bytes);
+                    if actual != expected {
+                        let _ = std::fs::remove_file(&target);
+                        anyhow::bail!("校验失败：期望 {expected}，实际 {actual}。文件已删除。");
+                    }
+                    println!("校验通过（sha256 {actual}）");
+                }
+                None => println!("SHA256SUMS 里没有 {}，跳过校验", asset.name),
+            }
+        }
+        None => println!("这个 release 没有 SHA256SUMS，只能依赖 HTTPS 传输安全"),
+    }
+
+    println!("已保存到 {}", target.display());
+    if cfg!(target_os = "macos") {
+        println!("打开 dmg，把 Flint 拖进「应用程序」即可完成升级。");
+    } else {
+        println!("运行安装程序即可完成升级。");
+    }
+    Ok(())
 }
 
 fn cmd_search(query: &str, limit: usize, json: bool) -> Result<()> {

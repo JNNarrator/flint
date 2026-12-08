@@ -125,6 +125,14 @@ jobs:
             -exec cp {} release/ \;
           ls -la release
 
+      # Checksums for everything in the release, so the launcher can verify
+      # what it downloads instead of trusting HTTPS alone.
+      - name: Checksums
+        run: |
+          cd release
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
       - uses: softprops/action-gh-release@v2
         with:
           files: release/*

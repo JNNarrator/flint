@@ -24,6 +24,7 @@ pub mod registry_client;
 pub mod safety;
 pub mod sha256;
 pub mod sidecar;
+pub mod update;
 
 pub use audit::{AuditLog, AuditRecord};
 pub use confirm::{CONFIRM_TIMEOUT, ConfirmationRequest, Confirmer};

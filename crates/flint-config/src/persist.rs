@@ -17,6 +17,7 @@ pub enum Setting {
     Appearance(AppearancePref),
     Glass(GlassPref),
     PluginWindows(PluginWindowMode),
+    CheckUpdates(bool),
 }
 
 impl Setting {
@@ -26,6 +27,7 @@ impl Setting {
             Setting::Appearance(_) => "appearance",
             Setting::Glass(_) => "glass",
             Setting::PluginWindows(_) => "plugin_windows",
+            Setting::CheckUpdates(_) => "check_updates",
         }
     }
 
@@ -38,6 +40,7 @@ impl Setting {
             Setting::Appearance(value) => serde_json::to_value(value),
             Setting::Glass(value) => serde_json::to_value(value),
             Setting::PluginWindows(value) => serde_json::to_value(value),
+            Setting::CheckUpdates(value) => serde_json::to_value(value),
         };
         match json {
             Ok(serde_json::Value::String(text)) => text,

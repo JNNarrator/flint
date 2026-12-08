@@ -1,0 +1,329 @@
+//! Checking GitHub for a newer release of the launcher itself.
+//!
+//! Separate from the plugin registry: a plugin is discovered through an index
+//! this project controls, while the launcher is whatever the newest GitHub
+//! release says. Same download and verify machinery, different source.
+//!
+//! # It tells you, it does not install
+//!
+//! The app is ad-hoc signed. Replacing its own bundle from inside is the kind
+//! of thing that leaves a user with a half-written app and no launcher to fix
+//! it with, so this reports the version, the notes and where to get it, and
+//! stops there.
+
+use serde::Deserialize;
+
+/// The GitHub API endpoint for the newest published release.
+pub const LATEST_URL: &str = "https://api.github.com/repos/JNNarrator/flint/releases/latest";
+
+/// How often the check may run on its own.
+///
+/// The API allows 60 unauthenticated requests an hour; more importantly a
+/// launcher that announces an update every launch is a launcher people turn
+/// the feature off on.
+pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("{0}")]
+    Network(#[from] flint_platform::fetch::FetchError),
+    #[error("the release feed could not be read: {0}")]
+    Parse(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// A version as this project writes them: major.minor.patch.
+///
+/// Deliberately small. Pre-release tags and build metadata are not used here,
+/// and pretending to support them would mean carrying a parser for rules the
+/// project does not follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl Version {
+    pub fn parse(text: &str) -> Option<Self> {
+        // Releases are tagged v1.2.3; the field itself is 1.2.3.
+        let text = text.trim().trim_start_matches('v');
+        let mut parts = text.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        // A two-part version is read as .0: "1.4" is a legitimate way for a
+        // human to write it, and refusing it would fail a real update.
+        let patch = match parts.next() {
+            Some(patch) => patch.parse().ok()?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// The parts of the release feed worth reading.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+impl Release {
+    pub fn version(&self) -> Option<Version> {
+        Version::parse(&self.tag_name)
+    }
+
+    /// The asset this platform installs.
+    ///
+    /// macOS ships a dmg, Windows a setup exe; the checksum file is not an
+    /// installer and must never be picked.
+    pub fn asset_for(&self, platform: &str) -> Option<&ReleaseAsset> {
+        let wanted = if platform.starts_with("macos") {
+            ".dmg"
+        } else if platform.starts_with("windows") {
+            "setup.exe"
+        } else {
+            return None;
+        };
+        self.assets
+            .iter()
+            .find(|asset| asset.name.ends_with(wanted))
+    }
+
+    pub fn checksums(&self) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|asset| asset.name == "SHA256SUMS")
+    }
+}
+
+/// The outcome of a check.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    UpToDate {
+        current: Version,
+    },
+    Available {
+        current: Version,
+        latest: Version,
+        release: Release,
+    },
+}
+
+/// Compare the running version with the feed.
+pub fn compare(current: &str, release: &Release) -> Result<Outcome, UpdateError> {
+    let current = Version::parse(current)
+        .ok_or_else(|| UpdateError::Parse(format!("this build reports version {current:?}")))?;
+    let latest = release.version().ok_or_else(|| {
+        UpdateError::Parse(format!("tag {:?} is not a version", release.tag_name))
+    })?;
+
+    Ok(if latest > current {
+        Outcome::Available {
+            current,
+            latest,
+            release: release.clone(),
+        }
+    } else {
+        Outcome::UpToDate { current }
+    })
+}
+
+/// Ask GitHub what the newest release is.
+///
+/// FLINT_RELEASE_FEED overrides the URL. A fork points at its own repository;
+/// the tests point at a file, so the download-and-verify path is exercised
+/// without inventing a release on GitHub.
+pub fn fetch_latest() -> Result<Release, UpdateError> {
+    let url = std::env::var("FLINT_RELEASE_FEED").unwrap_or_else(|_| LATEST_URL.to_string());
+    let text = flint_platform::fetch::text(&url)?;
+    serde_json::from_str(&text).map_err(|error| UpdateError::Parse(error.to_string()))
+}
+
+fn stamp_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("update-check.json")
+}
+
+/// When the check last ran.
+pub fn last_checked(data_dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let text = std::fs::read_to_string(stamp_path(data_dir)).ok()?;
+    let seconds: u64 = serde_json::from_str(&text).ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+}
+
+pub fn record_check(data_dir: &std::path::Path) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(stamp_path(data_dir), serde_json::to_vec(&now)?)
+}
+
+/// Whether an automatic check is due.
+pub fn is_due(data_dir: &std::path::Path) -> bool {
+    match last_checked(data_dir) {
+        Some(when) => when.elapsed().unwrap_or(CHECK_INTERVAL) >= CHECK_INTERVAL,
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, assets: &[(&str, &str)]) -> Release {
+        Release {
+            tag_name: tag.to_string(),
+            name: String::new(),
+            body: String::new(),
+            html_url: "https://github.com/JNNarrator/flint/releases".to_string(),
+            assets: assets
+                .iter()
+                .map(|(name, url)| ReleaseAsset {
+                    name: name.to_string(),
+                    browser_download_url: url.to_string(),
+                    size: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn versions_compare_in_order() {
+        assert!(Version::parse("1.3.0").unwrap() < Version::parse("1.3.1").unwrap());
+        assert!(Version::parse("1.3.9").unwrap() < Version::parse("1.4.0").unwrap());
+        assert!(Version::parse("1.9.0").unwrap() < Version::parse("2.0.0").unwrap());
+        assert_eq!(Version::parse("1.3.0"), Version::parse("1.3.0"));
+    }
+
+    #[test]
+    fn a_leading_v_and_a_missing_patch_are_accepted() {
+        assert_eq!(Version::parse("v1.3.0"), Version::parse("1.3.0"));
+        assert_eq!(
+            Version::parse("1.4"),
+            Some(Version {
+                major: 1,
+                minor: 4,
+                patch: 0
+            })
+        );
+    }
+
+    #[test]
+    fn nonsense_is_not_a_version() {
+        for bad in ["", "v", "latest", "1.2.3.4", "1.x.0"] {
+            assert!(Version::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_tag_is_reported_as_available() {
+        match compare("1.3.0", &release("v1.3.1", &[])).unwrap() {
+            Outcome::Available { latest, .. } => assert_eq!(latest.to_string(), "1.3.1"),
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_same_or_an_older_tag_is_not_an_update() {
+        // Running a newer build than the published one - a local development
+        // build - must not be told to update backwards.
+        assert!(matches!(
+            compare("1.3.0", &release("v1.3.0", &[])).unwrap(),
+            Outcome::UpToDate { .. }
+        ));
+        assert!(matches!(
+            compare("1.4.0", &release("v1.3.0", &[])).unwrap(),
+            Outcome::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn the_platform_asset_is_chosen_per_os() {
+        let release = release(
+            "v1.3.1",
+            &[
+                ("Flint-1.3.1.dmg", "https://example/dmg"),
+                ("Flint-1.3.1-windows-x64-setup.exe", "https://example/exe"),
+                ("SHA256SUMS", "https://example/sums"),
+            ],
+        );
+        assert_eq!(
+            release.asset_for("macos-aarch64").unwrap().name,
+            "Flint-1.3.1.dmg"
+        );
+        assert_eq!(
+            release.asset_for("windows-x86_64").unwrap().name,
+            "Flint-1.3.1-windows-x64-setup.exe"
+        );
+        assert!(
+            !release
+                .asset_for("macos-aarch64")
+                .unwrap()
+                .name
+                .contains("SHA256")
+        );
+        assert!(release.asset_for("plan9-mips").is_none());
+    }
+
+    #[test]
+    fn a_release_without_checksums_says_so() {
+        assert!(release("v1.3.1", &[("a.dmg", "u")]).checksums().is_none());
+        assert!(
+            release("v1.3.1", &[("SHA256SUMS", "u")])
+                .checksums()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_check_is_due_once_a_day() {
+        let dir = std::env::temp_dir().join(format!("flint-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_due(&dir));
+        record_check(&dir).unwrap();
+        assert!(!is_due(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_stamp_means_check_again() {
+        // A truncated file must not silence the check forever.
+        let dir = std::env::temp_dir().join(format!("flint-update-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("update-check.json"), b"not json").unwrap();
+        assert!(is_due(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

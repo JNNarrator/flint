@@ -343,6 +343,19 @@ pub fn config_path() -> PathBuf {
     data_dir().join("config.toml")
 }
 
+/// Where a downloaded installer should be saved.
+///
+/// Falls back to the home directory: a user with an unusual setup should still
+/// get the file somewhere they can find it, rather than an error.
+pub fn downloads_dir() -> PathBuf {
+    if let Some(dir) = dirs::download_dir()
+        && dir.is_dir()
+    {
+        return dir;
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// Where sidecar plugins live: one directory per plugin, each with a
 /// `plugin.toml`. Dropping a directory in here installs a plugin.
 pub fn plugins_dir() -> PathBuf {

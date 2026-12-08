@@ -63,6 +63,8 @@ pub struct InitialSettings {
     pub appearance: crate::theme::Appearance,
     pub glass: crate::theme::GlassMode,
     pub plugin_windows: flint_config::PluginWindowMode,
+    /// Whether the launcher may ask GitHub for a newer release on its own.
+    pub check_updates: bool,
 }
 /// The input area a plugin page owns.
 const PAGE_INPUT_HEIGHT: f32 = 56.0;
@@ -140,6 +142,8 @@ pub struct LauncherView {
     caret_on: bool,
     /// Where plugin windows appear: inside this window or on their own.
     plugin_window_mode: flint_config::PluginWindowMode,
+    /// Whether the launcher may ask GitHub for a newer release on its own.
+    check_updates: bool,
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
@@ -156,6 +160,10 @@ pub struct LauncherView {
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
+    /// A one-line message from a background task, drained by the controller
+    /// loop. The update check runs off the main thread so a slow or offline
+    /// network never delays the first frame.
+    incoming_notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
@@ -225,6 +233,29 @@ impl LauncherView {
                 },
             ));
         }
+        // At most once a day, off the main thread. A launcher must open fast
+        // even when the network is slow or absent, so this never blocks.
+        let incoming_notice: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        if settings.check_updates {
+            let slot = incoming_notice.clone();
+            let data_dir = flint_platform::data_dir();
+            std::thread::spawn(move || {
+                if !flint_host::update::is_due(&data_dir) {
+                    return;
+                }
+                if let Ok(release) = flint_host::update::fetch_latest() {
+                    let _ = flint_host::update::record_check(&data_dir);
+                    if let Ok(flint_host::update::Outcome::Available { latest, .. }) =
+                        flint_host::update::compare(env!("CARGO_PKG_VERSION"), &release)
+                    {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("有新版本 {latest} · 运行 flint update"));
+                    }
+                }
+            });
+        }
+
         host.registry().register(Arc::new(FilesPlugin::new(index)));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
@@ -267,10 +298,12 @@ impl LauncherView {
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
             plugin_window_mode: settings.plugin_windows,
+            check_updates: settings.check_updates,
             next_detached_id: 1000,
             notice_until: None,
             focus_prompt: false,
             prompts,
+            incoming_notice,
             detached: Vec::new(),
             pending_page_event: None,
         };
@@ -548,9 +581,15 @@ impl gpui::EntityInputHandler for LauncherView {
         // right for both cases because the composition was never in the input.
         self.state.commit_text(text);
         if self.state.page_owns_input() {
+            // Text is on screen immediately; the plugin is asked after the
+            // debounce window.
             self.queue_page_event();
+        } else {
+            // Without this the characters appear and nothing is searched: the
+            // panel shows the query next to "no matches" until the next
+            // keystroke that happens to be a bound action.
+            self.run_query(cx);
         }
-        self.refresh_idle();
         self.sync_window_size(window);
         cx.notify();
     }
@@ -2359,6 +2398,11 @@ impl LauncherView {
                 self.plugin_window_mode.label().to_string(),
                 "window",
             ),
+            (
+                "检查更新".to_string(),
+                if self.check_updates { "开" } else { "关" }.to_string(),
+                "refresh",
+            ),
         ]
     }
 
@@ -2389,6 +2433,19 @@ impl LauncherView {
                     mode = self.plugin_window_mode.label(),
                     "plugin windows"
                 );
+            }
+            4 => {
+                // Only the automatic check: the CLI command stays available
+                // whatever this says, because that one was asked for.
+                self.check_updates = !self.check_updates;
+                self.persist(flint_config::persist::Setting::CheckUpdates(
+                    self.check_updates,
+                ));
+                self.notify(if self.check_updates {
+                    "启动时会检查更新"
+                } else {
+                    "不再自动检查更新"
+                });
             }
             _ => {}
         }
@@ -2836,6 +2893,7 @@ pub fn run(
             flint_config::GlassPref::Glass => crate::theme::GlassMode::Glass,
         },
         plugin_windows: config.plugin_windows,
+        check_updates: config.check_updates,
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
@@ -3147,6 +3205,26 @@ pub fn run(
                             return;
                         }
                         let next = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop();
+
+                        // A background task finished: show it once. Not a
+                        // prompt, just a line that fades - the update is
+                        // reported, never installed behind the user.
+                        let pending = view
+                            .incoming_notice
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(message) = pending {
+                            // Longer than a normal notice: "there is a new
+                            // version" is worth reading, and it is the only
+                            // place this is said. Still transient - it must not
+                            // take over the panel.
+                            view.state.set_notice(message);
+                            view.notice_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                            );
+                            cx.notify();
+                        }
                         if let Some(request) = next {
                             view.state.prompt = Some(request);
                             // The root element changes when a prompt appears, and

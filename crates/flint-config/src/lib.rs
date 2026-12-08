@@ -48,6 +48,17 @@ pub struct Config {
     pub keys: keymap::RawKeymap,
     /// Where a plugin's window appears.
     pub plugin_windows: PluginWindowMode,
+    /// Whether to ask GitHub once a day whether a newer release exists.
+    ///
+    /// On by default, because most people want to know. Off is a single
+    /// setting away, because a launcher making an unrequested network call is
+    /// the kind of thing that deserves an off switch.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Where a plugin's window appears.
@@ -90,6 +101,7 @@ impl Default for Config {
             exclude: Vec::new(),
             keys: keymap::RawKeymap::default(),
             plugin_windows: PluginWindowMode::default(),
+            check_updates: true,
         }
     }
 }
