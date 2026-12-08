@@ -1,0 +1,25 @@
+schema = "flint-plugin/1"
+id = "dev.flint.example"
+name = "示例插件"
+summary = "演示插件能做什么：一条示例查询、一个窗口、一个键值存储，以及三种需要确认的高危操作。"
+repo = "https://github.com/JNNarrator/flint"
+version = "0.1.0"
+# 插件版本和发版 tag 是两件事：这个产物挂在应用自己的 release 上。
+release = "v1.2.1"
+commit = "4a7140b"
+protocol = 1
+license = "MIT"
+maintainer = "JNNarrator"
+# 这是真实清单里声明的全部能力。少报比多报危险，所以照抄。
+capabilities = ["ui.window", "storage.kv", "fs.trash", "shell.exec"]
+
+# 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
+[[assets]]
+platform = "macos-aarch64"
+file = "example-0.1.0-macos-universal.flintplugin"
+sha256 = "4ad4e63488dc2bc21b56dca75a5d0bcf247b3898c7d2e173008e9f4779fc1101"
+
+[[assets]]
+platform = "macos-x86_64"
+file = "example-0.1.0-macos-universal.flintplugin"
+sha256 = "4ad4e63488dc2bc21b56dca75a5d0bcf247b3898c7d2e173008e9f4779fc1101"
