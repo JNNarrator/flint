@@ -172,6 +172,13 @@ pub fn hide_traffic_lights(_window: &Window) -> bool {
     false
 }
 
+/// The window level exists to keep the panel below the macOS input method's
+/// candidate window. Windows draws its candidates inside the app, so there is
+/// nothing to stay below.
+pub fn lower_below_input_method(_window: &Window) -> bool {
+    false
+}
+
 /// Windows has no accessory activation policy; "not in the Dock" has no
 /// equivalent, because a window's taskbar presence is per-window style, not an
 /// application-wide setting.
