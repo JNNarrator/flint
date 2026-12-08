@@ -117,12 +117,42 @@ enum PluginAction {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Install a plugin from a .flintplugin archive or a directory.
+    /// Install a plugin from a .flintplugin archive, a directory, or a name
+    /// from the registry.
     Install {
-        path: PathBuf,
+        /// A path, or a plugin id like `dev.you.thing`.
+        path: String,
         /// Replace an already installed plugin with the same id.
         #[arg(long)]
         force: bool,
+        /// Re-download the index instead of using the cached copy.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Search the plugin registry.
+    Search {
+        /// What to look for. Empty lists everything.
+        #[arg(default_value = "")]
+        term: String,
+        /// Re-download the index instead of using the cached copy.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Compare installed plugins with the registry.
+    Update {
+        /// Re-download the index instead of using the cached copy.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Rebuild registry/index.json from registry/plugins/*.toml.
+    ///
+    /// Kept in the launcher rather than a script so the index is produced by
+    /// the same parser that reads it: a generator that disagrees with the
+    /// reader would only be discovered by users.
+    Registry {
+        /// The repository root, or the directory containing plugins/.
+        #[arg(default_value = "registry")]
+        dir: PathBuf,
     },
 }
 
@@ -573,13 +603,54 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
             println!("已打包：{}", archive.display());
             Ok(())
         }
-        PluginAction::Install { path, force } => {
+        PluginAction::Install {
+            path,
+            force,
+            refresh,
+        } => {
             let plugins = platform::plugins_dir();
-            let manifest = if path.is_dir() {
-                flint_host::package::install_dir(&path, &plugins, force)?
+            let as_path = std::path::PathBuf::from(&path);
+
+            // A path that exists is a file or a directory; anything else is a
+            // registry id. This keeps one command for both, which is what a
+            // user actually wants: "install this thing".
+            let manifest = if as_path.is_dir() {
+                flint_host::package::install_dir(&as_path, &plugins, force)?
+            } else if as_path.is_file() {
+                flint_host::package::install(&as_path, &plugins, force)?
             } else {
-                flint_host::package::install(&path, &plugins, force)?
+                let data = platform::data_dir();
+                let index = flint_host::registry_client::index(&data, refresh)?;
+                let entry = index.get(&path).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{path} is not on disk and not in the registry; try `flint plugin search {path}`"
+                    )
+                })?;
+
+                // The permissions are shown before the download, not after:
+                // a user who would refuse should not have to wait for it.
+                println!("{} {} · {}", entry.name, entry.version, entry.license);
+                if !entry.summary.is_empty() {
+                    println!("{}", entry.summary);
+                }
+                if !entry.capabilities.is_empty() {
+                    println!("\n它会申请这些权限：");
+                    for capability in &entry.capabilities {
+                        println!("  {}", capability.disclosure());
+                    }
+                }
+                println!();
+
+                let staging = data.join("downloads");
+                flint_host::registry_client::install(
+                    entry,
+                    flint_platform::platform_key(),
+                    &plugins,
+                    &staging,
+                    force,
+                )?
             };
+
             println!(
                 "已安装：{} {} → {}",
                 manifest.name,
@@ -587,6 +658,83 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
                 plugins.join(&manifest.id).display()
             );
             println!("重启 Flint 或等两秒，热插拔会自动加载。");
+            Ok(())
+        }
+        PluginAction::Search { term, refresh } => {
+            let data = platform::data_dir();
+            let index = flint_host::registry_client::index(&data, refresh)?;
+            let found = flint_host::registry_client::search(&index, &term);
+
+            if found.is_empty() {
+                println!("没有找到与 {term:?} 匹配的插件。");
+                return Ok(());
+            }
+
+            for candidate in found {
+                let entry = candidate.entry;
+                let note = if candidate.asset.is_some() {
+                    String::new()
+                } else {
+                    "  （不支持这台机器）".to_string()
+                };
+                println!("{} {}  {}{}", entry.id, entry.version, entry.name, note);
+                if !entry.summary.is_empty() {
+                    println!("    {}", entry.summary);
+                }
+                if entry.has_high_risk() {
+                    println!("    ⚠ 需要你在每次使用时确认的高风险权限");
+                }
+            }
+            Ok(())
+        }
+        PluginAction::Update { refresh } => {
+            let plugins = platform::plugins_dir();
+            let data = platform::data_dir();
+            let index = flint_host::registry_client::index(&data, refresh)?;
+
+            let host = Host::new(Some(plugins.clone()), None);
+            host.discover();
+            let installed = host.plugins();
+
+            if installed.is_empty() {
+                println!("还没有安装任何插件。");
+                return Ok(());
+            }
+
+            let mut behind = 0;
+            for info in &installed {
+                match index.get(&info.id) {
+                    None => println!(
+                        "{} {}  （索引里没有，可能是本地开发版本）",
+                        info.name, info.version
+                    ),
+                    Some(entry) if entry.version == info.version => {
+                        println!("{} {}  已是最新", info.name, info.version)
+                    }
+                    Some(entry) => {
+                        behind += 1;
+                        println!(
+                            "{} {} → {}   flint plugin install {} --force",
+                            info.name, info.version, entry.version, entry.id
+                        )
+                    }
+                }
+            }
+
+            if behind == 0 {
+                println!("\n全部已是最新。");
+            }
+            Ok(())
+        }
+        PluginAction::Registry { dir } => {
+            let plugins = dir.join("plugins");
+            let index = flint_host::registry::load_dir(&plugins)?;
+            index.validate()?;
+
+            let out = dir.join("index.json");
+            let json = serde_json::to_string_pretty(&index)?;
+            std::fs::write(&out, json + "\n")?;
+            println!("{}: {} 个插件", out.display(), index.entries.len());
             Ok(())
         }
         PluginAction::Sync => {

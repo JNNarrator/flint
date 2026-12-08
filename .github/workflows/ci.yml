@@ -37,6 +37,27 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
+  # The registry index is generated from the TOML files. A pull request that
+  # adds a plugin but forgets to regenerate it would ship an index that does
+  # not list the plugin, and the failure would look like "search is broken".
+  registry:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --features flint-app/gui
+      - name: Regenerate the index
+        run: ./scripts/build-registry.sh
+      - name: The committed index must match the TOML files
+        run: |
+          if ! git diff --quiet registry/index.json; then
+            echo "registry/index.json is stale. Run ./scripts/build-registry.sh and commit the result." >&2
+            git diff registry/index.json >&2
+            exit 1
+          fi
+
   # A bare build is not proof the thing runs. This checks the packaged macOS
   # app actually launches from its bundle, which is where the "double-click
   # runs stats and exits" class of bug lives.

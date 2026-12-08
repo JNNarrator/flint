@@ -35,6 +35,8 @@ pub enum PackageError {
     NoManifest,
     #[error("plugin {0} is already installed; pass --force to replace it")]
     AlreadyInstalled(String),
+    #[error("{0:?} is named in the manifest but is not in the package")]
+    MissingEntry(String),
 }
 
 /// Pack a plugin directory into `<id>-<version>.flintplugin`.
@@ -204,6 +206,13 @@ pub fn install_dir(
             path: manifest_path.clone(),
             source: source_error,
         })?;
+
+    // Check the entry before touching the plugins directory. Installing a
+    // plugin whose binary is missing "succeeds" and then fails to load, which
+    // reads as a broken launcher rather than a broken package.
+    if !source.join(&manifest.entry).is_file() {
+        return Err(PackageError::MissingEntry(manifest.entry.clone()));
+    }
 
     let destination = plugins_dir.join(&manifest.id);
     if destination.exists() && !force {

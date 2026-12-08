@@ -5,6 +5,7 @@
 //! API directly, and this crate never knows about UI.
 
 pub mod autostart;
+pub mod fetch;
 pub mod fsevents;
 pub mod index_watch;
 pub mod instance;
@@ -346,6 +347,44 @@ pub fn config_path() -> PathBuf {
 /// `plugin.toml`. Dropping a directory in here installs a plugin.
 pub fn plugins_dir() -> PathBuf {
     data_dir().join("plugins")
+}
+
+/// This build's platform, as a registry entry names it.
+///
+/// `{os}-{arch}`, matching the `[platform]` keys plugins use: a plugin is a
+/// native binary, so one entry carries one asset per platform rather than a
+/// single file that half the users cannot run.
+pub fn platform_key() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        "windows-aarch64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(windows, target_arch = "x86_64"),
+        all(windows, target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        "unknown"
+    }
 }
 
 /// One running process, as much as a launcher needs to show.

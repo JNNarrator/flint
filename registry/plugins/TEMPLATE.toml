@@ -1,0 +1,26 @@
+# Copy this file to <your-plugin-id>.toml and fill it in.
+schema = "flint-plugin/1"
+id = "dev.you.thing"
+name = "插件名称"
+summary = "一句话：它把什么变成可搜索的、或者帮你做什么。不要写广告词。"
+repo = "https://github.com/you/flint-thing"
+version = "0.1.0"
+# The commit that was reviewed. Not a tag: tags can be moved.
+commit = "9f2c1a3"
+protocol = 1
+license = "MIT"
+maintainer = "you"
+# What the plugin asks the host for. Shown before anything is downloaded.
+capabilities = ["ui.window", "storage.kv"]
+
+# One entry per platform you actually build for. A plugin is a native binary:
+# do not list a platform you have not built and tested.
+[[assets]]
+platform = "macos-aarch64"
+file = "thing-0.1.0-macos-arm64.flintplugin"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[assets]]
+platform = "windows-x86_64"
+file = "thing-0.1.0-windows-x64.flintplugin"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

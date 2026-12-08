@@ -19,7 +19,10 @@ pub mod package;
 pub mod plan;
 pub mod provider;
 pub mod quarantine;
+pub mod registry;
+pub mod registry_client;
 pub mod safety;
+pub mod sha256;
 pub mod sidecar;
 
 pub use audit::{AuditLog, AuditRecord};
