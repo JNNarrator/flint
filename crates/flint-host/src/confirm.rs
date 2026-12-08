@@ -49,6 +49,12 @@ pub struct ConfirmationRequest {
     pub headline: String,
     /// The specifics: paths, process names, application names.
     pub details: Vec<String>,
+    /// What this capability lets the plugin do, in plain language.
+    ///
+    /// The headline says what is about to happen *now*; this says what the
+    /// permission means *in general*, so a user answering the third prompt in a
+    /// row still knows what they are agreeing to.
+    pub consequence: String,
     /// The user's answer.
     pub reply: Sender<Decision>,
 }

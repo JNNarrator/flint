@@ -311,7 +311,14 @@ pub fn expand(path: &str) -> Option<PathBuf> {
 }
 
 /// Where Flint keeps its index, frecency data and quarantine.
+///
+/// `FLINT_DATA_DIR` overrides it. That exists so an automated test or a demo
+/// run cannot touch the real index, permissions and plugins: point it at a
+/// temporary directory and `rm -rf` is safe.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FLINT_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
     #[cfg(target_os = "macos")]
     {
         if let Some(base) = dirs::data_dir() {

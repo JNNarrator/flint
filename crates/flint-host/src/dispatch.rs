@@ -241,6 +241,7 @@ impl Dispatcher {
             risk: capability.risk(),
             headline,
             details,
+            consequence: capability.consequence().to_string(),
             reply,
         });
 

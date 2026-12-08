@@ -449,7 +449,9 @@ impl LauncherView {
                     .len()
                     .min(flint_host::ConfirmationRequest::MAX_DETAILS)
             });
-            return PROMPT_BASE_HEIGHT + shown as f32 * PROMPT_LINE_HEIGHT;
+            // One extra line for the consequence sentence: it is always
+            // shown, so the panel must always have room for it.
+            return PROMPT_BASE_HEIGHT + (shown + 1) as f32 * PROMPT_LINE_HEIGHT;
         }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
@@ -882,6 +884,7 @@ impl Render for LauncherView {
             };
             let headline = prompt.headline.clone();
             let details = prompt.details.clone();
+            let consequence = prompt.consequence.clone();
             let shown = details
                 .len()
                 .min(flint_host::ConfirmationRequest::MAX_DETAILS);
@@ -906,6 +909,14 @@ impl Render for LauncherView {
                         .child(SharedString::from(line.clone())),
                 );
             }
+            // What the permission itself means, not just what this call does.
+            body = body.child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from(consequence)),
+            );
             if details.len() > shown {
                 body = body.child(
                     div()
@@ -929,7 +940,9 @@ impl Render for LauncherView {
                 .flex()
                 .flex_col()
                 .w(px(PANEL_WIDTH))
-                .h(px(PROMPT_BASE_HEIGHT + shown as f32 * PROMPT_LINE_HEIGHT))
+                .h(px(
+                    PROMPT_BASE_HEIGHT + (shown + 1) as f32 * PROMPT_LINE_HEIGHT
+                ))
                 .bg(color(theme.panel))
                 .rounded(px(14.0))
                 .border_1()
