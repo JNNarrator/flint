@@ -135,6 +135,14 @@ enum PluginAction {
         #[arg(long)]
         refresh: bool,
     },
+    /// Remove an installed plugin entirely: its directory is deleted.
+    ///
+    /// Unlike disabling, this survives a restart. The id is the plugin's id
+    /// (as shown by `flint plugin list`), not a path.
+    Uninstall {
+        /// The plugin id, e.g. `dev.flint.example`.
+        id: String,
+    },
     /// Search the plugin registry.
     Search {
         /// What to look for. Empty lists everything.
@@ -753,6 +761,14 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
                 plugins.join(&manifest.id).display()
             );
             println!("重启 Flint 或等两秒，热插拔会自动加载。");
+            Ok(())
+        }
+        PluginAction::Uninstall { id } => {
+            let host = Host::new(Some(dir.clone()), None);
+            host.discover();
+            host.remove_plugin(&id).map_err(|error| anyhow::anyhow!(error))?;
+            println!("已移除：{id}");
+            println!("重启 Flint 或等两秒，热插拔会把它从列表里清掉。");
             Ok(())
         }
         PluginAction::Search { term, refresh } => {

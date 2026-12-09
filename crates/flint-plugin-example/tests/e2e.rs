@@ -48,8 +48,14 @@ fn a_sidecar_plugin_answers_a_query() {
     let items = provider.query(&Query::new("hello"), 10);
 
     assert_eq!(items.len(), 3, "the plugin returns three canned results");
-    assert_eq!(items[0].title, "Example plugin result 1");
+    assert_eq!(items[0].title, "示例插件结果 1");
     assert_eq!(items[0].source.as_deref(), Some("dev.flint.example"));
+
+    // The plugin is findable by its display name, not just its keyword: a
+    // user who knows it as 示例 must be able to search for it.
+    let by_name = provider.query(&Query::new("示例"), 10);
+    assert_eq!(by_name.len(), 3, "searching the display name finds the plugin");
+    assert_eq!(by_name[0].title, "示例插件结果 1");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

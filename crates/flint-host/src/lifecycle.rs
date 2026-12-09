@@ -297,6 +297,37 @@ impl PluginManager {
             .map(|loaded| loaded.info.clone())
     }
 
+    /// Remove a plugin entirely: its directory goes, and it is unloaded.
+    ///
+    /// Deleting the directory is the part that survives a restart - `unload`
+    /// only forgets the in-memory entry, so a plugin that is merely disabled
+    /// comes back on the next launch. `remove` is what "I am done with this
+    /// plugin" means.
+    pub fn remove(&self, id: &str) -> Result<(), SidecarError> {
+        let dir = {
+            let plugins = self.plugins.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = plugins.get(id) else {
+                return Err(SidecarError::Protocol(format!("unknown plugin {id}")));
+            };
+            entry.info.dir.clone()
+        };
+        if !dir.join("plugin.toml").is_file() {
+            return Err(SidecarError::Protocol(format!(
+                "no plugin.toml in {}",
+                dir.display()
+            )));
+        }
+        // Unload first: it stops the child process and drops its Arc before
+        // the directory under it disappears.
+        self.unload(id);
+        std::fs::remove_dir_all(&dir).map_err(|error| {
+            tracing::error!(target: "flint", plugin = id, %error, "plugin removal failed");
+            SidecarError::Protocol(format!("could not remove {}: {error}", dir.display()))
+        })?;
+        tracing::info!(target: "flint", plugin = id, "plugin removed");
+        Ok(())
+    }
+
     /// Unload everything whose directory has disappeared from disk.
     ///
     /// This is the "plugin folder was deleted" half of hot-plug; adding a
@@ -432,5 +463,40 @@ capabilities = ["fs.read"]
         // No record, so unload is a no-op and must not remove the provider.
         assert!(!manager.unload("dev.example.x"));
         assert!(registry.get("dev.example.x").is_some());
+    }
+
+    #[test]
+    fn remove_deletes_the_directory_and_forgets_the_plugin() {
+        let dir = std::env::temp_dir().join(format!("flint-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin = dir.join("dev.example.gone");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            r#"
+schema = "spark/1"
+id = "dev.example.gone"
+name = "Gone"
+version = "0.1.0"
+entry = "missing-binary"
+"#,
+        )
+        .unwrap();
+
+        let (_, _, manager) = manager();
+        let manager = manager.with_dir(&dir);
+        manager.discover();
+        assert!(manager.info("dev.example.gone").is_some(), "discovered");
+
+        manager.remove("dev.example.gone").expect("removal must succeed");
+
+        assert!(!plugin.exists(), "the directory is gone");
+        assert!(manager.info("dev.example.gone").is_none(), "forgotten");
+        assert!(manager.list().iter().all(|info| info.id != "dev.example.gone"));
+
+        // Removing an unknown plugin is an error, not a silent no-op.
+        assert!(manager.remove("dev.example.gone").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

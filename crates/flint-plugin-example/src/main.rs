@@ -164,7 +164,12 @@ fn handle_query(params: &Value) -> Vec<Item> {
     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
 
     // The plugin decides what it matches; the host never inspects the logic.
-    let matches = "hello".contains(text) || text.contains("hello");
+    // It matches both its keyword ("hello") and its display name ("示例"):
+    // a user who knows the plugin by the name in plugin.toml must be able to
+    // find it, exactly as they find an app by its Chinese name.
+    let matches = "hello".contains(text)
+        || text.contains("hello")
+        || text.contains("示例");
     if !matches || text.is_empty() {
         return Vec::new();
     }
@@ -173,7 +178,7 @@ fn handle_query(params: &Value) -> Vec<Item> {
         .take(limit)
         .map(|n| Item {
             id: n,
-            title: format!("Example plugin result {n}"),
+            title: format!("示例插件结果 {n}"),
             subtitle: format!("from a sidecar process · query {text:?}"),
             icon: json!({ "kind": "none" }),
             actions: vec![json!({

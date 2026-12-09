@@ -214,6 +214,15 @@ impl Host {
         }
     }
 
+    /// Remove a plugin entirely: its directory is deleted and it is unloaded.
+    ///
+    /// Unlike disabling, this survives a restart - the plugin is gone, not
+    /// merely switched off. Errors if the id is unknown or the directory cannot
+    /// be removed.
+    pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
+        self.plugins.remove(id).map_err(|error| error.to_string())
+    }
+
     /// Install the prompt used for high-risk capabilities.
     ///
     /// Without one, such a capability is refused: a prompt nobody can see must
