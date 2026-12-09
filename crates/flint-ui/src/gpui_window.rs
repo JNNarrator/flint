@@ -294,7 +294,7 @@ impl LauncherView {
             pending_hide: false,
             pending_show: false,
             autostart: flint_platform::autostart::AutostartState::Disabled,
-            recents: crate::recents::Recents::load(flint_platform::data_dir().join("recents.json")),
+            recents: crate::recents::Recents::load(flint_platform::data_dir().join("·ents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
             plugin_window_mode: settings.plugin_windows,
@@ -864,17 +864,9 @@ impl Render for LauncherView {
                     .map(|(_, list)| list.clone())
                     .unwrap_or_default();
                 body = body.child(
-                    plugin_row(info, &allowed, index == selected, theme)
+                    plugin_row(info, &allowed, index == selected, theme, index, cx)
                         .id(("plugin", index))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.toggle_plugin_at(index);
-                                view.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ),
+                        .cursor_pointer(),
                 );
             }
 
@@ -906,7 +898,7 @@ impl Render for LauncherView {
                 ))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
-                .child(footer(theme, &self.keymap, true, false))
+                .child(footer(theme, &self.keymap, true, false, true))
                 .into_any_element();
         }
 
@@ -1195,7 +1187,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true, false))
+                .child(footer(theme, &self.keymap, true, false, false))
                 .into_any_element();
         }
 
@@ -1264,6 +1256,7 @@ impl Render for LauncherView {
                     &self.keymap,
                     self.state.active_body() == &crate::page::PageBody::Settings,
                     false,
+                    false,
                 ))
                 .into_any_element();
         }
@@ -1315,7 +1308,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true, false))
+                .child(footer(theme, &self.keymap, true, false, false))
                 .into_any_element();
         }
 
@@ -1405,6 +1398,7 @@ impl Render for LauncherView {
                 self.state
                     .selected_item()
                     .is_some_and(|item| item.path.is_some()),
+                    false,
             ))
             .into_any_element()
     }
@@ -1538,6 +1532,8 @@ fn plugin_row(
     permanent: &[flint_protocol::Capability],
     selected: bool,
     theme: Theme,
+    index: usize,
+    cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
     let state = match info.state {
         flint_host::PluginState::Enabled => ("已启用", theme.accent),
@@ -1565,6 +1561,8 @@ fn plugin_row(
             .join(" · ")
     };
 
+    // The main area is the toggle target; the remove button sits beside it so
+    // a click on "移除" cannot also toggle the plugin it is removing.
     div()
         .flex()
         .flex_col()
@@ -1586,6 +1584,16 @@ fn plugin_row(
                         .flex()
                         .items_center()
                         .gap_3()
+                        // The whole main area toggles: pointer users get the same
+                        // action as arrows + Enter.
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.toggle_plugin_at(index);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        )
                         .when_some(
                             crate::ui_icons::icon(
                                 "plugin",
@@ -1605,13 +1613,37 @@ fn plugin_row(
                                     "{}  {}",
                                     info.name, info.version
                                 ))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(color(state.1))
+                                .child(SharedString::from(state.0)),
                         ),
                 )
                 .child(
+                    // Removal. Destructive but explicit: a plugin the user wants
+                    // gone must be removable from the page that lists it, not
+                    // only from the CLI.
                     div()
-                        .text_size(px(10.5))
-                        .text_color(color(state.1))
-                        .child(SharedString::from(state.0)),
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.accent))
+                        .hover(move |style| style.bg(color(theme.item_selected_bg)))
+                        .child(SharedString::from("移除"))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.remove_plugin_at(index);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ),
                 ),
         )
         .child(
@@ -2304,6 +2336,21 @@ impl LauncherView {
         }
     }
 
+    /// Remove the plugin at `index` entirely: its directory is deleted and it is
+    /// unloaded, so it stays gone rather than coming back disabled. Shared by
+    /// the pointer and the keyboard for the same reason as toggling.
+    fn remove_plugin_at(&mut self, index: usize) {
+        let Some(info) = self.host.plugins().get(index).cloned() else {
+            return;
+        };
+        self.state.pages.active_mut().state.selection = index;
+        if self.host.remove_plugin(&info.id).is_ok() {
+            self.notify(format!("{} 已移除", info.name));
+        } else {
+            self.notify("移除失败，看日志");
+        }
+    }
+
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
         // Cloned because opening a window mutates the page stack while the
         // item is still in use.
@@ -2619,6 +2666,16 @@ impl LauncherView {
                     cx.notify();
                     return;
                 }
+                // Delete removes the selected plugin entirely. It is destructive,
+                // but so is the "移除" button beside it: both are deliberate,
+                // and a plugin the user wants gone must be removable from the
+                // page that lists it.
+                "delete" => {
+                    let selected = self.state.pages.active().state.selection;
+                    self.remove_plugin_at(selected);
+                    cx.notify();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2842,13 +2899,56 @@ fn row(
 
 /// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
 /// keep lying after the user edits their config.
-fn footer(theme: Theme, keymap: &Keymap, settings: bool, file_selected: bool) -> impl IntoElement {
+fn footer(
+    theme: Theme,
+    keymap: &Keymap,
+    settings: bool,
+    file_selected: bool,
+    plugins: bool,
+) -> impl IntoElement {
     let hint = |action: Action, fallback: &str| {
         keymap
             .chord_for(action)
             .map(|c| c.display())
             .unwrap_or_else(|| fallback.to_string())
     };
+    let text = if plugins {
+        format!(
+            "{} 选择 · {} 启停 · Del 移除 · {} 返回",
+            hint(Action::MoveDown, "↓"),
+            hint(Action::Open, "⏎"),
+            hint(Action::Dismiss, "Esc"),
+        )
+    } else if settings {
+        format!(
+            "{} 选择 · {} 切换 · {} 返回",
+            hint(Action::MoveDown, "↓"),
+            hint(Action::Open, "⏎"),
+            hint(Action::Dismiss, "Esc"),
+        )
+    } else if file_selected {
+        // The secondary actions on a file exist but were invisible: nobody
+        // discovers ⌥⏎ or ⌘⇧C from a footer that never mentions them.
+        format!(
+            "{} 打开 · {} 显示 · {} 复制路径 · {} 明暗 · {} 隐藏",
+            hint(Action::Open, "⏎"),
+            hint(Action::Reveal, "⌥⏎"),
+            hint(Action::CopyPath, "⌘⇧C"),
+            hint(Action::ToggleAppearance, "Tab"),
+            hint(Action::Dismiss, "Esc"),
+        )
+    } else {
+        format!(
+            "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
+            hint(Action::MoveDown, "↓"),
+            hint(Action::Open, "⏎"),
+            hint(Action::ToggleAppearance, "Tab"),
+            hint(Action::CycleGlass, "⌘G"),
+            theme.glass.label(),
+            hint(Action::Dismiss, "Esc"),
+        )
+    };
+
     div()
         .flex()
         .items_center()
@@ -2857,35 +2957,7 @@ fn footer(theme: Theme, keymap: &Keymap, settings: bool, file_selected: bool) ->
         .px(px(18.0))
         .text_size(px(11.0))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(if settings {
-            format!(
-                "{} 选择 · {} 切换 · {} 返回",
-                hint(Action::MoveDown, "↓"),
-                hint(Action::Open, "⏎"),
-                hint(Action::Dismiss, "Esc"),
-            )
-        } else if file_selected {
-            // The secondary actions on a file exist but were invisible: nobody
-            // discovers ⌥⏎ or ⌘⇧C from a footer that never mentions them.
-            format!(
-                "{} 打开 · {} 显示 · {} 复制路径 · {} 明暗 · {} 隐藏",
-                hint(Action::Open, "⏎"),
-                hint(Action::Reveal, "⌥⏎"),
-                hint(Action::CopyPath, "⌘⇧C"),
-                hint(Action::ToggleAppearance, "Tab"),
-                hint(Action::Dismiss, "Esc"),
-            )
-        } else {
-            format!(
-                "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
-                hint(Action::MoveDown, "↓"),
-                hint(Action::Open, "⏎"),
-                hint(Action::ToggleAppearance, "Tab"),
-                hint(Action::CycleGlass, "⌘G"),
-                theme.glass.label(),
-                hint(Action::Dismiss, "Esc"),
-            )
-        }))
+        .child(SharedString::from(text))
         // Stamped from the crate version so a release never ships a footer
         // that disagrees with `flint --version`.
         .child(SharedString::from(concat!(
