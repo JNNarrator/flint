@@ -23,7 +23,10 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"FLNTSLB2";
+/// Bumped to 3 when aliases (localized app names) were added. A v2 index
+/// simply fails to load, which makes the app rebuild rather than silently
+/// ignoring the new names.
+const MAGIC: &[u8; 8] = b"FLNTSLB3";
 /// One record per entry, written field by field, little-endian.
 const NODE_BYTES: usize = 20;
 
@@ -155,6 +158,12 @@ pub struct SlabIndex {
     /// file from search, and silent wrongness is the one thing an index must
     /// not do.
     by_path: rustc_hash::FxHashMap<u64, u32>,
+    /// Localized display names (an app's Chinese name, say) that should also
+    /// match a query, parallel to `alias_node`. Only applications carry one:
+    /// files are named by whoever made them, not localized.
+    alias_lower: Vec<Vec<u8>>,
+    /// The node each alias belongs to, parallel to `alias_lower`.
+    alias_node: Vec<u32>,
 }
 
 const NODE_LEN: usize = NODE_BYTES;
@@ -361,6 +370,43 @@ impl SlabIndex {
         }
     }
 
+    /// Record an alternate name for a node - an application's localized
+    /// display name - so a query in that language finds it even though the
+    /// bundle name is in another. Apps only: a file's name is whatever its
+    /// author chose, and translating every file would be noise.
+    pub fn set_alias(&mut self, node: u32, alias: &str) {
+        if alias.is_empty() {
+            return;
+        }
+        self.alias_lower
+            .push(alias.bytes().map(|b| b.to_ascii_lowercase()).collect());
+        self.alias_node.push(node);
+    }
+
+    /// Score the alias names against the query and append any hits. Apps are a
+    /// few hundred, so this is a linear pass rather than a scan; it is what
+    /// makes typing 「微信」 find WeChat.
+    fn alias_hits(&self, needle: &str, hits: &mut Vec<Hit>) {
+        for (alias, &node) in self.alias_lower.iter().zip(self.alias_node.iter()) {
+            if self.is_deleted(node) {
+                continue;
+            }
+            let name = match std::str::from_utf8(alias) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            let Some(base) = crate::ranking::fuzzy_score_ci(name, needle) else {
+                continue;
+            };
+            let mut score = base as f32;
+            if self.kind(node) == Kind::App {
+                score += 120.0;
+            }
+            score -= self.dir_penalty[self.parent(node) as usize] as f32;
+            hits.push(Hit { node, score });
+        }
+    }
+
     #[inline]
     pub fn kind(&self, node: u32) -> Kind {
         self.kind_at[node as usize]
@@ -519,6 +565,7 @@ impl SlabIndex {
                 hits.push(Hit { node, score });
             }
         }
+        self.alias_hits(needle, &mut hits);
         hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(limit);
         hits
@@ -592,6 +639,11 @@ impl SlabIndex {
             })
         };
 
+        // Localized names match on their own, so a query in Chinese finds the
+        // app whose bundle name is English. Merged before ranking so one app
+        // cannot appear twice for matching both its names.
+        self.alias_hits(needle, &mut hits);
+
         // Chunked scanning deliberately overlaps its windows so a name that
         // straddles a boundary is still found, which means two workers can
         // report the same node. Deduplicate first, then rank and cut: truncating
@@ -628,6 +680,15 @@ impl SlabIndex {
                 w.write_all(&offset.to_le_bytes())?;
                 w.write_all(&len.to_le_bytes())?;
                 w.write_all(&penalty.to_le_bytes())?;
+            }
+            // Localized names, so a query in Chinese finds the app whose bundle
+            // name is English. Written after every entry: the reader has the
+            // node table by then and can attach each alias to its node.
+            w.write_all(&(self.alias_lower.len() as u64).to_le_bytes())?;
+            for (alias, &node) in self.alias_lower.iter().zip(self.alias_node.iter()) {
+                w.write_all(&node.to_le_bytes())?;
+                w.write_all(&(alias.len() as u32).to_le_bytes())?;
+                w.write_all(alias)?;
             }
             w.flush()?;
         }
@@ -681,6 +742,20 @@ impl SlabIndex {
             names_lower.extend(names[off..off + len].iter().map(|b| b.to_ascii_lowercase()));
         }
 
+        // Localized names. A v2 index ends at the directory penalties, so an
+        // old file simply has no aliases rather than a wrong count.
+        let alias_count = read_u64(&mut r)? as usize;
+        let mut alias_lower = Vec::with_capacity(alias_count);
+        let mut alias_node = Vec::with_capacity(alias_count);
+        for _ in 0..alias_count {
+            let node = read_u32(&mut r)?;
+            let len = read_u32(&mut r)? as usize;
+            let mut alias = vec![0u8; len];
+            r.read_exact(&mut alias)?;
+            alias_lower.push(alias);
+            alias_node.push(node);
+        }
+
         Ok(Self {
             nodes,
             names,
@@ -701,6 +776,8 @@ impl SlabIndex {
             sorted_nodes: Vec::new(),
             candidate_cap: DEFAULT_CANDIDATE_CAP,
             by_path: rustc_hash::FxHashMap::default(),
+            alias_lower,
+            alias_node,
         })
     }
 
@@ -715,6 +792,8 @@ impl SlabIndex {
             + self.names_lower.len()
             + self.name_offsets.len() * 4
             + self.dir_ids.len() * 32
+            + self.alias_lower.iter().map(|a| a.len() + 4).sum::<usize>()
+            + self.alias_node.len() * 4
     }
 }
 
@@ -770,6 +849,26 @@ mod tests {
         let index = index_with(&[("README.md", Kind::File)]);
         assert_eq!(index.search("readme", 5).len(), 1);
         assert_eq!(index.search("ReAdMe", 5).len(), 1);
+    }
+
+    #[test]
+    fn an_alias_finds_the_app_under_its_localized_name() {
+        // 微信 must find WeChat.app, which is named WeChat.app on disk.
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/Applications"));
+        index.push(root, Kind::App, "WeChat.app");
+        let node = (index.len() - 1) as u32;
+        index.set_alias(node, "微信");
+
+        let hits = index.search("微信", 10);
+        assert_eq!(hits.len(), 1, "the localized name finds the app");
+        assert_eq!(index.kind(hits[0].node), Kind::App);
+        assert_eq!(index.path(hits[0].node), PathBuf::from("/Applications/WeChat.app"));
+
+        // The bundle name still finds it, once: matching both names must not
+        // return the same app twice.
+        let hits = index.search("wechat", 10);
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

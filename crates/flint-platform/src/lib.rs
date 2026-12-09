@@ -123,6 +123,102 @@ fn classify(_path: &Path, name: &str, is_dir: bool) -> flint_core::Kind {
     }
 }
 
+/// The localized names a macOS application shows, for indexing as search
+/// aliases. The base `Info.plist` carries the development language name; the
+/// per-language `InfoPlist.strings` carry the others - 微信 lives in
+/// `zh-Hans.lproj`, not in `Info.plist`, which is why reading only the plist
+/// finds English for an app the user knows by its Chinese name.
+///
+/// Every language's display name is collected (cheap: a few small files per
+/// app), so a query in any of them finds the app. Returns `None` for a bundle
+/// that is not localized at all - the base name stays the only indexed name.
+#[cfg(target_os = "macos")]
+fn app_display_names(path: &Path) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+
+    // Base name from Info.plist.
+    let plist = path.join("Contents").join("Info.plist");
+    if let Some(text) = std::fs::read_to_string(&plist).ok() {
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            if let Some(value) = plist_value(&text, key) {
+                names.push(value);
+            }
+        }
+    }
+
+    // Localized names from every .lproj. These are the ones that matter for
+    // a user who knows the app by its Chinese name.
+    let resources = path.join("Contents").join("Resources");
+    if let Ok(entries) = std::fs::read_dir(&resources) {
+        for entry in entries.flatten() {
+            let is_lproj = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".lproj"));
+            if !is_lproj {
+                continue;
+            }
+            let strings = entry.path().join("InfoPlist.strings");
+            if let Some(text) = read_strings(&strings) {
+                for key in ["CFBundleDisplayName", "CFBundleName"] {
+                    if let Some(value) = strings_value(&text, key) {
+                        if !names.iter().any(|n| n == &value) {
+                            names.push(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+/// The string that follows `<key>name</key>` in an Info.plist.
+#[cfg(target_os = "macos")]
+fn plist_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let after = text.split(&needle).nth(1)?;
+    let start = after.find("<string>")? + "<string>".len();
+    let rest = &after[start..];
+    let end = rest.find("</string>")?;
+    let value = rest[..end].trim().to_string();
+    if value.is_empty() { None } else { Some(value) }
+}
+
+/// Read an InfoPlist.strings file, which is either UTF-16 (old style, with a
+/// BOM) or UTF-8 (new style). Returns `None` for a file that cannot be read
+/// as text rather than failing the whole app.
+#[cfg(target_os = "macos")]
+fn read_strings(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        String::from_utf16(
+            &bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .ok()
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+/// The string after `"key" = "` in an InfoPlist.strings file.
+#[cfg(target_os = "macos")]
+fn strings_value(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\" = \"");
+    let after = text.split(&needle).nth(1)?;
+    let end = after.find('"')?;
+    let value = after[..end].trim().to_string();
+    if value.is_empty() { None } else { Some(value) }
+}
+
 /// Walk `roots` and fill `index`.
 ///
 /// Single-threaded on purpose: the walk is bound by directory reads, and a
@@ -174,6 +270,22 @@ pub fn scan_into(
                 let kind = classify(&path, name, is_dir);
                 index.push(dir_id, kind, name);
                 stats.entries += 1;
+
+                // An application is found by its localized display name as well
+                // as its bundle name: typing 微信 must find WeChat, which is
+                // named WeChat.app on disk. Files have no equivalent - their
+                // name is whatever their author chose.
+                #[cfg(target_os = "macos")]
+                if kind == flint_core::Kind::App {
+                    if let Some(aliases) = app_display_names(&path) {
+                        let node = (index.len() - 1) as u32;
+                        for alias in aliases {
+                            if alias != name {
+                                index.set_alias(node, &alias);
+                            }
+                        }
+                    }
+                }
 
                 // App bundles are opaque: index the .app, never its contents.
                 if is_dir
