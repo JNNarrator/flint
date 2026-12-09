@@ -1967,6 +1967,11 @@ impl LauncherView {
         }
         self.state.selected = 0;
         self.state.scroll = 0;
+        // The list was just rebuilt (or emptied), so the icon table has to be
+        // rebuilt with it. Skipping this left `row_icons` holding the previous
+        // query's icons: idle rows drew a stale app icon, and the freshly
+        // returned-home list showed blanks.
+        self.refresh_icons();
     }
 
     /// Open a page and record it in recents.
@@ -2241,12 +2246,32 @@ impl LauncherView {
             .list()
             .iter()
             .map(|entry| {
-                let mut item = flint_protocol::LauncherItem::new(
+                let item = flint_protocol::LauncherItem::new(
                     entry.body.item_id(),
                     entry.body.static_title().unwrap_or("页面"),
                 )
                 .subtitle(crate::recents::relative_time(entry.opened_ms, now))
                 .source(RECENTS_SOURCE);
+                // The idle list is made of pages, not files: each entry shows
+                // the glyph of the page it reopens, so a recent row is
+                // recognisable without reading it. Without this the rows draw
+                // blank (and, before the icon cache was kept in step with the
+                // list, a stale app icon from the last query).
+                let icon = match entry.body {
+                    crate::page::PageBody::Settings => flint_protocol::Icon::Symbol {
+                        name: "settings".into(),
+                    },
+                    crate::page::PageBody::Plugins => flint_protocol::Icon::Symbol {
+                        name: "plugin".into(),
+                    },
+                    // A plugin's own page: it is a window the launcher opened,
+                    // so the window glyph says what reopening it means.
+                    crate::page::PageBody::Plugin { .. } => flint_protocol::Icon::Symbol {
+                        name: "window".into(),
+                    },
+                    _ => flint_protocol::Icon::None,
+                };
+                let mut item = item.icon(icon);
                 item.score = 0.0;
                 item.actions.push(flint_protocol::Action::primary(
                     "open",
@@ -2654,8 +2679,17 @@ impl LauncherView {
         }
 
         match self.keymap.resolve(&keystroke.key, modifiers) {
-            Some(Action::MoveUp) => self.state.move_selection(-1),
-            Some(Action::MoveDown) => self.state.move_selection(1),
+            Some(Action::MoveUp) => {
+                self.state.move_selection(-1);
+                // Moving past the bottom of the window scrolls, and the rows
+                // that come into view have no icon resolved yet: they would
+                // draw blank while the first screenful stayed populated.
+                self.refresh_icons();
+            }
+            Some(Action::MoveDown) => {
+                self.state.move_selection(1);
+                self.refresh_icons();
+            }
             Some(Action::Dismiss) => {
                 // Escape closes the innermost layer: detail, then query, then
                 // the window itself. The hide is deferred to the controller
