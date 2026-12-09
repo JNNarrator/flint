@@ -7,7 +7,7 @@
       "summary": "演示插件能做什么：一条示例查询、一个窗口、一个键值存储，以及三种需要确认的高危操作。",
       "repo": "https://github.com/JNNarrator/flint",
       "version": "0.1.0",
-      "release": "v1.3.2",
+      "release": "v1.3.3",
       "commit": "4a7140b",
       "protocol": 1,
       "license": "MIT",
@@ -21,13 +21,13 @@
       "assets": [
         {
           "platform": "macos-aarch64",
-          "file": "example-1.3.2-macos-universal.flintplugin",
-          "sha256": "36639c05567d7ec983f1db8cabedf768f72d609360fc5e48be1489c1dbed9fe6"
+          "file": "example-1.3.3-macos-universal.flintplugin",
+          "sha256": "c715dff7e9e7aa4566d86655fd784cbd5e93ed9d4f5a5125a2365170e4dd9a97"
         },
         {
           "platform": "macos-x86_64",
-          "file": "example-1.3.2-macos-universal.flintplugin",
-          "sha256": "36639c05567d7ec983f1db8cabedf768f72d609360fc5e48be1489c1dbed9fe6"
+          "file": "example-1.3.3-macos-universal.flintplugin",
+          "sha256": "c715dff7e9e7aa4566d86655fd784cbd5e93ed9d4f5a5125a2365170e4dd9a97"
         }
       ]
     }
