@@ -10,3 +10,6 @@ dist/
 
 # Local state
 *.spark
+
+# downloaded dependency sources (gpui upgrade work)
+.temp/
