@@ -1,0 +1,20 @@
+[package]
+name = "flint-plugin-jsonfmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "First real plugin: a JSON formatter with a tree view"
+
+[[bin]]
+name = "flint-plugin-jsonfmt"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+# Keep JSON object keys in document order - the tree must follow the
+# document, not a sorted alphabetical order.
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[dev-dependencies]
+flint-host = { path = "../flint-host" }
+flint-protocol = { path = "../flint-protocol" }

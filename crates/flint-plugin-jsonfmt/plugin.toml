@@ -1,0 +1,15 @@
+schema = "spark/1"
+id = "dev.flint.jsonfmt"
+name = "JSON 格式化器"
+version = "0.1.0"
+description = "输入 JSON 实时格式化成树；可 open 文件路径 从文件载入"
+entry = "flint-plugin-jsonfmt"
+# The formatter's window is its own OS window: the split editor + tree does not
+# fit the launcher's page, so the plugin declares detached rather than being
+# forced into attached mode by a host-wide setting.
+window = "detached"
+# ui.window: the formatter's own window. fs.read: loading a document from
+# disk. Both are requested only when the feature is used, and fs.read asks
+# the user once before any file is read.
+capabilities = ["ui.window", "fs.read"]
+keyword = "json"
