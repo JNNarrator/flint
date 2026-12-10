@@ -123,6 +123,13 @@ pub struct Theme {
     pub separator: u32,
     pub hint_text: u32,
     pub accent: u32,
+    // JSON syntax highlighting for the formatter editor.
+    pub json_key: u32,
+    pub json_string: u32,
+    pub json_number: u32,
+    pub json_punct: u32,
+    /// A soft accent for hovers and button chips.
+    pub accent_soft: u32,
 }
 
 impl Theme {
@@ -162,6 +169,11 @@ impl Theme {
                 separator: 0xFFFFFF16,
                 hint_text: 0x8A8A90FF,
                 accent: 0xE8743BFF,
+                json_key: 0xFF7BA8FF,
+                json_string: 0x7BD88FFF,
+                json_number: 0xE8C27AFF,
+                json_punct: 0x9CA0A8FF,
+                accent_soft: 0x3A2E28FF,
             },
             Appearance::Light => Self {
                 appearance,
@@ -188,6 +200,11 @@ impl Theme {
                 separator: 0x00000014,
                 hint_text: 0x8A8A90FF,
                 accent: 0xC2410CFF,
+                json_key: 0xC2577AFF,
+                json_string: 0x6FA86BFF,
+                json_number: 0xC98A4DFF,
+                json_punct: 0x8A6E70FF,
+                accent_soft: 0x4A3A30FF,
             },
         }
     }

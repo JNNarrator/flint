@@ -8,21 +8,22 @@
 //! Both modes render the same `View` from the same plugin, which is the point:
 //! where a window lives is a user preference, not a plugin concern.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use flint_host::Engine;
-use flint_protocol::{View, WindowEvent, WindowEventKind};
+use flint_protocol::{NoticeLevel, TreeNode, View, WindowEvent, WindowEventKind};
 use gpui::{
     App, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
     Styled, Window, div, prelude::*, px,
 };
 
-use crate::gpui_window::{color, page_input_row, view_pane};
+use crate::gpui_window::{color, view_pane};
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
-const WINDOW_WIDTH: f32 = 560.0;
+const WINDOW_WIDTH: f32 = 960.0;
 
 /// Everything a detached window needs to exist.
 ///
@@ -36,6 +37,8 @@ pub struct WindowSpec {
     pub input_label: String,
     pub input: String,
     pub view: View,
+    /// The plugin's requested initial size, if any.
+    pub size_hint: Option<(u32, u32)>,
     /// Palette to draw with, resolved by the caller from the user's preference.
     pub appearance: crate::theme::Appearance,
     /// Set to false when the window goes away.
@@ -56,7 +59,48 @@ pub struct PluginWindowView {
     title: String,
     input_label: String,
     input: String,
+    /// Caret column in the input, so arrows and clicks can move it. The input is
+    /// hand-drawn (for the input method), so the caret is ours to track.
+    caret: usize,
     view: Option<View>,
+    /// The plugin's requested initial size, kept for re-opening.
+    size_hint: Option<(u32, u32)>,
+    /// Editor/tree split ratio, shared with the window-level drag listener
+    /// (a 'static closure cannot borrow `self`).
+    split_ratio: std::sync::Arc<std::sync::Mutex<f32>>,
+    /// Select-all in the editor: whole input selected until the next edit.
+    select_all: bool,
+    /// Selection anchor: a caret move with Shift extends from here; a plain
+    /// move collapses to it. Selection is [anchor, caret] - Zed's degenerate-
+    /// selection model, so there is one concept of "selected", not two.
+    selection_anchor: Option<usize>,
+    /// Where the caret bar is drawn, gliding toward `caret` each frame. Zed's
+    /// cursor_animation: the bar eases to its new position instead of jumping,
+    /// which is most of what "smooth" feels like.
+    caret_display: f32,
+    /// Whether a mouse drag is selecting text in the editor.
+    dragging: bool,
+    /// The measured advance width of one monospace character (Menlo 13px),
+    /// resolved from the text system at render time. Zed maps clicks through
+    /// the text layout's measured bounds; without this the 7.8px constant was
+    /// a guess that drifted from the real font metrics.
+    char_width: f32,
+    /// Drag state for the splitter: where it started and what ratio that was.
+    drag_start: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
+    /// Nodes expanded in a tree view, keyed by their dotted path ("a.b.c"). A
+    /// tree is data plus a view state: the plugin hands over the document, the
+    /// host decides what is open.
+    tree_expanded: HashSet<String>,
+    /// The tree's search filter. Empty shows everything.
+    tree_search: String,
+    /// What was just copied from the tree, shown briefly so a copy is felt.
+    copied_node: Option<String>,
+    /// Whether the tree has been auto-expanded once. Without this, collapse
+    /// all empties the set and the next render "helpfully" expands it again -
+    /// collapse all would do nothing.
+    tree_auto_expanded: bool,
+    /// Focus for the tree's search box, separate from the editor's input.
+    search_focus: FocusHandle,
     focus_handle: FocusHandle,
     caret_on: bool,
     pending: Option<(Instant, String)>,
@@ -71,6 +115,9 @@ pub struct PluginWindowView {
 
 impl PluginWindowView {
     pub fn new(engine: Arc<Engine>, spec: WindowSpec, cx: &mut Context<Self>) -> Self {
+        // Kept before the destructuring moves `spec`: the persisted input is
+        // read after it, and a moved field cannot be read again.
+        let initial_input = spec.input.clone();
         let WindowSpec {
             source,
             window,
@@ -78,6 +125,7 @@ impl PluginWindowView {
             input_label,
             input,
             view,
+            size_hint,
             appearance,
             alive,
         } = spec;
@@ -109,6 +157,23 @@ impl PluginWindowView {
                 .ok();
         }
 
+        // A reopened window comes back with what was typed last time: the input
+        // is persisted per plugin + window, so minimizing and closing are not
+        // lossy.
+        // The persistence directory must exist before any write; fs::write
+        // does not create parent directories, so without this every save was
+        // a silent failure and every reopen started empty.
+        let _ = std::fs::create_dir_all("/tmp/flint-plugin-input");
+        let loaded = {
+            // Keyed by plugin only: the window id increments on every open,
+            // so including it would make each reopen a fresh file that never
+            // holds what the previous session typed.
+            let path = std::path::Path::new("/tmp/flint-plugin-input")
+                .join(format!("{}.txt", sanitize(&source)));
+            std::fs::read_to_string(&path).unwrap_or_else(|_| initial_input)
+        };
+        // Read again for the reopen re-query: the literal below moves `loaded`.
+        let loaded_snapshot = loaded.clone();
         let view = Self {
             appearance,
             engine,
@@ -116,8 +181,22 @@ impl PluginWindowView {
             window,
             title,
             input_label,
-            input,
+            input: loaded,
+            caret: 0,
             view: Some(view),
+            size_hint,
+            split_ratio: std::sync::Arc::new(std::sync::Mutex::new(0.5)),
+            select_all: false,
+            selection_anchor: None,
+            caret_display: 0.0,
+            dragging: false,
+            char_width: 7.8,
+            drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tree_expanded: HashSet::new(),
+            tree_search: String::new(),
+            copied_node: None,
+            tree_auto_expanded: false,
+            search_focus: cx.focus_handle(),
             focus_handle: cx.focus_handle(),
             caret_on: true,
             pending: None,
@@ -126,6 +205,7 @@ impl PluginWindowView {
             close_requested: false,
             alive,
         };
+
         view.start_timers(cx);
         view
     }
@@ -145,6 +225,13 @@ impl PluginWindowView {
                         let mut dirty = false;
                         if blink {
                             view.caret_on = !view.caret_on;
+                            dirty = true;
+                        }
+                        // The caret bar glides toward its target each frame:
+                        // easing toward it makes arrow keys feel smooth
+                        // instead of teleporting (Zed's cursor_animation).
+                        if (view.caret as f32 - view.caret_display).abs() > 0.5 {
+                            view.caret_display += (view.caret as f32 - view.caret_display) * 0.3;
                             dirty = true;
                         }
                         if let Some((at, _)) = &view.pending
@@ -173,6 +260,11 @@ impl PluginWindowView {
 
     fn queue(&mut self) {
         self.pending = Some((Instant::now(), self.input.clone()));
+        // Typing is persisted too, not just toolbar actions: a crash or a
+        // close mid-thought should not lose the sentence being written.
+        let path = std::path::Path::new("/tmp/flint-plugin-input")
+            .join(format!("{}.txt", sanitize(&self.source)));
+        let _ = std::fs::write(&path, &self.input);
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,8 +274,121 @@ impl PluginWindowView {
                 self.close_requested = true;
                 window.remove_window();
             }
+            // Arrows move the caret. The input is hand-drawn, so without this
+            // the cursor is pinned at the end and editing in the middle is
+            // impossible.
+            // Arrows move the caret. gpui names them "left"/"right"; matching
+            // both spellings costs nothing and survives a framework rename.
+            "left" | "arrowleft" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.caret.saturating_sub(1);
+                cx.notify();
+            }
+            "right" | "arrowright" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = (self.caret + 1).min(self.input.chars().count());
+                cx.notify();
+            }
+            // Up/down move between lines: to the start of the previous/next
+            // line, clamped at the document ends. Without these the arrows
+            // half-work - left/right only.
+            "up" | "arrowup" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                // The previous line's start: scan back from this line's start.
+                let line_start = caret_line_start(&self.input, self.caret);
+                let prev = if line_start == 0 {
+                    0
+                } else {
+                    self.input[..line_start - 1].rfind('\n').map_or(0, |i| i + 1)
+                };
+                // Same column on the previous line, clamped.
+                let column = self.caret - self.input[..line_start].chars().count();
+                let prev_line: String = self.input[prev..].to_string();
+                let clamped = column.min(prev_line.chars().count());
+                let placed: String = prev_line.chars().take(clamped).collect();
+                self.caret = self.input[..prev].chars().count() + placed.chars().count();
+                cx.notify();
+            }
+            "down" | "arrowdown" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                // The next line, at the same column: an editor that jumps to a
+                // line's start on every down press loses the column the user
+                // was aiming at.
+                let line_start = caret_line_start(&self.input, self.caret);
+                let column = self.caret - self.input[..line_start].chars().count();
+                let next = match self.input[line_start..].find('\n') {
+                    Some(i) => line_start + i + 1,
+                    None => self.input.len(),
+                };
+                let next_line: String = self.input[next..].to_string();
+                let clamped = column.min(next_line.chars().count());
+                let placed: String = next_line.chars().take(clamped).collect();
+                self.caret = self.input[..next].chars().count() + placed.chars().count();
+                cx.notify();
+            }
+            // Copy / paste. The editor is hand-drawn, so without these the only
+            // way to move text in or out is the toolbar - and a user who reaches
+            // for ⌘C gets nothing.
+            // Select all: the one editing shortcut a text editor cannot be
+            // without. The whole input becomes selected until the next edit.
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "a" => {
+                self.select_all = true;
+                self.caret = 0;
+                cx.notify();
+            }
+            _ if event.keystroke.modifiers.platform
+                && event.keystroke.key == "c" =>
+            {
+                if self.select_all {
+                    let _ = flint_platform::copy_to_clipboard(&self.input);
+                } else if let Some(anchor) = self.selection_anchor {
+                    // Copy the selection: [min, max) of the anchor and caret.
+                    let lo = anchor.min(self.caret);
+                    let hi = anchor.max(self.caret);
+                    let selected: String = self.input.chars().skip(lo).take(hi - lo).collect();
+                    let _ = flint_platform::copy_to_clipboard(&selected);
+                } else {
+                    self.copy_input();
+                }
+                cx.notify();
+            }
+            _ if event.keystroke.modifiers.platform
+                && event.keystroke.key == "v" =>
+            {
+                self.paste(cx);
+            }
+            // Enter breaks the line. Without this the key is a control key with no
+            // key_char, so it fell through to the typing branch and did nothing -
+            // a JSON document could never be multiline.
+            "enter" => {
+                self.select_all = false;
+                self.selection_anchor = None;
+                let before: String = self.input.chars().take(self.caret).collect();
+                let after: String = self.input.chars().skip(self.caret).collect();
+                self.input = format!("{before}\n{after}");
+                self.caret += 1;
+                self.queue();
+                cx.notify();
+            }
             "backspace" => {
-                self.input.pop();
+                self.select_all = false;
+                self.selection_anchor = None;
+                if self.caret > 0 {
+                    // Delete the character before the caret, keeping it in place
+                    // relative to what is left of it.
+                    let before: String = self.input.chars().take(self.caret - 1).collect();
+                    let after: String = self.input.chars().skip(self.caret).collect();
+                    self.input = before + &after;
+                    self.caret -= 1;
+                }
                 self.queue();
                 cx.notify();
             }
@@ -197,16 +402,569 @@ impl PluginWindowView {
                     .filter(|c| !c.is_control())
                     .collect();
                 if !typed.is_empty() {
-                    for c in typed {
-                        self.input.push(c);
-                    }
+                    self.select_all = false;
+                    self.selection_anchor = None;
+                    // Insert at the caret, not the end: typing in the middle of
+                    // a document must edit the middle, not append.
+                    let inserted: String = typed.into_iter().collect();
+                    let before: String = self.input.chars().take(self.caret).collect();
+                    let after: String = self.input.chars().skip(self.caret).collect();
+                    self.input = format!("{before}{inserted}{after}");
+                    self.caret += inserted.chars().count();
                     self.queue();
                     cx.notify();
                 }
             }
         }
     }
+
+    /// The split body: editor on the left, tree on the right. The right pane
+    /// shows a notice until the JSON is valid, but the two are always side by
+    /// side - hiding the editor until then is where typed text gets lost.
+    fn editor_pane(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        // The split is draggable: a grab strip between the two panes, like any
+        // real tool's splitter. The ratio is clamped so neither pane can vanish.
+        let editor_w = px(*self.split_ratio.lock().unwrap_or_else(|e| e.into_inner()) * 900.0);
+        div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .child(self.input_editor(theme, cx).w(editor_w))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .cursor_pointer()
+                    .bg(color(theme.separator))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener({
+                            let drag = self.drag_start.clone();
+                            let ratio = self.split_ratio.clone();
+                            move |_view: &mut Self, e: &gpui::MouseDownEvent, _w, _c| {
+                                *drag.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((e.position.x / px(1.0), *ratio.lock().unwrap_or_else(|e| e.into_inner())));
+                            }
+                        }),
+                    ),
+            )
+            .child(div().flex_1().child(self.tree_pane(theme, cx)))
+    }
+
+    /// Pretty-print the input, push it back, and let the plugin re-parse.
+    fn format(&mut self, cx: &mut Context<Self>) {
+        if self.input.is_empty() {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&self.input) {
+            self.set_input(&serde_json::to_string_pretty(&value).unwrap_or_default(), cx);
+        }
+    }
+
+    /// Compact the input, push it back, and let the plugin re-parse.
+    fn minify(&mut self, cx: &mut Context<Self>) {
+        if self.input.is_empty() {
+            return;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&self.input) {
+            self.set_input(&serde_json::to_string(&value).unwrap_or_default(), cx);
+        }
+    }
+
+    /// Copy the raw input to the clipboard.
+    fn copy_input(&self) {
+        if self.input.is_empty() {
+            return;
+        }
+        let _ = flint_platform::copy_to_clipboard(&self.input);
+    }
+
+    /// Paste the clipboard into the input at the caret.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        self.select_all = false;
+        self.selection_anchor = None;
+        if let Ok(contents) = flint_platform::clipboard_text() {
+            if contents.is_empty() {
+                return;
+            }
+            let before: String = self.input.chars().take(self.caret).collect();
+            let after: String = self.input.chars().skip(self.caret).collect();
+            self.input = format!("{before}{contents}{after}");
+            self.caret += contents.chars().count();
+            self.queue();
+            cx.notify();
+        }
+    }
+
+    /// Replace the input text and re-ask the plugin, keeping the caret at the
+    /// end (the text it just produced is what the user now reads). The text is
+    /// persisted so a reopened window starts where the user left off.
+    fn set_input(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.input = text.to_string();
+        self.caret = self.input.chars().count();
+        let _ = self.tx.send(text.to_string());
+        let path = std::path::Path::new("/tmp/flint-plugin-input")
+            .join(format!("{}.txt", sanitize(&self.source)));
+        let _ = std::fs::write(&path, text);
+        cx.notify();
+    }
+
+    /// The window's input editor: a line-number gutter beside syntax-highlighted
+    /// JSON text, with a caret drawn at its column. A click moves the caret.
+    fn input_editor(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        // Empty: a placeholder and a caret, nothing else - no gutter of one
+        // number, no highlight block floating beside nothing.
+        if self.input.is_empty() {
+            return div()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(crate::gpui_window::INPUT_PADDING_X))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from(self.input_label.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(crate::gpui_window::INPUT_PADDING_X))
+                        .child(
+                            div()
+                                .w(px(1.5))
+                                .h(px(18.0))
+                                .mx(px(0.5))
+                                .rounded(px(1.0))
+                                .bg(color(theme.input_text)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from("输入 JSON…")),
+                        ),
+                );
+        }
+
+        let lines: Vec<&str> = self.input.split('\n').collect();
+
+        // The gutter: one number per line.
+        let mut gutter = div().flex().flex_col().w(px(34.0));
+        for (i, _line) in lines.iter().enumerate() {
+            gutter = gutter.child(
+                div()
+                    .h(px(20.0))
+                    .text_size(px(11.5))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from((i + 1).to_string())),
+            );
+        }
+
+        // The text: each line highlighted, caret bar at its column. The caret
+        // is a global character count; each line needs its own offset so the
+        // bar can land mid-line, which is what a click sets.
+        // The bar is drawn at `caret_display`, which glides toward `caret`:
+        // the easing is what makes arrow keys feel smooth.
+        let display_caret = self.caret_display.round() as usize;
+        let mut body = div().flex().flex_col().flex_1();
+        let mut offset = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            let is_current = i == caret_line(&self.input, self.caret);
+            // A selection covers the rows between the anchor and the caret;
+            // a caret alone covers its own row.
+            let in_selection = self.select_all
+                    || self.selection_anchor.map(|anchor| {
+                        let lo = anchor.min(self.caret) as usize;
+                        let hi = anchor.max(self.caret) as usize;
+                        let row_lo = caret_line(&self.input, lo);
+                        let row_hi = caret_line(&self.input, hi);
+                        i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
+                    }).unwrap_or(false)
+                    || is_current;
+            let line_caret = display_caret.saturating_sub(offset);
+            // Each row handles its own click: gpui routes the event to the
+            // row under the cursor, so there is no global y->line math to drift.
+            // The row knows its own text start (pl 6 + guides depth*14).
+            let depth = line.chars().take_while(|c| *c == ' ').count() / 2;
+            let mut row = div()
+                .flex()
+                .items_center()
+                .text_size(px(13.0))
+                .h(px(20.0))
+                .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |view: &mut Self, event: &gpui::MouseDownEvent, _w, cx| {
+                        let text_x = 6.0 + depth as f32 * 14.0;
+                        let x = event.position.x / px(1.0) - text_x;
+                        let column = (x / view.char_width).max(0.0) as usize;
+                        view.select_all = false;
+                        view.selection_anchor = None;
+                        view.caret = offset + column.min(line.chars().count());
+                        view.selection_anchor = Some(view.caret);
+                        view.dragging = true;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |view: &mut Self, event: &gpui::MouseMoveEvent, _w, cx| {
+                    if view.dragging {
+                        let text_x = 6.0 + depth as f32 * 14.0;
+                        let x = event.position.x / px(1.0) - text_x;
+                        let column = (x / view.char_width).max(0.0) as usize;
+                        view.caret = offset + column.min(line.chars().count());
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _e, _w, _c| {
+                        view.dragging = false;
+                    }),
+                );
+            row = row.child(
+                json_highlighted(line, line_caret, is_current && !self.select_all, theme)
+                    .font_family(SharedString::from("Menlo")),
+            );
+            body = body.child(row);
+            offset += line.chars().count() + 1;
+        }
+
+        div()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(crate::gpui_window::INPUT_PADDING_X))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(SharedString::from(self.input_label.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .cursor_text()
+
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|view: &mut Self, _e, _w, cx| {
+                            view.paste(cx);
+                        }),
+                    )
+                    .child(gutter)
+                    .child(div().h(px(1.0)).bg(color(theme.separator)))
+                    .child(body),
+            )
+    }
+
+    /// The split body: editor on the left, tree on the right.
+    fn tree_split(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .child(self.input_editor(theme, cx).w(px(280.0)))
+            .child(div().w(px(1.0)).bg(color(theme.separator)))
+            .child(div().flex_1().child(self.tree_pane(theme, cx)))
+    }
+/// The right pane: a search box over a tree, with expand-all / collapse-all.
+fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
+    let query = self.tree_search.to_ascii_lowercase();
+    let count = self.view.as_ref().map(|v| match v {
+        View::Tree { root } => root.size(),
+        _ => 0,
+    }).unwrap_or(0);
+
+    let has_tree = self.view.as_ref().is_some_and(|v| matches!(v, View::Tree { .. }));
+    let mut pane = div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .px(px(crate::gpui_window::INPUT_PADDING_X))
+        .py(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(theme.item_text))
+                        .child(SharedString::from("树形视图")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from(format!("{count} 节点"))),
+                )
+                .child(tool_button("展开全部", theme, cx, Box::new(|v: &mut PluginWindowView, _cx| {
+                    v.expand_all()
+                }), has_tree))
+                .child(tool_button("折叠全部", theme, cx, Box::new(|v: &mut PluginWindowView, _cx| {
+                    v.collapse_all()
+                }), has_tree))
+                .when_some(self.copied_node.as_ref(), |el, just_copied| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(color(theme.accent))
+                            .child(SharedString::from(format!("已复制：{just_copied}"))),
+                    )
+                }),
+        );
+
+    if !has_tree {
+        // Nothing parsed yet: say so rather than showing a black rectangle.
+        pane = pane.child(
+            div()
+                .flex_1()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from("输入 JSON 后在这里展示树形结构")),
+                ),
+        );
+    }
+    if let Some(flint_protocol::View::Tree { root }) = &self.view {
+        pane = pane.child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .child(tree_node_row(
+                    root,
+                    String::new(),
+                    0,
+                    &self.tree_expanded,
+                    &query,
+                    theme,
+                    cx,
+                )),
+        );
+    }
+    pane
 }
+
+/// Open every node in the tree.
+fn expand_all(&mut self) {
+    if let Some(View::Tree { root }) = &self.view {
+        collect_paths(root, String::new(), &mut self.tree_expanded);
+    }
+}
+
+/// Close every node.
+fn collapse_all(&mut self) {
+    self.tree_expanded.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TokenKind {
+    Key,
+    String,
+    Number,
+    Punct,
+    Plain,
+}
+
+/// Flush one token into the segment list.
+fn push_segment(
+    segments: &mut Vec<(String, u32)>,
+    buf: &mut String,
+    kind: TokenKind,
+    theme: Theme,
+) {
+    if !buf.is_empty() {
+        let color = match kind {
+            TokenKind::Key => theme.json_key,
+            TokenKind::String => theme.json_string,
+            TokenKind::Number => theme.json_number,
+            TokenKind::Punct => theme.json_punct,
+            TokenKind::Plain => theme.item_text,
+        };
+        segments.push((buf.clone(), color));
+        buf.clear();
+    }
+}
+
+/// Every dotted path in the tree, for expand-all.
+fn collect_paths(node: &TreeNode, path: String, out: &mut HashSet<String>) {
+    let self_path = if path.is_empty() {
+        node.key.clone()
+    } else {
+        format!("{path}.{}", node.key)
+    };
+    if !node.children.is_empty() {
+        out.insert(self_path.clone());
+        for child in &node.children {
+            collect_paths(child, self_path.clone(), out);
+        }
+    }
+}
+
+/// A plugin id is not a safe filename: turn it into one.
+fn sanitize(id: &str) -> String {
+    id.replace('.', "_").replace(':', "_").replace('/', "_")
+}
+
+/// The byte offset of the line the offset sits on. `offset` is a character
+/// count; slicing by it would panic on multibyte input, so walk characters.
+fn caret_line_start(input: &str, offset: usize) -> usize {
+    let mut byte = 0;
+    let mut chars = 0;
+    for (i, c) in input.char_indices() {
+        if chars >= offset {
+            return input[..i].rfind('\n').map_or(0, |j| j + 1);
+        }
+        chars += 1;
+        byte = i;
+    }
+    input[..byte].rfind('\n').map_or(0, |j| j + 1)
+}
+
+/// Is this keystroke a copy/paste modifier (⌘ on macOS, Ctrl elsewhere)?
+fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        keystroke.modifiers.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        keystroke.modifiers.control
+    }
+}
+
+fn caret_line(input: &str, caret: usize) -> usize {
+    // caret is a character count; slicing by it would panic the moment the
+    // input holds a multibyte character (Chinese keys are valid JSON). Walk
+    // characters instead.
+    input.chars().take(caret).filter(|c| *c == '\n').count()
+}
+
+/// One editor line: JSON syntax highlighted segment by segment.
+///
+/// Keys are the word before a colon outside a string; strings are quoted runs;
+/// numbers and punctuation get their own colors. A per-line walk rather than a
+/// full parser - enough to read a document at a glance.
+fn json_highlighted(
+    line: &str,
+    caret: usize,
+    is_current: bool,
+    theme: Theme,
+) -> gpui::Div {
+    let mut segments: Vec<(String, u32)> = Vec::new();
+    let mut buf = String::new();
+    let mut in_string = false;
+
+    let mut flush = |buf: &mut String, kind: TokenKind, theme: &Theme, segments: &mut Vec<(String, u32)>| {
+        if !buf.is_empty() {
+            let color = match kind {
+                TokenKind::Key => theme.json_key,
+                TokenKind::String => theme.json_string,
+                TokenKind::Number => theme.json_number,
+                TokenKind::Punct => theme.json_punct,
+                TokenKind::Plain => theme.item_text,
+            };
+            segments.push((buf.clone(), color));
+            buf.clear();
+        }
+    };
+
+    for c in line.chars() {
+        match c {
+            '"' => {
+                // The word before this quote, if any, ends as plain: it is a
+                // key only when a colon follows it.
+                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
+                in_string = !in_string;
+                buf.push(c);
+            }
+            ':' if !in_string => {
+                // The buffer is the key: flush it as one, then the colon as
+                // punctuation. Without this keys rendered as plain white.
+                flush(&mut buf, TokenKind::Key, &theme, &mut segments);
+                segments.push((":".to_string(), theme.json_punct));
+            }
+            _ if in_string => {
+                buf.push(c);
+            }
+            _ if c.is_ascii_digit() => {
+                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
+                buf.push(c);
+            }
+            _ => {
+                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
+                if c.is_whitespace() {
+                    segments.push((c.to_string(), theme.item_text));
+                } else {
+                    segments.push((c.to_string(), theme.json_punct));
+                }
+            }
+        }
+    }
+    flush(&mut buf, if in_string { TokenKind::String } else { TokenKind::Plain }, &theme, &mut segments);
+
+    // A run of digits is a number: the walk above cannot know whether a digit
+    // run ends until the next character, so reclassify whole-digit segments.
+    for seg in segments.iter_mut() {
+        if !seg.0.is_empty() && seg.0.chars().all(|c| c.is_ascii_digit()) {
+            seg.1 = theme.json_number;
+        }
+    }
+
+    // Build the row: each segment is split at the caret so the bar renders
+    // at any character position, not just between segments. Without this the
+    // bar only appeared at segment boundaries - and most segments are several
+    // characters, so the caret was almost never visible.
+    let mut row = div().flex().items_center();
+    let mut col = 0usize;
+    for (text, seg_color) in segments.iter() {
+        if is_current && col < caret && col + text.chars().count() > caret {
+            // The caret falls inside this segment: split it.
+            let chars: Vec<char> = text.chars().collect();
+            let before: String = chars.iter().take(caret - col).collect();
+            let after: String = chars.iter().skip(caret - col).collect();
+            row = row.child(
+                div().text_color(color(*seg_color)).child(SharedString::from(before)),
+            );
+            row = row.child(caret_bar(theme));
+            row = row.child(
+                div().text_color(color(*seg_color)).child(SharedString::from(after)),
+            );
+        } else {
+            row = row.child(
+                div().text_color(color(*seg_color)).child(SharedString::from(text.clone())),
+            );
+        }
+        col += text.chars().count();
+    }
+    if is_current && col == caret {
+        row = row.child(caret_bar(theme));
+    }
+    if is_current && segments.is_empty() && caret == 0 {
+        row = row.child(caret_bar(theme));
+    }
+    row
+}
+
+fn caret_bar(theme: Theme) -> gpui::Div {
+    div()
+        .w(px(1.5))
+        .h(px(18.0))
+        .mx(px(0.5))
+        .rounded(px(1.0))
+        .bg(color(theme.input_text))
+}
+
 
 impl Drop for PluginWindowView {
     fn drop(&mut self) {
@@ -218,7 +976,43 @@ impl Drop for PluginWindowView {
 }
 
 impl Render for PluginWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Measure the monospace advance width from the text system: Zed's hit-test
+        // uses the font's real metrics, not a hardcoded constant.
+        let font = gpui::font("Menlo");
+        let font_id = window.text_system().resolve_font(&font);
+        if let Ok(width) = window.text_system().em_width(font_id, px(13.0)) {
+            self.char_width = width / px(1.0);
+        }
+
+        // While dragging the splitter, capture mouse moves at the window level:
+        // the strip is 12px, and a fast drag leaves it - the window listener
+        // keeps the ratio following the cursor anywhere on screen. Registered
+        // per frame, so it exists exactly while a drag is in progress.
+        if self.drag_start.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            let drag = self.drag_start.clone();
+            let ratio = self.split_ratio.clone();
+            // The window listener gets &mut App, not the view's Context: notify
+            // through the entity id captured here.
+            let entity = cx.entity_id();
+            window.on_mouse_event(
+                move |event: &gpui::MouseMoveEvent, _phase, _win, cx| {
+                    if let Some((start_x, start_ratio)) =
+                        *drag.lock().unwrap_or_else(|e| e.into_inner())
+                    {
+                        let dx = event.position.x / px(1.0) - start_x;
+                        *ratio.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (start_ratio + dx / 900.0).clamp(0.2, 0.8);
+                        cx.notify(entity);
+                    }
+                },
+            );
+            let drag_for_up = self.drag_start.clone();
+            window.on_mouse_event(move |_event: &gpui::MouseUpEvent, _phase, _win, _cx| {
+                *drag_for_up.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            });
+        }
+
         // Solid, not frosted: a detached window has no blur behind it to tint -
         // the launcher's vibrancy comes from a GPUI window background this one
         // does not use. A translucent panel here just shows the desktop through
@@ -252,23 +1046,50 @@ impl Render for PluginWindowView {
                     ),
             )
             .child(
-                // Close button: the only control this window needs.
+                // Minimize, then close: a window the user only wants out of
+                // the way should come back with its input intact, so minimize is
+                // not a loss.
                 div()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(5.0))
-                    .hover(|style| style.bg(color(theme.item_selected_bg)))
-                    .text_size(px(12.0))
-                    .text_color(color(theme.hint_text))
-                    .child(SharedString::from("✕"))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_view: &mut Self, _event, window, _cx| {
-                            window.remove_window();
-                        }),
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .hover(|style| style.bg(color(theme.item_selected_bg)))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.hint_text))
+                            .child(SharedString::from("–"))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|_view: &mut Self, _event, window, _cx| {
+                                    window.minimize_window();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .hover(|style| style.bg(color(theme.item_selected_bg)))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.hint_text))
+                            .child(SharedString::from("✕"))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|_view: &mut Self, _event, window, _cx| {
+                                    window.remove_window();
+                                }),
+                            ),
                     ),
             )
             // Dragging the bar moves the window, exactly like a native one.
@@ -298,17 +1119,311 @@ impl Render for PluginWindowView {
             .border_color(color(theme.panel_border))
             .bg(color(theme.panel))
             .child(title_bar)
+            .child(toolbar(theme, self, cx))
             .child(div().h(px(1.0)).bg(color(theme.separator)))
-            .child(page_input_row(
-                &self.input_label,
-                &self.input,
-                self.caret_on,
-                theme,
-            ))
-            .child(div().h(px(1.0)).bg(color(theme.separator)))
-            .child(view_pane(self.view.as_ref(), theme))
+            // The editor and the tree are always side by side: the tree is
+            // empty until JSON is valid, but the editor is usable from the
+            // first keystroke, and hiding it until then is the worst place to
+            // lose what was typed.
+            .child({
+                // A freshly parsed tree starts open: a formatter the user has to
+                // click "展开全部" to see anything hides its answer.
+                if self.view.as_ref().is_some_and(|v| matches!(v, View::Tree { .. }))
+                    && !self.tree_auto_expanded
+                    && self.tree_expanded.is_empty()
+                {
+                    if let Some(View::Tree { root }) = &self.view {
+                        collect_paths(root, String::new(), &mut self.tree_expanded);
+                    }
+                    self.tree_auto_expanded = true;
+                }
+                self.editor_pane(theme, cx)
+            })
     }
 }
+
+/// The top bar: title, a valid/invalid badge, and the actions.
+///
+/// Format and minify re-parse the input through serde_json and push the result
+/// back into the editor; copy writes the raw input to the clipboard. All three
+/// are host operations - the plugin only ever sees text.
+fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowView>) -> gpui::Div {
+    // The title lives in the window's own title bar; repeating it here would be
+    // noise. The badge is the one thing this bar adds: what the input parses to.
+    let empty = view.input.is_empty();
+    let (badge, badge_color) = if empty {
+        ("空", theme.hint_text)
+    } else {
+        match &view.view {
+            Some(View::Tree { .. }) => ("合法", theme.accent),
+            Some(View::Notice { level: NoticeLevel::Error, .. }) => ("非法", theme.accent),
+            _ => ("—", theme.hint_text),
+        }
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(38.0))
+        .px(px(14.0))
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(10.0))
+                .text_size(px(11.0))
+                .text_color(color(badge_color))
+                .bg(color(theme.item_selected_bg))
+                .child(SharedString::from(badge)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(tool_button("格式化", theme, cx, Box::new(|v: &mut PluginWindowView, cx| v.format(cx)), !empty))
+                .child(tool_button("压缩", theme, cx, Box::new(|v: &mut PluginWindowView, cx| v.minify(cx)), !empty))
+                .child(tool_button("复制", theme, cx, Box::new(|_v: &mut PluginWindowView, _cx| ()), false))
+                .child(div().w(px(1.0)).h(px(18.0)).bg(color(theme.separator)))
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(color(theme.panel))
+                        .bg(color(theme.accent))
+                        .child(SharedString::from("执行 ⌘↩"))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|view: &mut PluginWindowView, _e, _w, cx| {
+                                view.format(cx);
+                                cx.notify();
+                            }),
+                        ),
+                ),
+        )
+}
+
+/// One small toolbar button.
+fn tool_button(
+    label: &str,
+    theme: Theme,
+    cx: &mut Context<PluginWindowView>,
+    action: Box<dyn Fn(&mut PluginWindowView, &mut Context<PluginWindowView>)>,
+    enabled: bool,
+) -> gpui::Div {
+    let fg = if enabled { theme.item_text } else { theme.hint_text };
+    div()
+        .flex()
+        .items_center()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .text_color(color(fg))
+        .bg(color(theme.item_selected_bg))
+        .hover(move |style| {
+            if enabled {
+                style.bg(color(theme.accent_soft))
+            } else {
+                style
+            }
+        })
+        .child(SharedString::from(label.to_string()))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |view: &mut PluginWindowView, _e, _w, cx| {
+                action(view, cx);
+                cx.notify();
+            }),
+        )
+}
+
+/// One node of the tree, rendered with its children when expanded.
+///
+/// The path is the dotted key of this node from the root ("a.b.c"), which is
+/// what expand/collapse and the search filter key on: a node is only
+/// reachable when its ancestors are open, and a search that matches a deep
+/// node has to open the path to it.
+fn tree_node_row(
+    node: &TreeNode,
+    path: String,
+    depth: usize,
+    expanded: &HashSet<String>,
+    query: &str,
+    theme: Theme,
+    cx: &mut Context<PluginWindowView>,
+) -> gpui::Div {
+    let self_path = if path.is_empty() {
+        node.key.clone()
+    } else {
+        format!("{path}.{}", node.key)
+    };
+    let descendant_matches = query.is_empty()
+        || node.children.iter().any(|child| subtree_matches(child, query));
+    let visible = query.is_empty()
+        || node.key.to_ascii_lowercase().contains(query)
+            || node.value.to_ascii_lowercase().contains(query)
+            || descendant_matches;
+    if !visible {
+        return div().child(SharedString::from(""));
+    }
+
+    // While searching, a matching path is open so the match is visible rather
+    // than hidden behind a collapsed parent.
+    let is_open = expanded.contains(&self_path) || !query.is_empty();
+    let has_children = !node.children.is_empty();
+
+    // The root comes from the plugin with an empty key; rendering its own row
+    // would show a blank line above everything. Its children start at the top.
+    if node.key.is_empty() && has_children {
+        let mut column = div().flex_col();
+        for child in &node.children {
+            column = column.child(tree_node_row(
+                child,
+                String::new(),
+                depth,
+                expanded,
+                query,
+                theme,
+                cx,
+            ));
+        }
+        return column;
+    }
+
+    // Indent guides: one thin vertical line per level above this one, so a
+    // parent-child edge is visible without reading the numbers. The guides sit
+    // at each 14px step before the node's own arrow.
+    let mut guides = div().flex().items_center();
+    for _ in 0..depth {
+        guides = guides.child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mr(px(13.0))
+                .bg(color(theme.separator)),
+        );
+    }
+    let mut row = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(22.0))
+        .pl(px(6.0))
+        .hover(|style| style.bg(color(theme.item_selected_bg)));
+    row = row.child(guides);
+    if has_children {
+        let click_path = self_path.clone();
+        row = row.child(
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0))
+                .text_size(px(10.0))
+                .text_color(color(theme.hint_text))
+                .child(SharedString::from(if is_open { "\u{25BE}" } else { "\u{25B8}" }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
+                        if view.tree_expanded.contains(&click_path) {
+                            view.tree_expanded.remove(&click_path);
+                        } else {
+                            view.tree_expanded.insert(click_path.clone());
+                        }
+                        c.notify();
+                    }),
+                ),
+        );
+    } else {
+        row = row.child(div().w(px(14.0)));
+    }
+    // key + colon, then the value in its own color: a string is green, a
+    // number amber, anything else plain - so a row reads as a type, not just
+    // text.
+    row = row.child(
+        div()
+            .text_size(px(12.5))
+            .text_color(color(theme.json_key))
+            .child(SharedString::from(node.key.clone())),
+    );
+    row = row.child(
+        div()
+            .text_size(px(12.5))
+            .text_color(color(theme.json_punct))
+            .child(SharedString::from(":")),
+    );
+    if !node.value.is_empty() {
+        let value_color = if node.value.starts_with('"') {
+            theme.json_string
+        } else if node
+            .value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            theme.json_number
+        } else {
+            theme.item_text
+        };
+        row = row.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(color(value_color))
+                .child(SharedString::from(node.value.clone())),
+        );
+    }
+    // Clicking a node copies it - its key for a container, its key=value for a
+    // leaf. No per-node buttons: two "复制" on every row is noise, and the row
+    // itself is the obvious thing to click.
+    let copy_text = if node.value.is_empty() {
+        node.key.clone()
+    } else {
+        format!("{}={}", node.key, node.value)
+    };
+    let copy_text_for_click = copy_text.clone();
+    row = row.on_mouse_down(
+        gpui::MouseButton::Left,
+        cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
+            let _ = flint_platform::copy_to_clipboard(&copy_text_for_click);
+            view.copied_node = Some(copy_text_for_click.clone());
+            c.notify();
+        }),
+    );
+
+    // The node is a column: its row on top, its children stacked below. Without
+    // this wrapper the children were appended to the same horizontal flex as the
+    // row, and every node landed on one line.
+    let mut column = div().flex_col().child(row);
+    if has_children && is_open {
+        for child in &node.children {
+            column = column.child(tree_node_row(
+                child,
+                self_path.clone(),
+                depth + 1,
+                expanded,
+                query,
+                theme,
+                cx,
+            ));
+        }
+    }
+    column
+}
+
+/// Does this subtree contain a node matching the query? Used to keep an
+/// ancestor of a match open while searching.
+fn subtree_matches(node: &TreeNode, query: &str) -> bool {
+    node.key.to_ascii_lowercase().contains(query)
+        || node.value.to_ascii_lowercase().contains(query)
+        || node.children.iter().any(|child| subtree_matches(child, query))
+}
+
 
 /// Open a detached plugin window.
 pub fn open(
@@ -316,7 +1431,12 @@ pub fn open(
     engine: Arc<Engine>,
     spec: WindowSpec,
 ) -> anyhow::Result<gpui::AnyWindowHandle> {
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(WINDOW_WIDTH), px(360.0)), cx);
+    // The plugin's size hint wins over the default: a split editor and tree
+    // needs room, and the host's default should not fight the plugin about it.
+    let (w, h) = spec
+        .size_hint
+        .unwrap_or((WINDOW_WIDTH as u32, 620.0 as u32));
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(w as f32), px(h as f32)), cx);
     let spec_for_view = spec.clone();
     cx.open_window(
         gpui::WindowOptions {

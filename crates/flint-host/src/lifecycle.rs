@@ -55,6 +55,8 @@ pub struct PluginInfo {
     pub capabilities: Vec<Capability>,
     pub state: PluginState,
     pub dir: PathBuf,
+    /// Where this plugin's window lives, declared by its manifest.
+    pub window: flint_protocol::WindowMode,
 }
 
 struct Loaded {
@@ -176,6 +178,7 @@ impl PluginManager {
             capabilities: manifest.capabilities.clone(),
             state: PluginState::Enabled,
             dir: dir.to_path_buf(),
+            window: manifest.window,
         };
         self.plugins
             .lock()
@@ -202,6 +205,7 @@ impl PluginManager {
             capabilities: manifest.capabilities.clone(),
             state: PluginState::Failed(error.to_string()),
             dir: dir.to_path_buf(),
+            window: manifest.window,
         };
         self.plugins
             .lock()

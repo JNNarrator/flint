@@ -171,6 +171,18 @@ enum PluginAction {
 }
 
 fn main() -> Result<()> {
+    // A crash in the graphical shell would otherwise vanish - the Dock app has
+    // no console. Write where it happened to a file the next launch reads.
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".to_string());
+        let _ = std::fs::write(
+            std::env::temp_dir().join("flint-panic.txt"),
+            format!("{location}\n{info}\n"),
+        );
+    }));
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

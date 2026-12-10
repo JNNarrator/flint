@@ -34,6 +34,11 @@ pub struct Manifest {
     /// Everything the plugin may ask the host to do. Empty means "display only".
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// Where this plugin's window lives. The plugin declares it because a
+    /// window whose UI does not fit the launcher's page cannot be forced into
+    /// it; the host does not override the choice.
+    #[serde(default)]
+    pub window: flint_protocol::WindowMode,
 }
 
 #[derive(Debug, thiserror::Error)]

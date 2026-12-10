@@ -62,7 +62,6 @@ const SETTINGS_ROWS: usize = 4;
 pub struct InitialSettings {
     pub appearance: crate::theme::Appearance,
     pub glass: crate::theme::GlassMode,
-    pub plugin_windows: flint_config::PluginWindowMode,
     /// Whether the launcher may ask GitHub for a newer release on its own.
     pub check_updates: bool,
 }
@@ -141,7 +140,6 @@ pub struct LauncherView {
     /// input widget here, so the cursor is drawn by hand.
     caret_on: bool,
     /// Where plugin windows appear: inside this window or on their own.
-    plugin_window_mode: flint_config::PluginWindowMode,
     /// Whether the launcher may ask GitHub for a newer release on its own.
     check_updates: bool,
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
@@ -297,7 +295,6 @@ impl LauncherView {
             recents: crate::recents::Recents::load(flint_platform::data_dir().join("·ents.json")),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
-            plugin_window_mode: settings.plugin_windows,
             check_updates: settings.check_updates,
             next_detached_id: 1000,
             notice_until: None,
@@ -1800,6 +1797,12 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                 );
             }
         }
+        // A tree in the attached (page) mode has no split to live in, so it
+        // renders as a flat indented outline. The detached window gives it the
+        // real split layout; this is the fallback that keeps the view legal.
+        Some(flint_protocol::View::Tree { root }) => {
+            pane = pane.child(tree_outline(root, theme, 0));
+        }
         None => {
             pane = pane.child(
                 div()
@@ -1810,6 +1813,29 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
         }
     }
     pane
+}
+
+/// A flat outline of a tree, for the attached (page) mode where there is no
+/// split layout. The detached window renders the interactive tree instead.
+fn tree_outline(node: &flint_protocol::TreeNode, theme: Theme, depth: usize) -> gpui::Div {
+    let mut block = div()
+        .text_size(px(12.5))
+        .text_color(color(theme.item_text))
+        .pl(px(depth as f32 * 14.0))
+        .child(SharedString::from(node.key.clone()));
+    if !node.value.is_empty() {
+        block = block.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(color(theme.item_subtitle))
+                .child(SharedString::from(node.value.clone())),
+        );
+    }
+    let mut block = block;
+    for child in &node.children {
+        block = block.child(tree_outline(child, theme, depth + 1));
+    }
+    block
 }
 
 /// One settings row: label on the left, current value on the right.
@@ -2085,9 +2111,19 @@ impl LauncherView {
 
         let owner = item.source.clone().unwrap_or_default();
 
+        // Where the window lives is the plugin's declaration, not a host-wide
+        // setting: a window whose UI does not fit the launcher's page cannot be
+        // forced into it, and only the plugin knows which those are.
+        let detached = self
+            .host
+            .plugins()
+            .iter()
+            .find(|info| info.id == owner)
+            .is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
+
         // Detached mode hands the content to its own OS window. The launcher
         // keeps its search box and its page stack untouched.
-        if self.plugin_window_mode == flint_config::PluginWindowMode::Detached {
+        if detached {
             let window_id = self.next_detached_id;
             self.next_detached_id += 1;
             let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2102,6 +2138,7 @@ impl LauncherView {
                     input_label: request.input_label,
                     input: request.input,
                     view: request.view,
+                    size_hint: request.size_hint,
                     appearance: self.state.appearance,
                     alive: alive.clone(),
                 },
@@ -2466,11 +2503,6 @@ impl LauncherView {
                 "layers",
             ),
             (
-                "插件窗口".to_string(),
-                self.plugin_window_mode.label().to_string(),
-                "window",
-            ),
-            (
                 "检查更新".to_string(),
                 if self.check_updates { "开" } else { "关" }.to_string(),
                 "refresh",
@@ -2496,17 +2528,6 @@ impl LauncherView {
                 self.persist_look();
             }
             3 => {
-                self.plugin_window_mode = self.plugin_window_mode.next();
-                self.persist(flint_config::persist::Setting::PluginWindows(
-                    self.plugin_window_mode,
-                ));
-                tracing::info!(
-                    target: "flint",
-                    mode = self.plugin_window_mode.label(),
-                    "plugin windows"
-                );
-            }
-            4 => {
                 // Only the automatic check: the CLI command stays available
                 // whatever this says, because that one was asked for.
                 self.check_updates = !self.check_updates;
@@ -2998,7 +3019,6 @@ pub fn run(
             flint_config::GlassPref::Frosted => crate::theme::GlassMode::Frosted,
             flint_config::GlassPref::Glass => crate::theme::GlassMode::Glass,
         },
-        plugin_windows: config.plugin_windows,
         check_updates: config.check_updates,
     };
     for problem in &problems {

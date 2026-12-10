@@ -9,6 +9,7 @@ members = [
     "crates/flint-app",
     "crates/flint-config",
     "crates/flint-plugin-example",
+    "crates/flint-plugin-jsonfmt",
     "plugins/flint-plugin-files",
 ]
 

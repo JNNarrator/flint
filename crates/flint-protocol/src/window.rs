@@ -27,6 +27,22 @@ pub enum Retention {
     Persistent,
 }
 
+/// Where a plugin's window lives: inside the launcher, or its own OS window.
+///
+/// Declared by the plugin in its manifest, not chosen by the host: a window whose
+/// UI does not fit the launcher's page cannot be forced into it, and the host
+/// has no way to know which windows those are. The plugin that owns the UI
+/// owns that decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    /// Inside the launcher, below the search box. One window on screen.
+    #[default]
+    Attached,
+    /// Its own OS window: movable, resizable, independent of the launcher.
+    Detached,
+}
+
 /// Severity of a notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoticeLevel {
@@ -45,6 +61,41 @@ pub enum View {
     List { items: Vec<LauncherItem> },
     /// One line of status.
     Notice { level: NoticeLevel, message: String },
+    /// A collapsible tree. Used by tools that answer with structure - a JSON
+    /// formatter shows its document as a tree rather than a flat list. The host
+    /// renders expand/collapse, a search filter and copy actions; the plugin
+    /// only hands over the data.
+    Tree { root: TreeNode },
+}
+
+/// One node of a [`View::Tree`].
+///
+/// A container has children and no value; a leaf has a value and no children.
+/// Keeping the two apart (rather than an optional value on every node) is what
+/// lets the host render a leaf's value and a container's expand toggle without
+/// guessing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub key: String,
+    /// The leaf value; empty for a container that only has children.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub children: Vec<TreeNode>,
+}
+
+impl TreeNode {
+    /// Is this node a leaf (has no children)? A container has children; a leaf
+    /// has a value and none. Keeping the two apart is what lets the host render
+    /// a leaf's value and a container's expand toggle without guessing.
+    pub fn is_leaf(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    /// Number of nodes under this one, for a window title and summaries.
+    pub fn size(&self) -> usize {
+        1 + self.children.iter().map(|child| child.size()).sum::<usize>()
+    }
 }
 
 impl View {
@@ -75,7 +126,15 @@ impl View {
             View::Text { content, .. } => content.chars().take(60).collect(),
             View::List { items } => format!("{} 项", items.len()),
             View::Notice { message, .. } => message.clone(),
+            View::Tree { root } => format!("{} 节点", root.size()),
         }
+    }
+}
+
+impl View {
+    /// A tree view, for plugins that answer with structure.
+    pub fn tree(root: TreeNode) -> Self {
+        View::Tree { root }
     }
 }
 
@@ -93,6 +152,12 @@ pub struct WindowRequest {
     pub view: View,
     #[serde(default)]
     pub retention: Retention,
+    /// The window's initial size in pixels, if the plugin wants a bigger one
+    /// than the host's default. The window stays user-resizable either way -
+    /// this is a starting point, not a cage. A formatter with a split editor
+    /// and tree needs room; a notice does not.
+    #[serde(default)]
+    pub size_hint: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +185,11 @@ pub struct WindowEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowResponse {
     pub view: View,
+    /// Set the window's input text from inside the plugin - used after
+    /// loading a file, so the editor shows what was read rather than the
+    /// command that read it. `None` leaves the input alone.
+    #[serde(default)]
+    pub input: Option<String>,
 }
 
 #[cfg(test)]
@@ -137,6 +207,7 @@ mod tests {
             input: "{}".into(),
             view: View::notice(NoticeLevel::Success, "有效"),
             retention: Retention::Persistent,
+            size_hint: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         let back: WindowRequest = serde_json::from_str(&json).unwrap();
@@ -156,5 +227,39 @@ mod tests {
     fn every_view_summarises() {
         assert_eq!(View::text("hello").summary(), "hello");
         assert_eq!(View::List { items: Vec::new() }.summary(), "0 项");
+    }
+
+    #[test]
+    fn a_tree_view_round_trips_and_counts() {
+        let root = TreeNode {
+            key: "root".into(),
+            value: "{}".into(),
+            children: vec![
+                TreeNode {
+                    key: "name".into(),
+                    value: "Flint".into(),
+                    children: vec![],
+                },
+                TreeNode {
+                    key: "nested".into(),
+                    value: String::new(),
+                    children: vec![TreeNode {
+                        key: "deep".into(),
+                        value: "1".into(),
+                        children: vec![],
+                    }],
+                },
+            ],
+        };
+        let view = View::tree(root.clone());
+        let json = serde_json::to_string(&view).unwrap();
+        let back: View = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, view);
+
+        // A container has children; a leaf (value, no children) is the reverse.
+        assert!(root.children[0].is_leaf(), "name is a leaf");
+        assert!(!root.children[1].is_leaf(), "nested is a container");
+        assert!(root.children[1].children[0].is_leaf(), "deep is a leaf");
+        assert_eq!(view.summary(), "4 节点");
     }
 }

@@ -221,12 +221,14 @@ mod tests {
                 input: String::new(),
                 view: View::text("hello"),
                 retention: Retention::Session,
+                size_hint: None,
             })
         }
 
         fn window_event(&self, window: u64, event: &WindowEvent) -> Option<WindowResponse> {
             Some(WindowResponse {
                 view: View::text(format!("{window}:{}", event.text)),
+                input: None,
             })
         }
 

@@ -15,5 +15,6 @@ pub use detail::{Detail, Field};
 pub use item::{Action, ActionKind, Icon, ItemId, LauncherItem};
 pub use query::{Query, QueryResult};
 pub use window::{
-    NoticeLevel, Retention, View, WindowEvent, WindowEventKind, WindowRequest, WindowResponse,
+    NoticeLevel, Retention, TreeNode, View, WindowEvent, WindowEventKind, WindowMode, WindowRequest,
+    WindowResponse,
 };
