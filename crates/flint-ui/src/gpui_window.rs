@@ -3035,7 +3035,8 @@ pub fn run(
         }
     };
 
-    Application::new().run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    Application::with_platform(platform).run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
 
         // The menu bar icon. Created on the main thread, before the window, so a
@@ -3114,7 +3115,7 @@ pub fn run(
                 .start(flint_platform::index_path())
         };
 
-        let window_handle = cx
+        let open_task = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3196,7 +3197,7 @@ pub fn run(
                         crate::mac_window::lower_below_input_method(window);
 
                         let handle = view.read(cx).focus_handle(cx);
-                        window.focus(&handle);
+                        window.focus(&handle, cx);
                         // Captured here, while a `&Window` is in hand; the
                         // controller loop uses it without needing a borrow.
                         native_slot.set(crate::mac_window::native_handle(window));
@@ -3204,8 +3205,14 @@ pub fn run(
                     }
                 },
             )
-            .expect("failed to open launcher window");
+            ;
+
+        // The window opens asynchronously in this gpui version; the rest of
+        // startup (activation, the controller loop) waits for it, so nothing
+        // races ahead of a window that does not exist yet.
         cx.activate(true);
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            let window_handle = open_task.await.expect("failed to open launcher window");
 
         // "Show me" requests from a second launch arrive on this channel.
         let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
@@ -3376,7 +3383,7 @@ pub fn run(
                         if view.focus_prompt {
                             view.focus_prompt = false;
                             let handle = view.focus_handle.clone();
-                            window.focus(&handle);
+                            window.focus(&handle, cx);
                             cx.activate(true);
                         }
                     });
@@ -3501,10 +3508,10 @@ pub fn run(
                         // dismissal and hides it again.
                         crate::mac_window::show_raw(native);
                         let _ = cx.update(|cx| cx.activate(true));
-                        let _ = window_handle.update(cx, |view, window, _cx| {
+                        let _ = window_handle.update(cx, |view, window, cx| {
                             window.activate_window();
                             let handle = view.focus_handle.clone();
-                            window.focus(&handle);
+                            window.focus(&handle, cx);
                             window.refresh();
                         });
                         tracing::info!(
@@ -3517,6 +3524,7 @@ pub fn run(
             })
             .detach();
         }
+        });
     });
     Ok(())
 }

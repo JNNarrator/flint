@@ -589,6 +589,13 @@ impl PluginWindowView {
             // row under the cursor, so there is no global y->line math to drift.
             // The row knows its own text start (pl 6 + guides depth*14).
             let depth = line.chars().take_while(|c| *c == ' ').count() / 2;
+            // The line's text is owned by the click closures ('static), so it is
+            // cloned out of the borrowed `lines` before any closure captures it.
+            let line_text = line.to_string();
+            // The move closures each take ownership; the down handler gets a
+            // clone, the move handler the original.
+            let line_text_down = line_text.clone();
+            let row_height = 20.0;
             let mut row = div()
                 .flex()
                 .items_center()
@@ -603,7 +610,7 @@ impl PluginWindowView {
                         let column = (x / view.char_width).max(0.0) as usize;
                         view.select_all = false;
                         view.selection_anchor = None;
-                        view.caret = offset + column.min(line.chars().count());
+                        view.caret = offset + column.min(line_text_down.chars().count());
                         view.selection_anchor = Some(view.caret);
                         view.dragging = true;
                         cx.notify();
@@ -614,7 +621,7 @@ impl PluginWindowView {
                         let text_x = 6.0 + depth as f32 * 14.0;
                         let x = event.position.x / px(1.0) - text_x;
                         let column = (x / view.char_width).max(0.0) as usize;
-                        view.caret = offset + column.min(line.chars().count());
+                        view.caret = offset + column.min(line_text.chars().count());
                         cx.notify();
                     }
                 }))
@@ -1438,7 +1445,7 @@ pub fn open(
         .unwrap_or((WINDOW_WIDTH as u32, 620.0 as u32));
     let bounds = gpui::Bounds::centered(None, gpui::size(px(w as f32), px(h as f32)), cx);
     let spec_for_view = spec.clone();
-    cx.open_window(
+    let open_result = cx.open_window(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             // No OS title bar: this window draws its own, so it can follow the
@@ -1460,10 +1467,16 @@ pub fn open(
             // A window you have to click into before typing is a window that
             // feels broken. Focus the input the moment it appears.
             let handle = view.read(cx).focus_handle.clone();
-            window.focus(&handle);
+            window.focus(&handle, cx);
             view
         },
-    )
-    .map(gpui::AnyWindowHandle::from)
-    .map_err(|error| anyhow::anyhow!("{error:?}"))
+    );
+
+    // This gpui version opens windows asynchronously; block this call until
+    // the window exists so the caller still gets a handle synchronously.
+    // (The handle is only stored for the strip, never dereferenced.)
+    cx.foreground_executor()
+        .block_on(async move { open_result.await })
+        .map(gpui::AnyWindowHandle::from)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
