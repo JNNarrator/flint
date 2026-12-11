@@ -201,3 +201,21 @@ pub fn lower_below_input_method(window: &Window) -> bool {
         true
     }
 }
+
+/// Whether the window is currently occluded (covered, minimised, or on another
+/// Space). `isVisible` stays true in all of those - AppKit keeps the window
+/// ordered in - so dismissal has to ask the occlusion state, which is what
+/// `observe_window_visibility` delivers and what this reads directly.
+pub fn is_occluded(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return true;
+    }
+    unsafe {
+        // NSWindowOcclusionStateVisible is 2 (1 << 1); anything else means
+        // the window is not actually on screen.
+        let state: u64 = msg_send![native, occlusionState];
+        state & 2 == 0
+    }
+}
+
