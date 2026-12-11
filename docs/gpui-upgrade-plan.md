@@ -66,3 +66,4 @@
 - **控制器重构（帧回调驱动）**：这个 gpui 构建里，启动期 spawn 的任务永远不执行（探针从 run 闭包、窗口构建回调多处验证；git rev 与 crates.io 0.3.0 均如此）。控制器循环、托盘轮询、点击隐藏、光标闪烁全部死亡——这就是托盘图标消失、点空白不隐藏、独立插件窗口被面板挡住的真因。
   修法：控制器改骑 `window.on_next_frame`——每帧一 tick、自重新注册，用窗口自己的 frame source（gpui 动画同款机制）。托盘与热键管理器放进控制器 state，托盘随 App 生命周期存活；打开独立插件窗口时启动器 pending_hide 让位，插件窗口立即可见。
   教训：**这个 gpui 里"启动期 spawn 的任务不跑"**，一切周期逻辑走帧回调或显式线程，别赌 spawn。
+- **开窗与隐藏的最终形态**：开窗需要 spawn 任务 await open_task（否则窗口不落地）；点击隐藏不能靠 observe_window_visibility（其投递走 spawn 任务=死），改为控制器每帧轮询 `occlusionState`（is_occluded）；插件 worker 不能在窗口 build 回调里启动（写 page_tx 会破坏开窗），放到第二 tick（第一帧）。托盘图标确认存在（火焰图标在微信图标左侧）。
