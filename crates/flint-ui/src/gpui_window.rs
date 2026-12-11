@@ -2150,6 +2150,11 @@ impl LauncherView {
                 alive,
                 handle: None,
             });
+            // Step aside: the plugin window is a Normal-level window and
+            // would open behind this PopUp panel. Hiding here makes it
+            // visible immediately; the strip entry brings the launcher
+            // back when the hotkey is pressed.
+            self.pending_hide = true;
             return;
         }
 
@@ -3112,6 +3117,43 @@ pub fn run(
         let hide_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let hide_requested_for_window = hide_requested.clone();
+
+        // "Show me" requests from a second launch arrive on this channel.
+        // Created before the window: the controller (registered in the
+        // window's build callback) captures them.
+        let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+
+        // Double-tap Shift is a second door to the same room: it pushes onto
+        // the same channel a second launch uses, so there is one show path.
+        {
+            let summon_tx = show_tx.clone();
+            if crate::double_shift::start(move || {
+                let _ = summon_tx.send(());
+            }) {
+                tracing::info!(target: "flint", "double-tap Shift armed");
+            }
+        }
+
+        if let Err(error) =
+            flint_platform::instance::serve(&flint_platform::data_dir(), move || {
+                let _ = show_tx.send(());
+            })
+        {
+            tracing::warn!(target: "flint", %error, "could not listen for other launches");
+        }
+        let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
+
+        // Plugin calls happen on their own thread.
+        //
+        // `window_event` can take up to the 400 ms timeout, and doing that on
+        // the UI thread would make typing stutter every time a plugin is slow.
+        // The controller only hands work over and picks results up.
+        // The engine lives inside the view, so the worker is started on the
+        // first tick rather than here. Until then the sender is absent and
+        // events simply queue in the view.
+        let (page_result_tx, page_result_rx) =
+            std::sync::mpsc::channel::<(u64, flint_protocol::View)>();
+
         let open_task = cx
             .open_window(
                 WindowOptions {
@@ -3171,6 +3213,26 @@ pub fn run(
                         // candidates when typing Chinese.
                         crate::mac_window::lower_below_input_method(window);
 
+                        // The controller rides the window's own frame source.
+                        // Tasks spawned during startup never run in this gpui
+                        // build; `on_next_frame` fires every frame and
+                        // re-arms itself, which makes it the reliable
+                        // heartbeat for hotkeys, tray, show/hide and the
+                        // caret blink.
+                        let state = std::sync::Arc::new(ControllerState {
+                            tray,
+                            hotkeys,
+                            hide_requested: hide_requested_for_window.clone(),
+                            native_slot: native_slot.clone(),
+                            view: view.clone(),
+                            show_rx: show_rx.clone(),
+                            page_result_tx,
+                            page_result_rx,
+                            page_tx: std::sync::Mutex::new(None),
+                            ticks: std::sync::atomic::AtomicU64::new(0),
+                        });
+                        controller_tick(&state, window, cx);
+
                         let handle = view.read(cx).focus_handle(cx);
                         window.focus(&handle, cx);
                         // Captured here, while a `&Window` is in hand; the
@@ -3182,341 +3244,316 @@ pub fn run(
             )
             ;
 
-        // The window opens asynchronously in this gpui version; the rest of
-        // startup (activation, the controller loop) waits for it, so nothing
-        // races ahead of a window that does not exist yet.
-        cx.activate(true);
-        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-            let window_handle = open_task.await.expect("failed to open launcher window");
+        let _open_task = open_task;
 
-
-        // "Show me" requests from a second launch arrive on this channel.
-        let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
-
-        // Double-tap Shift is a second door to the same room: it pushes onto
-        // the same channel a second launch uses, so there is one show path.
-        {
-            let summon_tx = show_tx.clone();
-            if crate::double_shift::start(move || {
-                let _ = summon_tx.send(());
-            }) {
-                tracing::info!(target: "flint", "double-tap Shift armed");
-            }
-        }
-
-        if let Err(error) =
-            flint_platform::instance::serve(&flint_platform::data_dir(), move || {
-                let _ = show_tx.send(());
-            })
-        {
-            tracing::warn!(target: "flint", %error, "could not listen for other launches");
-        }
-        let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
-
-        // Plugin calls happen on their own thread.
-        //
-        // `window_event` can take up to the 400 ms timeout, and doing that on
-        // the UI thread would make typing stutter every time a plugin is slow.
-        // The controller loop only hands work over and picks results up.
-        // The engine lives inside the view, so the worker is started on the
-        // first tick rather than here. Until then the sender is absent and
-        // events simply queue in the view.
-        let mut page_tx: Option<std::sync::mpsc::Sender<PageEventRequest>> = None;
-        let (page_result_tx, page_result_rx) =
-            std::sync::mpsc::channel::<(u64, flint_protocol::View)>();
-
-        // One controller loop does two jobs: drain the hotkey channel, and
-        // apply pending show/hide requests.
-        //
-        // The native calls happen *outside* `handle.update`. That is the whole
-        // point: `orderOut:` and `makeKeyAndOrderFront:` fire NSWindow delegate
-        // callbacks synchronously, GPUI's callbacks re-enter the app state, and
-        // doing that while a borrow is held logs "RefCell already borrowed".
-        {
-            let native = native_slot.get();
-            let hide_requested_for_loop = hide_requested.clone();
-            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-                // The caret blinks on its own clock: 16 ms polls, toggled every
-                // ~500 ms (31 ticks). Driving it from the existing loop avoids a
-                // second timer thread for one boolean.
-                let mut ticks: u64 = 0;
-
-                loop {
-                    // Check if the window was hidden (click away).
-                    if hide_requested_for_loop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = window_handle.update(cx, |view, _window, _cx| {
-                            if view.has_been_active {
-                                if !view.suppress_hide_until
-                                    .is_some_and(|until| std::time::Instant::now() < until)
-                                {
-                                    view.save_pages();
-                                    view.pending_hide = true;
-                                }
-                            }
-                            view.has_been_active = true;
-                        });
-                        hide_requested_for_loop.store(false, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    // 16 ms: the poll interval is pure added latency.
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
-                        .await;
-
-                    // Start the plugin worker once the view (and its engine)
-                    // exists.
-                    if page_tx.is_none() {
-                        let results = page_result_tx.clone();
-                        let started = window_handle.update(cx, |view, _window, _cx| {
-                            let (tx, rx) = std::sync::mpsc::channel::<PageEventRequest>();
-                            let engine = view.engine.clone();
-                            let results = results;
-                            std::thread::Builder::new()
-                                .name("flint-plugin-window".to_string())
-                                .spawn(move || {
-                                    while let Ok(request) = rx.recv() {
-                                        if request.close {
-                                            engine.close_window(&request.source, request.window);
-                                            continue;
-                                        }
-                                        let event = flint_protocol::WindowEvent {
-                                            window: request.window,
-                                            kind: flint_protocol::WindowEventKind::Input,
-                                            text: request.text,
-                                        };
-                                        // `None` means "keep what is on screen",
-                                        // which is what a timeout should look like.
-                                        if let Some(response) = engine.window_event(
-                                            &request.source,
-                                            request.window,
-                                            &event,
-                                        ) && results
-                                            .send((request.window, response.view))
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                })
-                                .ok();
-                            tx
-                        });
-                        if let Ok(tx) = started {
-                            page_tx = Some(tx);
-                        }
-                    }
-
-                    // Hand a debounced keystroke to the plugin thread.
-                    if let Some(tx) = &page_tx
-                        && let Ok(Some(request)) = window_handle
-                            .update(cx, |view, _window, _cx| view.take_due_page_event())
-                    {
-                        let _ = tx.send(request);
-                    }
-
-                    // Pick up any views that came back.
-                    while let Ok((window, view)) = page_result_rx.try_recv() {
-                        let _ = window_handle.update(cx, |view_state, _window, cx| {
-                            if view_state.apply_page_view(window, view) {
-                                cx.notify();
-                            }
-                        });
-                    }
-
-                    // Turn a pending host request into a prompt, and bring the
-                    // window forward: a question nobody can see is not a
-                    // question.
-                    let _ = window_handle.update(cx, |view, window, cx| {
-                        if view.state.prompt_open() {
-                            return;
-                        }
-                        let next = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop();
-
-                        // A background task finished: show it once. Not a
-                        // prompt, just a line that fades - the update is
-                        // reported, never installed behind the user.
-                        let pending = view
-                            .incoming_notice
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take();
-                        if let Some(message) = pending {
-                            // Longer than a normal notice: "there is a new
-                            // version" is worth reading, and it is the only
-                            // place this is said. Still transient - it must not
-                            // take over the panel.
-                            view.state.set_notice(message);
-                            view.notice_until = Some(
-                                std::time::Instant::now() + std::time::Duration::from_secs(10),
-                            );
-                            cx.notify();
-                        }
-                        if let Some(request) = next {
-                            view.state.prompt = Some(request);
-                            // The root element changes when a prompt appears, and
-                            // with it the focus target. Focusing here is too
-                            // early - the element does not exist yet - so this
-                            // is deferred one frame.
-                            view.focus_prompt = true;
-                            // Bring the window forward: a question nobody can
-                            // see is not a question.
-                            view.pending_show = true;
-                            view.suppress_hide_until = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(400),
-                            );
-                            view.sync_window_size(window);
-                            cx.notify();
-                        }
-                    });
-
-                    // Take focus once the prompt has actually rendered, and make
-                    // sure this app is the one receiving keys: a prompt that
-                    // appears behind another window cannot be answered.
-                    let raised = window_handle.update(cx, |view, window, cx| {
-                        if view.focus_prompt {
-                            view.focus_prompt = false;
-                            let handle = view.focus_handle.clone();
-                            window.focus(&handle, cx);
-                            cx.activate(true);
-                        }
-                    });
-                    let _ = raised;
-
-                    // Forget windows that have closed since the last tick.
-                    let pruned = window_handle
-                        .update(cx, |view, _window, cx| {
-                            if view.prune_detached() {
-                                cx.notify();
-                            }
-                        })
-                        .is_ok();
-                    let _ = pruned;
-
-                    // Let a notice expire on its own.
-                    let expired = window_handle
-                        .update(cx, |view, _window, cx| {
-                            let due = view
-                                .notice_until
-                                .is_some_and(|until| std::time::Instant::now() >= until);
-                            if due {
-                                view.notice_until = None;
-                                if view.state.clear_notice() {
-                                    cx.notify();
-                                }
-                            }
-                        })
-                        .is_ok();
-                    let _ = expired;
-
-                    ticks += 1;
-                    if ticks.is_multiple_of(31) {
-                        let _ = window_handle.update(cx, |view, _window, cx| {
-                            view.caret_on = !view.caret_on;
-                            cx.notify();
-                        });
-                    }
-
-                    // A second launch asks the running instance to come
-                    // forward, exactly like the hotkey does.
-                    let external_show = show_rx
-                        .lock()
-                        .map(|rx| rx.try_iter().count() > 0)
-                        .unwrap_or(false);
-
-                    // Tray clicks go through the same path: "show me" is one
-                    // action however it was triggered.
-                    let mut tray_quit = false;
-                    if let Some(tray) = &tray {
-                        while let Some(action) = tray.poll() {
-                            match action {
-                                crate::tray::TrayAction::Show => {
-                                    let _ = window_handle.update(cx, |view, _window, _cx| {
-                                        view.pending_show = true;
-                                        view.suppress_hide_until = Some(
-                                            std::time::Instant::now()
-                                                + std::time::Duration::from_millis(400),
-                                        );
-                                    });
-                                }
-                                crate::tray::TrayAction::ShowPlugins => {
-                                    let _ = window_handle.update(cx, |view, window, cx| {
-                                        view.pending_show = true;
-                                        view.suppress_hide_until = Some(
-                                            std::time::Instant::now()
-                                                + std::time::Duration::from_millis(400),
-                                        );
-                                        view.open_page(crate::page::PageBody::Plugins);
-                                        view.sync_window_size(window);
-                                        cx.notify();
-                                    });
-                                }
-                                crate::tray::TrayAction::Quit => tray_quit = true,
-                            }
-                        }
-                    }
-                    if tray_quit {
-                        let _ = cx.update(|cx| cx.quit());
-                        return;
-                    }
-
-                    if external_show
-                        || hotkeys
-                            .as_ref()
-                            .is_some_and(|hotkeys| hotkeys.poll_pressed())
-                    {
-                        // A launch-triggered show needs a longer guard than a
-                        // hotkey: the second process exits moments later, and
-                        // the focus hand-off that follows would otherwise be
-                        // read as "the user clicked away" and hide the window
-                        // we were just asked to show.
-                        let guard = if external_show { 1200 } else { 400 };
-                        let _ = window_handle.update(cx, |view, _window, _cx| {
-                            view.pending_show = true;
-                            view.suppress_hide_until = Some(
-                                std::time::Instant::now() + std::time::Duration::from_millis(guard),
-                            );
-                        });
-                    }
-
-                    let Some((show, hide)) = window_handle
-                        .update(cx, |view, _window, _cx| {
-                            let show = std::mem::take(&mut view.pending_show);
-                            let hide = std::mem::take(&mut view.pending_hide);
-                            (show, hide)
-                        })
-                        .ok()
-                    else {
-                        continue;
-                    };
-
-                    // Borrow released - safe to touch AppKit now.
-                    if hide {
-                        crate::mac_window::hide_raw(native);
-                    }
-                    if show {
-                        let detected = std::time::Instant::now();
-                        // Order the window in first, then activate the app.
-                        // Activating first makes the still-hidden window report
-                        // itself inactive, which the blur observer treats as a
-                        // dismissal and hides it again.
-                        crate::mac_window::show_raw(native);
-                        let _ = cx.update(|cx| cx.activate(true));
-                        let _ = window_handle.update(cx, |view, window, cx| {
-                            window.activate_window();
-                            let handle = view.focus_handle.clone();
-                            window.focus(&handle, cx);
-                            window.refresh();
-                        });
-                        tracing::info!(
-                            target: "flint",
-                            activate_us = detected.elapsed().as_micros() as u64,
-                            "hotkey pressed: window activated"
-                        );
-                    }
-                }
-            })
-            .detach();
-        }
-        });
     });
     Ok(())
+}
+
+/// State carried by one controller tick. The window's frame source drives
+/// the ticks; nothing here is a spawned task.
+struct ControllerState {
+    tray: Option<crate::tray::Tray>,
+    hotkeys: Option<crate::hotkey::HotkeyManager>,
+    hide_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    native_slot: std::rc::Rc<std::cell::Cell<crate::mac_window::NativeWindow>>,
+    view: gpui::Entity<LauncherView>,
+    show_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    page_result_tx: std::sync::mpsc::Sender<(u64, flint_protocol::View)>,
+    page_result_rx: std::sync::mpsc::Receiver<(u64, flint_protocol::View)>,
+    /// The plugin worker channel, started on the first tick.
+    page_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PageEventRequest>>>,
+    ticks: std::sync::atomic::AtomicU64,
+}
+
+/// One controller tick: drain the hotkey channel, apply pending
+/// show/hide requests, poll the tray, blink the caret. Re-arms itself on
+/// the window's next frame, so the frame source keeps it alive.
+fn controller_tick(
+    state: &std::sync::Arc<ControllerState>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    // Check if the window was hidden (click away).
+    if state.hide_requested.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = state.view.update(cx, |view, _cx| {
+            if view.has_been_active {
+                if !view.suppress_hide_until
+                    .is_some_and(|until| std::time::Instant::now() < until)
+                {
+                    view.save_pages();
+                    view.pending_hide = true;
+                }
+            }
+            view.has_been_active = true;
+        });
+        state
+            .hide_requested
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // Start the plugin worker once the view (and its engine) exists.
+    {
+        let page_tx = state.page_tx.lock().expect("page_tx poisoned");
+        if page_tx.is_none() {
+            let results = state.page_result_tx.clone();
+            let started = state.view.update(cx, |view, _cx| {
+                let (tx, rx) = std::sync::mpsc::channel::<PageEventRequest>();
+                let engine = view.engine.clone();
+                let results = results;
+                std::thread::Builder::new()
+                    .name("flint-plugin-window".to_string())
+                    .spawn(move || {
+                        while let Ok(request) = rx.recv() {
+                            if request.close {
+                                engine.close_window(&request.source, request.window);
+                                continue;
+                            }
+                            let event = flint_protocol::WindowEvent {
+                                window: request.window,
+                                kind: flint_protocol::WindowEventKind::Input,
+                                text: request.text,
+                            };
+                            // `None` means "keep what is on screen",
+                            // which is what a timeout should look like.
+                            if let Some(response) =
+                                engine.window_event(&request.source, request.window, &event)
+                                && results
+                                    .send((request.window, response.view))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .ok();
+                tx
+            });
+            *state.page_tx.lock().expect("page_tx poisoned") = Some(started);
+        }
+    }
+
+    // Hand a debounced keystroke to the plugin thread.
+    if let Some(tx) = state
+        .page_tx
+        .lock()
+        .expect("page_tx poisoned")
+        .as_ref()
+        && let Some(request) =
+            state.view.update(cx, |view, _cx| view.take_due_page_event())
+    {
+        let _ = tx.send(request);
+    }
+
+    // Pick up any views that came back.
+    while let Ok((win, view)) = state.page_result_rx.try_recv() {
+        let _ = state.view.update(cx, |view_state, cx| {
+            if view_state.apply_page_view(win, view) {
+                cx.notify();
+            }
+        });
+    }
+
+    // Turn a pending host request into a prompt, and bring the window
+    // forward: a question nobody can see is not a question.
+    let mut sync_needed = false;
+    let _ = state.view.update(cx, |view, cx| {
+        if view.state.prompt_open() {
+            return;
+        }
+        let next = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop();
+
+        // A background task finished: show it once. Not a prompt, just a
+        // line that fades - the update is reported, never installed behind
+        // the user.
+        let pending = view
+            .incoming_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(message) = pending {
+            // Longer than a normal notice: "there is a new version" is worth
+            // reading, and it is the only place this is said. Still transient -
+            // it must not take over the panel.
+            view.state.set_notice(message);
+            view.notice_until = Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            );
+            cx.notify();
+        }
+        if let Some(request) = next {
+            view.state.prompt = Some(request);
+            // The root element changes when a prompt appears, and with it
+            // the focus target. Focusing here is too early - the element does
+            // not exist yet - so this is deferred one frame.
+            view.focus_prompt = true;
+            // Bring the window forward: a question nobody can see is not a
+            // question.
+            view.pending_show = true;
+            view.suppress_hide_until = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(400),
+            );
+            cx.notify();
+            sync_needed = true;
+        }
+    });
+    if sync_needed {
+        state.view.read(cx).sync_window_size(window);
+    }
+    // Sync the window to the new page outside the entity borrow: the
+    // closure cannot touch the window.
+    // (sync happens on the next natural re-render anyway; this keeps the
+    // prompt from opening at the old size.)
+
+    // Take focus once the prompt has actually rendered, and make sure this
+    // app is the one receiving keys: a prompt that appears behind another
+    // window cannot be answered.
+    let raised = state.view.update(cx, |view, cx| {
+        if view.focus_prompt {
+            view.focus_prompt = false;
+            Some(view.focus_handle.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(handle) = raised {
+        window.focus(&handle, cx);
+        cx.activate(true);
+    }
+
+    // Forget windows that have closed since the last tick.
+    let _ = state.view.update(cx, |view, cx| {
+        if view.prune_detached() {
+            cx.notify();
+        }
+    });
+
+    // Let a notice expire on its own.
+    let _ = state.view.update(cx, |view, cx| {
+        let due = view
+            .notice_until
+            .is_some_and(|until| std::time::Instant::now() >= until);
+        if due {
+            view.notice_until = None;
+            if view.state.clear_notice() {
+                cx.notify();
+            }
+        }
+    });
+
+    // The caret blinks on the frame clock now: one toggle per ~31 frames
+    // (~500 ms at 60 fps).
+    let ticks = state.ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ticks.is_multiple_of(31) {
+        let _ = state.view.update(cx, |view, cx| {
+            view.caret_on = !view.caret_on;
+            cx.notify();
+        });
+    }
+
+    // A second launch asks the running instance to come forward, exactly
+    // like the hotkey does.
+    let external_show = state
+        .show_rx
+        .lock()
+        .map(|rx| rx.try_iter().count() > 0)
+        .unwrap_or(false);
+
+    // Tray clicks go through the same path: "show me" is one action however
+    // it was triggered.
+    let mut tray_quit = false;
+    if let Some(tray) = &state.tray {
+        while let Some(action) = tray.poll() {
+            match action {
+                crate::tray::TrayAction::Show => {
+                    let _ = state.view.update(cx, |view, _cx| {
+                        view.pending_show = true;
+                        view.suppress_hide_until = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(400),
+                        );
+                    });
+                }
+                crate::tray::TrayAction::ShowPlugins => {
+                    let _ = state.view.update(cx, |view, cx| {
+                        view.pending_show = true;
+                        view.suppress_hide_until = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(400),
+                        );
+                        view.open_page(crate::page::PageBody::Plugins);
+                        view.sync_window_size(window);
+                        cx.notify();
+                    });
+                }
+                crate::tray::TrayAction::Quit => tray_quit = true,
+            }
+        }
+    }
+    if tray_quit {
+        cx.quit();
+        return;
+    }
+
+    if external_show
+        || state
+            .hotkeys
+            .as_ref()
+            .is_some_and(|hotkeys| hotkeys.poll_pressed())
+    {
+        // A launch-triggered show needs a longer guard than a hotkey: the
+        // second process exits moments later, and the focus hand-off that
+        // follows would otherwise be read as "the user clicked away" and
+        // hide the window we were just asked to show.
+        let guard = if external_show { 1200 } else { 400 };
+        let _ = state.view.update(cx, |view, _cx| {
+            view.pending_show = true;
+            view.suppress_hide_until = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(guard),
+        );
+        });
+    }
+
+    let (show, hide) = state.view.update(cx, |view, _cx| {
+        let show = std::mem::take(&mut view.pending_show);
+        let hide = std::mem::take(&mut view.pending_hide);
+        (show, hide)
+    });
+    if !show && !hide {
+        // Nothing to apply this frame.
+        rearm(state, window);
+        return;
+    }
+
+    // Borrow released - safe to touch AppKit now.
+    if hide {
+        crate::mac_window::hide_raw(state.native_slot.get());
+    }
+    if show {
+        let detected = std::time::Instant::now();
+        // Order the window in first, then activate the app. Activating first
+        // makes the still-hidden window report itself inactive, which the
+        // blur observer treats as a dismissal and hides it again.
+        crate::mac_window::show_raw(state.native_slot.get());
+        cx.activate(true);
+        let handle = state.view.update(cx, |view, cx| view.focus_handle.clone());
+        window.activate_window();
+        window.focus(&handle, cx);
+        window.refresh();
+        tracing::info!(
+            target: "flint",
+            activate_us = detected.elapsed().as_micros() as u64,
+            "hotkey pressed: window activated"
+        );
+    }
+
+    // Re-arm for the next frame.
+    rearm(state, window);
+}
+
+/// Register the next tick on the window's frame source.
+fn rearm(state: &std::sync::Arc<ControllerState>, window: &mut gpui::Window) {
+    let state = std::sync::Arc::clone(state);
+    window.on_next_frame(move |w, c| controller_tick(&state, w, c));
 }
