@@ -85,6 +85,11 @@ pub struct PluginWindowView {
     /// the text layout's measured bounds; without this the 7.8px constant was
     /// a guess that drifted from the real font metrics.
     char_width: f32,
+    /// The editor column's left edge in window coordinates, measured by the
+    /// canvas at the top of the editor each frame. Mouse events arrive in
+    /// window coordinates; without the true origin every column computation
+    /// drifts by whatever padding, gutter and splitter sit to the left.
+    editor_origin_x: f32,
     /// Drag state for the splitter: where it started and what ratio that was.
     drag_start: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
     /// Nodes expanded in a tree view, keyed by their dotted path ("a.b.c"). A
@@ -191,6 +196,7 @@ impl PluginWindowView {
             caret_display: 0.0,
             dragging: false,
             char_width: 7.8,
+            editor_origin_x: 0.0,
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tree_expanded: HashSet::new(),
             tree_search: String::new(),
@@ -572,7 +578,24 @@ impl PluginWindowView {
         // The bar is drawn at `caret_display`, which glides toward `caret`:
         // the easing is what makes arrow keys feel smooth.
         let display_caret = self.caret_display.round() as usize;
-        let mut body = div().flex().flex_col().flex_1();
+        // Measure the text column's true left edge, every frame, with a
+        // zero-height canvas: mouse events arrive in window coordinates, and
+        // this origin is what turns them into columns. Everything to the left
+        // (window padding, gutter, splitter) is invisible to the row itself.
+        let entity = cx.entity();
+        let measure = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _t, _window, cx: &mut gpui::App| {
+                let origin = bounds.origin.x / px(1.0);
+                let _ = entity.update(cx, |view, _| {
+                    if view.editor_origin_x != origin {
+                        view.editor_origin_x = origin;
+                    }
+                });
+            },
+        )
+        .h(px(0.0));
+        let mut body = div().flex().flex_col().flex_1().child(measure);
         let mut offset = 0usize;
         for (i, line) in lines.iter().enumerate() {
             let is_current = i == caret_line(&self.input, self.caret);
@@ -593,8 +616,8 @@ impl PluginWindowView {
             let line_caret = display_caret.saturating_sub(offset);
             // Each row handles its own click: gpui routes the event to the
             // row under the cursor, so there is no global y->line math to drift.
-            // The row knows its own text start (pl 6 + guides depth*14).
-            let depth = line.chars().take_while(|c| *c == ' ').count() / 2;
+            // The row's own leading spaces are part of its text, so a click
+            // maps straight through the measured column origin.
             // Owned copy: the click closures below outlive this loop iteration,
             // and borrowing `line` from `lines` would dangle with it. Each
             // closure gets its own clone.
@@ -610,13 +633,14 @@ impl PluginWindowView {
                     gpui::MouseButton::Left,
                     cx.listener(
                         move |view: &mut Self, event: &gpui::MouseDownEvent, _w, cx| {
-                            let text_x = 6.0 + depth as f32 * 14.0;
-                            let x = event.position.x / px(1.0) - text_x;
-                            let column = (x / view.char_width).max(0.0) as usize;
+                            let x = event.position.x / px(1.0) - view.editor_origin_x;
+                            let column = ((x / view.char_width).round() as f32).max(0.0) as usize;
                             view.select_all = false;
-                            view.selection_anchor = None;
                             view.caret = offset + column.min(line_text.chars().count());
                             view.selection_anchor = Some(view.caret);
+                            // A click is a jump, not a glide: the bar lands
+                            // where the pointer did, immediately.
+                            view.caret_display = view.caret as f32;
                             view.dragging = true;
                             cx.notify();
                         },
@@ -625,10 +649,10 @@ impl PluginWindowView {
                 .on_mouse_move(cx.listener(
                     move |view: &mut Self, event: &gpui::MouseMoveEvent, _w, cx| {
                         if view.dragging {
-                            let text_x = 6.0 + depth as f32 * 14.0;
-                            let x = event.position.x / px(1.0) - text_x;
-                            let column = (x / view.char_width).max(0.0) as usize;
+                            let x = event.position.x / px(1.0) - view.editor_origin_x;
+                            let column = ((x / view.char_width).round() as f32).max(0.0) as usize;
                             view.caret = offset + column.min(line_text2.chars().count());
+                            view.caret_display = view.caret as f32;
                             cx.notify();
                         }
                     },

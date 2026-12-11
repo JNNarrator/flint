@@ -95,3 +95,12 @@
   剪贴板粘贴（pbcopy + ⌘V）绕过 IME；Enter 在无候选态时才可靠到达 on_key。
 - 全链路真机验收通过：热键→json→Enter→OpenWindow→延迟队列→tick 排水→awaiter→
   插件窗口前台打开（编辑区+树形视图）→启动器自动让位；文件夹条目 Enter 正常打开 Finder。
+
+> AI生成
+
+- **div 的鼠标事件坐标是窗口坐标（2026-12-11 傍晚）**：`MouseDownEvent.position`
+  是窗口全局坐标，而 div 监听器拿不到元素自身 bounds。编辑器点击定位修法：
+  在编辑列顶部放一个 0 高 `canvas`，paint 回调里有 `bounds`，每帧把列的真实左边缘
+  存进 view（entity.update），点击时 `event.position.x - 列原点` 换算列号。
+  别用猜的常量（6+depth*14 那种），偏移量随窗口/分栏/内边距漂移。
+  点击/拖选时光标直接落位（`caret_display = caret`），不要滑行动画——滑行只留给方向键。

@@ -29,10 +29,17 @@ fn main() -> std::io::Result<()> {
 
     while let Some(request) = read_frame(&mut reader)? {
         let response = match request.method.as_str() {
-            "query" => json!({
-                "id": request.id,
-                "result": { "items": handle_query() }
-            }),
+            "query" => {
+                let text = request
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                json!({
+                    "id": request.id,
+                    "result": { "items": handle_query(text) }
+                })
+            }
             "open_window" => json!({
                 "id": request.id,
                 "result": handle_open_window()
@@ -63,9 +70,8 @@ fn read_frame(reader: &mut impl Read) -> std::io::Result<Option<Request>> {
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
-    let request: Request = serde_json::from_slice(&payload).map_err(|error| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-    })?;
+    let request: Request = serde_json::from_slice(&payload)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(Some(request))
 }
 
@@ -79,7 +85,35 @@ fn write_frame(writer: &mut impl Write, value: &serde_json::Value) -> std::io::R
 
 /// The search result that opens the formatter. One row, one action: the whole
 /// tool is a window, so there is nothing else to list.
-fn handle_query() -> Vec<Value> {
+///
+/// The row only shows up when the query actually asks for it: the aliases
+/// match by containment both ways ("jso" is inside "json"; "json 工具"
+/// contains "json"), like the settings provider. Returning the row for every
+/// query made the formatter answer searches it has nothing to do with.
+fn handle_query(text: &str) -> Vec<Value> {
+    const ALIASES: &[&str] = &[
+        "json",
+        "jsonfmt",
+        "json 格式化器",
+        "格式化",
+        "格式化器",
+        "format",
+        "formatter",
+    ];
+    let needle = text.trim().to_lowercase();
+    if needle.is_empty()
+        || !ALIASES
+            .iter()
+            .any(|alias| alias.contains(&needle) || needle.contains(alias))
+    {
+        return Vec::new();
+    }
+
+    // An exact hit on an alias is a stronger signal than a fuzzy hit on a
+    // file name: "json" should rank the formatter above a json-simple folder.
+    let exact = ALIASES.iter().any(|alias| *alias == needle);
+    let score = if exact { 1000.0 } else { 700.0 };
+
     vec![json!({
         "id": 1,
         "title": "JSON 格式化器",
@@ -91,7 +125,7 @@ fn handle_query() -> Vec<Value> {
             "kind": "open_window",
             "primary": true
         })],
-        "score": 900.0,
+        "score": score,
         "source": "dev.flint.jsonfmt"
     })]
 }
@@ -161,10 +195,7 @@ fn load_file(path: &str, reader: &mut impl Read, writer: &mut impl Write) -> Val
         return error_view(error.as_str().unwrap_or("读取失败"));
     }
 
-    let content = reply
-        .get("value")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let content = reply.get("value").and_then(Value::as_str).unwrap_or("");
     match serde_json::from_str::<Value>(content) {
         Ok(value) => json!({
             // The input now holds the document: the box shows what was read,
@@ -235,7 +266,11 @@ fn leaf(key: &str, value: &str) -> Value {
 
 /// Ask the host for a capability. The host may refuse (no grant, or the path
 /// is outside what this plugin may read); a refusal is shown, not fatal.
-fn ask_host(params: &Value, reader: &mut impl Read, writer: &mut impl Write) -> Result<Value, String> {
+fn ask_host(
+    params: &Value,
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> Result<Value, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 

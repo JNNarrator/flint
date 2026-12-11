@@ -13,7 +13,9 @@ fn plugin_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin.toml").as_path(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("plugin.toml")
+            .as_path(),
         dir.join("plugin.toml"),
     )
     .unwrap();
@@ -45,6 +47,18 @@ fn a_search_opens_the_formatter_window() {
         items[0].actions[0].kind,
         flint_protocol::ActionKind::OpenWindow
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unrelated_query_returns_nothing() {
+    // The formatter used to answer every query with its row, so searching
+    // for an app surfaced the formatter too. It only answers what it is.
+    let (sidecar, dir) = provider("unrelated");
+    assert_eq!(sidecar.query(&Query::new("微信"), 10).len(), 0);
+    assert_eq!(sidecar.query(&Query::new("wechat"), 10).len(), 0);
+    assert_eq!(sidecar.query(&Query::new("格式化"), 10).len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -152,11 +166,11 @@ fn opening_a_file_loads_it_into_the_tree() {
             let mut ok = None;
             let mut count = None;
             for child in &root.children {
-            match child.key.as_str() {
-                "ok" => ok = Some(child.value.clone()),
-                "count" => count = Some(child.value.clone()),
-                _ => {}
-            }
+                match child.key.as_str() {
+                    "ok" => ok = Some(child.value.clone()),
+                    "count" => count = Some(child.value.clone()),
+                    _ => {}
+                }
             }
             assert_eq!(ok, Some("true".to_string()));
             assert_eq!(count, Some("2".to_string()));
