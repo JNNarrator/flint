@@ -145,6 +145,11 @@ pub struct LauncherView {
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
+    /// Detached-window opens requested by plugins, deferred to the next
+    /// controller tick. Tasks spawned from event callbacks never run in
+    /// this gpui build; spawned from the frame tick they do - so the open
+    /// must happen there.
+    pending_plugin_open: Vec<crate::plugin_window::WindowSpec>,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
     /// Plugin windows that live in their own OS window.
@@ -299,6 +304,7 @@ impl LauncherView {
             caret_on: true,
             check_updates: settings.check_updates,
             next_detached_id: 1000,
+            pending_plugin_open: Vec::new(),
             notice_until: None,
             focus_prompt: false,
             prompts,
@@ -723,7 +729,9 @@ impl Render for LauncherView {
                             "搜索应用与文件…".to_string()
                         } else {
                             search.clone()
-                        }.to_string());
+                        }
+                        .to_string(),
+                    );
 
                 // The text hugs its content so the caret can sit immediately
                 // beside it; the outer row still takes the remaining width.
@@ -742,11 +750,14 @@ impl Render for LauncherView {
                 div()
                     .text_size(px(10.5))
                     .text_color(color(theme.hint_text))
-                    .child(if self.state.took_us == 0 {
-                        String::new()
-                    } else {
-                        format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
-                    }.to_string()),
+                    .child(
+                        if self.state.took_us == 0 {
+                            String::new()
+                        } else {
+                            format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
+                        }
+                        .to_string(),
+                    ),
             );
 
         let body = self.list_body_height();
@@ -765,11 +776,14 @@ impl Render for LauncherView {
                 div()
                     .text_size(px(13.0))
                     .text_color(color(theme.hint_text))
-                    .child(if self.state.input.is_empty() {
-                        "输入以开始搜索".to_string()
-                    } else {
-                        "没有匹配项".to_string()
-                    }.to_string()),
+                    .child(
+                        if self.state.input.is_empty() {
+                            "输入以开始搜索".to_string()
+                        } else {
+                            "没有匹配项".to_string()
+                        }
+                        .to_string(),
+                    ),
             );
         } else {
             // Section headers only when the list genuinely mixes sources.
@@ -949,10 +963,7 @@ impl Render for LauncherView {
                     div()
                         .text_size(px(11.0))
                         .text_color(color(theme.hint_text))
-                        .child(format!(
-                            "还有 {} 项",
-                            details.len() - shown
-                        ).to_string()),
+                        .child(format!("还有 {} 项", details.len() - shown).to_string()),
                 );
             }
 
@@ -1130,11 +1141,7 @@ impl Render for LauncherView {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(color(theme.hint_text))
-                                .child(if *plugin {
-                                    "插件窗口"
-                                } else {
-                                    "宿主"
-                                }.to_string()),
+                                .child(if *plugin { "插件窗口" } else { "宿主" }.to_string()),
                         ),
                 );
             }
@@ -1394,7 +1401,7 @@ impl Render for LauncherView {
                 self.state
                     .selected_item()
                     .is_some_and(|item| item.path.is_some()),
-                    false,
+                false,
             ))
             .into_any_element()
     }
@@ -1510,12 +1517,15 @@ fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
         .px(px(INPUT_PADDING_X))
         .text_size(px(10.5))
         .text_color(color(theme.hint_text))
-        .child(format!(
-            "{} 允许一次 · ⌘{} 始终允许 · {} 拒绝",
-            hint(flint_config::Action::Open, "⏎"),
-            hint(flint_config::Action::Open, "⏎"),
-            hint(flint_config::Action::Dismiss, "Esc"),
-        ).to_string())
+        .child(
+            format!(
+                "{} 允许一次 · ⌘{} 始终允许 · {} 拒绝",
+                hint(flint_config::Action::Open, "⏎"),
+                hint(flint_config::Action::Open, "⏎"),
+                hint(flint_config::Action::Dismiss, "Esc"),
+            )
+            .to_string(),
+        )
         .child("Flint".to_string())
 }
 
@@ -1605,10 +1615,7 @@ fn plugin_row(
                                 } else {
                                     theme.item_text
                                 }))
-                                .child(format!(
-                                    "{}  {}",
-                                    info.name, info.version
-                                ).to_string()),
+                                .child(format!("{}  {}", info.name, info.version).to_string()),
                         )
                         .child(
                             div()
@@ -1710,11 +1717,14 @@ pub(crate) fn page_input_row(
             div()
                 .text_size(px(10.5))
                 .text_color(color(theme.hint_text))
-                .child(if label.is_empty() {
-                    "输入".to_string()
-                } else {
-                    label.to_string()
-                }.to_string()),
+                .child(
+                    if label.is_empty() {
+                        "输入".to_string()
+                    } else {
+                        label.to_string()
+                    }
+                    .to_string(),
+                ),
         )
         .child(line)
 }
@@ -2126,10 +2136,12 @@ impl LauncherView {
             self.next_detached_id += 1;
             let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let title = request.title.clone();
-            crate::plugin_window::open(
-                cx,
-                self.engine.clone(),
-                crate::plugin_window::WindowSpec {
+            // Deferred to the controller tick: opening from this event
+            // callback spawns a task that never runs in this gpui build,
+            // and the window would never appear. From the frame tick the
+            // same spawn does run.
+            self.pending_plugin_open
+                .push(crate::plugin_window::WindowSpec {
                     source: owner,
                     window: window_id,
                     title: request.title,
@@ -2139,8 +2151,8 @@ impl LauncherView {
                     size_hint: request.size_hint,
                     appearance: self.state.appearance,
                     alive: alive.clone(),
-                },
-            );
+                });
+            let _ = cx;
             // Fire-and-forget: `open` consumes the async open task itself.
             // Listed in the same strip as pages: to the user it is one
             // more thing they opened. The handle, when it lands, is never
@@ -2150,11 +2162,11 @@ impl LauncherView {
                 alive,
                 handle: None,
             });
-            // Step aside: the plugin window is a Normal-level window and
-            // would open behind this PopUp panel. Hiding here makes it
-            // visible immediately; the strip entry brings the launcher
-            // back when the hotkey is pressed.
-            self.pending_hide = true;
+            // No immediate hide: stepping aside before the plugin window
+            // has taken key focus deactivates the app, and a Normal window
+            // of a background app opens behind everything. The launcher
+            // stays visible while the window opens - it resigns key to the
+            // plugin window, and the controller hides it then.
             return;
         }
 
@@ -2978,10 +2990,7 @@ fn footer(
         .child(text.to_string())
         // Stamped from the crate version so a release never ships a footer
         // that disagrees with `flint --version`.
-        .child(concat!(
-            "Flint ",
-            env!("CARGO_PKG_VERSION")
-        ).to_string())
+        .child(concat!("Flint ", env!("CARGO_PKG_VERSION")).to_string())
 }
 
 pub(crate) fn color(packed: u32) -> gpui::Rgba {
@@ -3154,85 +3163,194 @@ pub fn run(
         let (page_result_tx, page_result_rx) =
             std::sync::mpsc::channel::<(u64, flint_protocol::View)>();
 
-        let open_task = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("Flint")),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(
-                            px(TRAFFIC_LIGHTS.0),
-                            px(TRAFFIC_LIGHTS.1),
-                        )),
-                    }),
-                    kind: WindowKind::PopUp,
-                    focus: true,
-                    show: true,
-                    is_movable: true,
-                    is_resizable: false,
-                    // Blurred rather than Transparent: this is what creates the
-                    // NSVisualEffectView that the frosted and glass modes tint.
-                    // Solid mode covers it with an opaque panel, so one window
-                    // setting serves all three modes.
-                    window_background: WindowBackgroundAppearance::Blurred,
-                    window_min_size: None,
-                    ..Default::default()
-                },
-                {
-                    let native_slot = native_slot.clone();
-                    move |window, cx| {
-                        let index = index.clone();
-                        let watcher = watcher.take();
-                        let view = cx.new(move |cx| {
-                            LauncherView::new(index, keymap.clone(), watcher, initial, cx)
-                        });
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Flint")),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
+                }),
+                kind: WindowKind::PopUp,
+                focus: true,
+                show: true,
+                is_movable: true,
+                is_resizable: false,
+                // Blurred rather than Transparent: this is what creates the
+                // NSVisualEffectView that the frosted and glass modes tint.
+                // Solid mode covers it with an opaque panel, so one window
+                // setting serves all three modes.
+                window_background: WindowBackgroundAppearance::Blurred,
+                window_min_size: None,
+                ..Default::default()
+            },
+            {
+                let native_slot = native_slot.clone();
+                move |window, cx| {
+                    let index = index.clone();
+                    let watcher = watcher.take();
+                    let view = cx.new(move |cx| {
+                        LauncherView::new(index, keymap.clone(), watcher, initial, cx)
+                    });
 
-                        // Dismissal is polled per frame in the controller
-                        // (occlusion state), not observed: the observer
-                        // delivers through a task that never runs here.
+                    // Dismissal is polled per frame in the controller
+                    // (occlusion state), not observed: the observer
+                    // delivers through a task that never runs here.
 
-                        // The launcher must be typeable the instant it appears: no
-                        // "click the box first" step. This is the single most common
-                        // way launchers feel slow.
-                        // A launcher is a transient panel: the buttons are
-                        // redundant and they crowd the search field.
-                        crate::mac_window::hide_traffic_lights(window);
-                        // Below the input method's candidate window, above
-                        // everything else. GPUI's PopUp level would cover the
-                        // candidates when typing Chinese.
-                        crate::mac_window::lower_below_input_method(window);
+                    // The launcher must be typeable the instant it appears: no
+                    // "click the box first" step. This is the single most common
+                    // way launchers feel slow.
+                    // A launcher is a transient panel: the buttons are
+                    // redundant and they crowd the search field.
+                    crate::mac_window::hide_traffic_lights(window);
+                    // Below the input method's candidate window, above
+                    // everything else. GPUI's PopUp level would cover the
+                    // candidates when typing Chinese.
+                    crate::mac_window::lower_below_input_method(window);
 
-                        // The controller rides the window's own frame source.
-                        // Tasks spawned during startup never run in this gpui
-                        // build; `on_next_frame` fires every frame and
-                        // re-arms itself, which makes it the reliable
-                        // heartbeat for hotkeys, tray, show/hide and the
-                        // caret blink.
-                        let state = std::sync::Arc::new(ControllerState {
-                            tray,
-                            hotkeys,
-                            hide_requested: hide_requested_for_window.clone(),
-                            native_slot: native_slot.clone(),
-                            view: view.clone(),
-                            show_rx: show_rx.clone(),
-                            page_result_tx,
-                            page_result_rx,
-                            page_tx: std::sync::Mutex::new(None),
-                            ticks: std::sync::atomic::AtomicU64::new(0),
-                        });
-                        controller_tick(&state, window, cx);
-
-                        let handle = view.read(cx).focus_handle(cx);
-                        window.focus(&handle, cx);
-                        // Captured here, while a `&Window` is in hand; the
-                        // controller loop uses it without needing a borrow.
-                        native_slot.set(crate::mac_window::native_handle(window));
-                        view
+                    // The controller rides the window's own frame source.
+                    // Tasks spawned during startup never run in this gpui
+                    // build; `on_next_frame` fires every frame and re-arms
+                    // itself - but only while the window is visible. When
+                    // the launcher is hidden the frame source stops, so
+                    // the hotkey, tray and second-launch summons are
+                    // watched by a dedicated thread instead (below).
+                    let summon = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let summon_plugins =
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    // Captured before the state takes ownership: the ids
+                    // are what the watcher thread needs, and the objects
+                    // themselves are not Send.
+                    let tray_ids = tray.as_ref().map(crate::tray::Tray::action_ids);
+                    let hotkey_id = hotkeys.as_ref().map(|hotkeys| hotkeys.hotkey_id());
+                    let state = std::sync::Arc::new(ControllerState {
+                        tray,
+                        hotkeys,
+                        native_slot: native_slot.clone(),
+                        view: view.clone(),
+                        page_result_tx,
+                        page_result_rx,
+                        page_tx: std::sync::Mutex::new(None),
+                        ticks: std::sync::atomic::AtomicU64::new(0),
+                        summon: summon.clone(),
+                        summon_plugins: summon_plugins.clone(),
+                    });
+                    // Click-away dismissal: watch every mouse-down on the
+                    // system. Installs once, on the main thread, and lives
+                    // as long as the app.
+                    if !crate::mac_window::arm_global_click_monitor() {
+                        tracing::warn!(target: "flint", "click-away monitor unavailable");
                     }
-                },
-            )
-            ;
+
+                    // No first tick here: running entity updates inside the
+                    // build callback holds borrows that AppKit's keyboard
+                    // notification observer needs, and the collision aborts
+                    // the process (panic-in-panic) about once every ten
+                    // launches. The frame source delivers the first tick on
+                    // the first frame instead.
+                    rearm(&state, window);
+
+                    // The watcher thread keeps everything alive that must
+                    // work while the launcher is hidden: the hotkey, the
+                    // tray menu, and the second-launch / double-Shift
+                    // summon channel. The tray and hotkey objects
+                    // themselves are not Send, but their events arrive
+                    // through crate-global channels, which a plain thread
+                    // can drain. A summon is shown natively from the main
+                    // queue (the tick is not running yet) and flagged for
+                    // the next tick to focus the input.
+                    {
+                        use tray_icon::TrayIconEvent;
+                        use tray_icon::menu::MenuEvent;
+
+                        let native = crate::mac_window::native_handle(window);
+                        let show_rx = show_rx;
+                        let summon = summon;
+                        let summon_plugins = summon_plugins;
+                        std::thread::Builder::new()
+                            .name("flint-watcher".to_string())
+                            .spawn(move || {
+                                loop {
+                                    let mut summon_now = false;
+
+                                    // The hotkey: its channel is global, and
+                                    // the manager itself lives on the main
+                                    // thread.
+                                    if let Some(id) = hotkey_id
+                                        && crate::hotkey::GlobalHotKeyEvent::receiver()
+                                            .try_recv()
+                                            .is_ok_and(|event| {
+                                                event.id() == id
+                                                    && event.state
+                                                        == crate::hotkey::HotKeyState::Pressed
+                                            })
+                                    {
+                                        summon_now = true;
+                                    }
+
+                                    // Second launches and double-Shift.
+                                    if show_rx
+                                        .lock()
+                                        .map(|rx| rx.try_recv().is_ok())
+                                        .unwrap_or(false)
+                                    {
+                                        summon_now = true;
+                                    }
+
+                                    // The tray menu and the icon click.
+                                    if let Some((show_id, plugins_id, quit_id)) = &tray_ids {
+                                        while let Ok(event) = MenuEvent::receiver().try_recv() {
+                                            if event.id == *show_id {
+                                                summon_now = true;
+                                            } else if event.id == *plugins_id {
+                                                summon_plugins.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                summon_now = true;
+                                            } else if event.id == *quit_id {
+                                                // Quit: terminate from the main
+                                                // queue; the tick is not
+                                                // reliable when hidden.
+                                                crate::mac_window::terminate_app();
+                                            }
+                                        }
+                                        // A left click on the icon means "show me".
+                                        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+                                            if matches!(
+                                                event,
+                                                TrayIconEvent::Click {
+                                                    button: tray_icon::MouseButton::Left,
+                                                    button_state: tray_icon::MouseButtonState::Up,
+                                                    ..
+                                                }
+                                            ) {
+                                                summon_now = true;
+                                            }
+                                        }
+                                    }
+
+                                    if summon_now {
+                                        summon.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        crate::mac_window::dispatch_on_main(move || {
+                                            crate::mac_window::show_activated_raw(native);
+                                        });
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(16));
+                                }
+                            })
+                            .expect("watcher thread");
+                    }
+
+                    let handle = view.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                    // Captured here, while a `&Window` is in hand; the
+                    // controller loop uses it without needing a borrow.
+                    native_slot.set(crate::mac_window::native_handle(window));
+                    view
+                }
+            },
+        );
 
         // Something must poll the open task: in this gpui build the window
         // only materialises when a spawned task awaits it. The controller
@@ -3240,25 +3358,35 @@ pub fn run(
         cx.spawn(async move |_cx: &mut gpui::AsyncApp| {
             let _window = open_task.await.expect("failed to open launcher window");
         });
-
     });
     Ok(())
 }
 
 /// State carried by one controller tick. The window's frame source drives
-/// the ticks; nothing here is a spawned task.
+/// the ticks - which stop while the launcher is hidden, so nothing that must
+/// work while hidden (the hotkey, the tray, second-launch summons) lives in
+/// the tick: the watcher thread owns those.
 struct ControllerState {
+    /// Owned for its lifetime only: the icon vanishes when this drops. All
+    /// events arrive through crate-global channels that the watcher
+    /// thread drains, so nothing here is polled from the tick.
     tray: Option<crate::tray::Tray>,
+    /// Owned for its lifetime: dropping this unregisters the global hotkey,
+    /// which must survive for the whole app. The watcher thread polls the
+    /// crate-global event channel with a copied id; it never touches this.
     hotkeys: Option<crate::hotkey::HotkeyManager>,
-    hide_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     native_slot: std::rc::Rc<std::cell::Cell<crate::mac_window::NativeWindow>>,
     view: gpui::Entity<LauncherView>,
-    show_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
     page_result_tx: std::sync::mpsc::Sender<(u64, flint_protocol::View)>,
     page_result_rx: std::sync::mpsc::Receiver<(u64, flint_protocol::View)>,
     /// The plugin worker channel, started on the first tick.
     page_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PageEventRequest>>>,
     ticks: std::sync::atomic::AtomicU64,
+    /// Set by the watcher thread on a summon; consumed by the next tick,
+    /// which then focuses the input and applies the show guard.
+    summon: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Summon that should also open the plugins page (tray menu).
+    summon_plugins: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One controller tick: drain the hotkey channel, apply pending
@@ -3269,23 +3397,90 @@ fn controller_tick(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
-    // Dismissal: occluded after having been active, and past the show
-    // guard. `observe_window_visibility` delivers through a spawned task
-    // that never runs in this gpui build, so the occlusion state is read
-    // directly each tick instead.
-    let occluded = crate::mac_window::is_occluded(window);
-    if occluded {
+    state
+        .ticks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Dismissal: another application became frontmost after the panel had
+    // the user's focus - a click on another window or the desktop.
+    // `observe_window_activation` used to deliver this; its delivery runs
+    // through a task that never runs in this gpui build, so the frontmost
+    // application is read directly each tick. The panel is a non-activating
+    // NSPanel, so key-window state is useless here (see `is_frontmost_app`).
+    // A window that never had the focus (launched in the background) is not
+    // a dismissal: it waits for the hotkey instead.
+    // Summons (hotkey, tray, second launch, double-Shift) arrive through
+    // the watcher thread, which has already shown the window natively; the
+    // tick applies the UI half: the show guard, and focusing the input.
+    // A launch-triggered show needs a longer guard than a hotkey: the
+    // second process exits moments later, and the focus hand-off that
+    // follows would otherwise be read as "the user clicked away" and
+    // hide the window we were just asked to show.
+    if state
+        .summon
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        // A click that happened while the launcher was hidden is stale, not
+        // a dismissal: the monitor cannot know visibility, the tick does.
+        let _ = crate::mac_window::take_click_away();
         let _ = state.view.update(cx, |view, _cx| {
-            if view.has_been_active {
-                if !view.suppress_hide_until
-                    .is_some_and(|until| std::time::Instant::now() < until)
+            view.pending_show = true;
+            view.has_been_active = true;
+            view.suppress_hide_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+        });
+    }
+    if state
+        .summon_plugins
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = state.view.update(cx, |view, cx| {
+            view.open_page(crate::page::PageBody::Plugins);
+            cx.notify();
+        });
+    }
+
+    // Open detached plugin windows requested since the last tick. This
+    // must happen here, not in the event callback that received the
+    // request: only tasks spawned from the frame tick run (this gpui
+    // build's scheduling), and open_window is spawn-driven.
+    {
+        let engine = state.view.read(cx).engine.clone();
+        let specs: Vec<_> = state.view.update(cx, |view, _cx| {
+            std::mem::take(&mut view.pending_plugin_open)
+        });
+        for spec in specs {
+            crate::plugin_window::open(cx, engine.clone(), spec);
+        }
+    }
+
+    // Step aside for a plugin window: the panel resigns key to the plugin
+    // window when it opens, and that is the moment to hide - never before,
+    // or the app deactivates and the Normal window opens behind everything.
+    if !state.view.read(cx).detached.is_empty() && !crate::mac_window::is_panel_key(window) {
+        let _ = state.view.update(cx, |view, _cx| {
+            if !view.pending_hide {
+                view.pending_hide = true;
+            }
+        });
+    }
+
+    // Click-away dismissal: the global monitor saw a mouse-down outside the
+    // launcher while it was on screen. The panel is a non-activating NSPanel,
+    // so neither key-window state nor the frontmost application can tell a
+    // click away from normal use - the monitor is the one signal that works.
+    if crate::mac_window::take_click_away() {
+        if crate::mac_window::is_visible(window) {
+            let _ = state.view.update(cx, |view, _cx| {
+                if view.has_been_active
+                    && !view
+                        .suppress_hide_until
+                        .is_some_and(|until| std::time::Instant::now() < until)
                 {
                     view.save_pages();
                     view.pending_hide = true;
                 }
-            }
-            view.has_been_active = true;
-        });
+            });
+        }
     }
 
     // Start the plugin worker once the view (and its engine) exists.
@@ -3309,9 +3504,7 @@ fn controller_tick(
                         };
                         if let Some(response) =
                             engine.window_event(&request.source, request.window, &event)
-                            && results
-                                .send((request.window, response.view))
-                                .is_err()
+                            && results.send((request.window, response.view)).is_err()
                         {
                             break;
                         }
@@ -3321,70 +3514,6 @@ fn controller_tick(
             tx
         });
         *state.page_tx.lock().expect("page_tx poisoned") = Some(started);
-    }
-
-    // A second launch asks the running instance to come forward, exactly
-    // like the hotkey does.
-    let external_show = state
-        .show_rx
-        .lock()
-        .map(|rx| rx.try_iter().count() > 0)
-        .unwrap_or(false);
-
-    // Tray clicks go through the same path: "show me" is one action however
-    // it was triggered.
-    let mut tray_quit = false;
-    if let Some(tray) = &state.tray {
-        while let Some(action) = tray.poll() {
-            match action {
-                crate::tray::TrayAction::Show => {
-                    let _ = state.view.update(cx, |view, _cx| {
-                        view.pending_show = true;
-                        view.suppress_hide_until = Some(
-                            std::time::Instant::now()
-                                + std::time::Duration::from_millis(400),
-                        );
-                    });
-                }
-                crate::tray::TrayAction::ShowPlugins => {
-                    let _ = state.view.update(cx, |view, cx| {
-                        view.pending_show = true;
-                        view.suppress_hide_until = Some(
-                            std::time::Instant::now()
-                                + std::time::Duration::from_millis(400),
-                        );
-                        view.open_page(crate::page::PageBody::Plugins);
-                        view.sync_window_size(window);
-                        cx.notify();
-                    });
-                }
-                crate::tray::TrayAction::Quit => tray_quit = true,
-            }
-        }
-    }
-    if tray_quit {
-        cx.quit();
-        return;
-    }
-
-    if external_show
-        || state
-            .hotkeys
-            .as_ref()
-            .is_some_and(|hotkeys| hotkeys.poll_pressed())
-    {
-        // A launch-triggered show needs a longer guard than a hotkey: the
-        // second process exits moments later, and the focus hand-off that
-        // follows would otherwise be read as "the user clicked away" and
-        // hide the window we were just asked to show.
-        let guard = if external_show { 1200 } else { 400 };
-        let _ = state.view.update(cx, |view, _cx| {
-            view.pending_show = true;
-            view.suppress_hide_until = Some(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(guard),
-        );
-        });
     }
 
     let (show, hide) = state.view.update(cx, |view, _cx| {
@@ -3422,8 +3551,11 @@ fn controller_tick(
 
     // Re-arm for the next frame.
     // The caret blinks on the frame clock: one toggle per ~31 frames.
-    let ticks = state.ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if ticks.is_multiple_of(31) {
+    if state
+        .ticks
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(31)
+    {
         let _ = state.view.update(cx, |view, cx| {
             view.caret_on = !view.caret_on;
             cx.notify();

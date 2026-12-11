@@ -305,7 +305,9 @@ impl PluginWindowView {
                 let prev = if line_start == 0 {
                     0
                 } else {
-                    self.input[..line_start - 1].rfind('\n').map_or(0, |i| i + 1)
+                    self.input[..line_start - 1]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1)
                 };
                 // Same column on the previous line, clamped.
                 let column = self.caret - self.input[..line_start].chars().count();
@@ -344,9 +346,7 @@ impl PluginWindowView {
                 self.caret = 0;
                 cx.notify();
             }
-            _ if event.keystroke.modifiers.platform
-                && event.keystroke.key == "c" =>
-            {
+            _ if event.keystroke.modifiers.platform && event.keystroke.key == "c" => {
                 if self.select_all {
                     let _ = flint_platform::copy_to_clipboard(&self.input);
                 } else if let Some(anchor) = self.selection_anchor {
@@ -360,9 +360,7 @@ impl PluginWindowView {
                 }
                 cx.notify();
             }
-            _ if event.keystroke.modifiers.platform
-                && event.keystroke.key == "v" =>
-            {
+            _ if event.keystroke.modifiers.platform && event.keystroke.key == "v" => {
                 self.paste(cx);
             }
             // Enter breaks the line. Without this the key is a control key with no
@@ -441,8 +439,10 @@ impl PluginWindowView {
                             let drag = self.drag_start.clone();
                             let ratio = self.split_ratio.clone();
                             move |_view: &mut Self, e: &gpui::MouseDownEvent, _w, _c| {
-                                *drag.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some((e.position.x / px(1.0), *ratio.lock().unwrap_or_else(|e| e.into_inner())));
+                                *drag.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                                    e.position.x / px(1.0),
+                                    *ratio.lock().unwrap_or_else(|e| e.into_inner()),
+                                ));
                             }
                         }),
                     ),
@@ -456,7 +456,10 @@ impl PluginWindowView {
             return;
         }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&self.input) {
-            self.set_input(&serde_json::to_string_pretty(&value).unwrap_or_default(), cx);
+            self.set_input(
+                &serde_json::to_string_pretty(&value).unwrap_or_default(),
+                cx,
+            );
         }
     }
 
@@ -576,14 +579,17 @@ impl PluginWindowView {
             // A selection covers the rows between the anchor and the caret;
             // a caret alone covers its own row.
             let in_selection = self.select_all
-                    || self.selection_anchor.map(|anchor| {
+                || self
+                    .selection_anchor
+                    .map(|anchor| {
                         let lo = anchor.min(self.caret) as usize;
                         let hi = anchor.max(self.caret) as usize;
                         let row_lo = caret_line(&self.input, lo);
                         let row_hi = caret_line(&self.input, hi);
                         i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
-                    }).unwrap_or(false)
-                    || is_current;
+                    })
+                    .unwrap_or(false)
+                || is_current;
             let line_caret = display_caret.saturating_sub(offset);
             // Each row handles its own click: gpui routes the event to the
             // row under the cursor, so there is no global y->line math to drift.
@@ -602,27 +608,31 @@ impl PluginWindowView {
                 .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(move |view: &mut Self, event: &gpui::MouseDownEvent, _w, cx| {
-                        let text_x = 6.0 + depth as f32 * 14.0;
-                        let x = event.position.x / px(1.0) - text_x;
-                        let column = (x / view.char_width).max(0.0) as usize;
-                        view.select_all = false;
-                        view.selection_anchor = None;
-                        view.caret = offset + column.min(line_text.chars().count());
-                        view.selection_anchor = Some(view.caret);
-                        view.dragging = true;
-                        cx.notify();
-                    }),
+                    cx.listener(
+                        move |view: &mut Self, event: &gpui::MouseDownEvent, _w, cx| {
+                            let text_x = 6.0 + depth as f32 * 14.0;
+                            let x = event.position.x / px(1.0) - text_x;
+                            let column = (x / view.char_width).max(0.0) as usize;
+                            view.select_all = false;
+                            view.selection_anchor = None;
+                            view.caret = offset + column.min(line_text.chars().count());
+                            view.selection_anchor = Some(view.caret);
+                            view.dragging = true;
+                            cx.notify();
+                        },
+                    ),
                 )
-                .on_mouse_move(cx.listener(move |view: &mut Self, event: &gpui::MouseMoveEvent, _w, cx| {
-                    if view.dragging {
-                        let text_x = 6.0 + depth as f32 * 14.0;
-                        let x = event.position.x / px(1.0) - text_x;
-                        let column = (x / view.char_width).max(0.0) as usize;
-                        view.caret = offset + column.min(line_text2.chars().count());
-                        cx.notify();
-                    }
-                }))
+                .on_mouse_move(cx.listener(
+                    move |view: &mut Self, event: &gpui::MouseMoveEvent, _w, cx| {
+                        if view.dragging {
+                            let text_x = 6.0 + depth as f32 * 14.0;
+                            let x = event.position.x / px(1.0) - text_x;
+                            let column = (x / view.char_width).max(0.0) as usize;
+                            view.caret = offset + column.min(line_text2.chars().count());
+                            cx.notify();
+                        }
+                    },
+                ))
                 .on_mouse_up(
                     gpui::MouseButton::Left,
                     cx.listener(|view: &mut Self, _e, _w, _c| {
@@ -654,7 +664,6 @@ impl PluginWindowView {
                 div()
                     .flex()
                     .cursor_text()
-
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         cx.listener(|view: &mut Self, _e, _w, cx| {
@@ -677,98 +686,105 @@ impl PluginWindowView {
             .child(div().w(px(1.0)).bg(color(theme.separator)))
             .child(div().flex_1().child(self.tree_pane(theme, cx)))
     }
-/// The right pane: a search box over a tree, with expand-all / collapse-all.
-fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
-    let query = self.tree_search.to_ascii_lowercase();
-    let count = self.view.as_ref().map(|v| match v {
-        View::Tree { root } => root.size(),
-        _ => 0,
-    }).unwrap_or(0);
+    /// The right pane: a search box over a tree, with expand-all / collapse-all.
+    fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
+        let query = self.tree_search.to_ascii_lowercase();
+        let count = self
+            .view
+            .as_ref()
+            .map(|v| match v {
+                View::Tree { root } => root.size(),
+                _ => 0,
+            })
+            .unwrap_or(0);
 
-    let has_tree = self.view.as_ref().is_some_and(|v| matches!(v, View::Tree { .. }));
-    let mut pane = div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .px(px(crate::gpui_window::INPUT_PADDING_X))
-        .py(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_wrap()
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(color(theme.item_text))
-                        .child(SharedString::from("树形视图")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.hint_text))
-                        .child(SharedString::from(format!("{count} 节点"))),
-                )
-                .child(tool_button("展开全部", theme, cx, Box::new(|v: &mut PluginWindowView, _cx| {
-                    v.expand_all()
-                }), has_tree))
-                .child(tool_button("折叠全部", theme, cx, Box::new(|v: &mut PluginWindowView, _cx| {
-                    v.collapse_all()
-                }), has_tree))
-                .when_some(self.copied_node.as_ref(), |el, just_copied| {
-                    el.child(
+        let has_tree = self
+            .view
+            .as_ref()
+            .is_some_and(|v| matches!(v, View::Tree { .. }));
+        let mut pane = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .px(px(crate::gpui_window::INPUT_PADDING_X))
+            .py(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(theme.item_text))
+                            .child(SharedString::from("树形视图")),
+                    )
+                    .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(color(theme.accent))
-                            .child(SharedString::from(format!("已复制：{just_copied}"))),
+                            .text_color(color(theme.hint_text))
+                            .child(SharedString::from(format!("{count} 节点"))),
                     )
-                }),
-        );
+                    .child(tool_button(
+                        "展开全部",
+                        theme,
+                        cx,
+                        Box::new(|v: &mut PluginWindowView, _cx| v.expand_all()),
+                        has_tree,
+                    ))
+                    .child(tool_button(
+                        "折叠全部",
+                        theme,
+                        cx,
+                        Box::new(|v: &mut PluginWindowView, _cx| v.collapse_all()),
+                        has_tree,
+                    ))
+                    .when_some(self.copied_node.as_ref(), |el, just_copied| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(theme.accent))
+                                .child(SharedString::from(format!("已复制：{just_copied}"))),
+                        )
+                    }),
+            );
 
-    if !has_tree {
-        // Nothing parsed yet: say so rather than showing a black rectangle.
-        pane = pane.child(
-            div()
-                .flex_1()
-                .items_center()
-                .child(
+        if !has_tree {
+            // Nothing parsed yet: say so rather than showing a black rectangle.
+            pane = pane.child(
+                div().flex_1().items_center().child(
                     div()
                         .text_size(px(12.0))
                         .text_color(color(theme.hint_text))
                         .child(SharedString::from("输入 JSON 后在这里展示树形结构")),
                 ),
-        );
+            );
+        }
+        if let Some(flint_protocol::View::Tree { root }) = &self.view {
+            pane = pane.child(div().flex_1().overflow_hidden().child(tree_node_row(
+                root,
+                String::new(),
+                0,
+                &self.tree_expanded,
+                &query,
+                theme,
+                cx,
+            )));
+        }
+        pane
     }
-    if let Some(flint_protocol::View::Tree { root }) = &self.view {
-        pane = pane.child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .child(tree_node_row(
-                    root,
-                    String::new(),
-                    0,
-                    &self.tree_expanded,
-                    &query,
-                    theme,
-                    cx,
-                )),
-        );
-    }
-    pane
-}
 
-/// Open every node in the tree.
-fn expand_all(&mut self) {
-    if let Some(View::Tree { root }) = &self.view {
-        collect_paths(root, String::new(), &mut self.tree_expanded);
+    /// Open every node in the tree.
+    fn expand_all(&mut self) {
+        if let Some(View::Tree { root }) = &self.view {
+            collect_paths(root, String::new(), &mut self.tree_expanded);
+        }
     }
-}
 
-/// Close every node.
-fn collapse_all(&mut self) {
-    self.tree_expanded.clear();
+    /// Close every node.
+    fn collapse_all(&mut self) {
+        self.tree_expanded.clear();
     }
 }
 
@@ -860,29 +876,25 @@ fn caret_line(input: &str, caret: usize) -> usize {
 /// Keys are the word before a colon outside a string; strings are quoted runs;
 /// numbers and punctuation get their own colors. A per-line walk rather than a
 /// full parser - enough to read a document at a glance.
-fn json_highlighted(
-    line: &str,
-    caret: usize,
-    is_current: bool,
-    theme: Theme,
-) -> gpui::Div {
+fn json_highlighted(line: &str, caret: usize, is_current: bool, theme: Theme) -> gpui::Div {
     let mut segments: Vec<(String, u32)> = Vec::new();
     let mut buf = String::new();
     let mut in_string = false;
 
-    let mut flush = |buf: &mut String, kind: TokenKind, theme: &Theme, segments: &mut Vec<(String, u32)>| {
-        if !buf.is_empty() {
-            let color = match kind {
-                TokenKind::Key => theme.json_key,
-                TokenKind::String => theme.json_string,
-                TokenKind::Number => theme.json_number,
-                TokenKind::Punct => theme.json_punct,
-                TokenKind::Plain => theme.item_text,
-            };
-            segments.push((buf.clone(), color));
-            buf.clear();
-        }
-    };
+    let mut flush =
+        |buf: &mut String, kind: TokenKind, theme: &Theme, segments: &mut Vec<(String, u32)>| {
+            if !buf.is_empty() {
+                let color = match kind {
+                    TokenKind::Key => theme.json_key,
+                    TokenKind::String => theme.json_string,
+                    TokenKind::Number => theme.json_number,
+                    TokenKind::Punct => theme.json_punct,
+                    TokenKind::Plain => theme.item_text,
+                };
+                segments.push((buf.clone(), color));
+                buf.clear();
+            }
+        };
 
     for c in line.chars() {
         match c {
@@ -916,7 +928,16 @@ fn json_highlighted(
             }
         }
     }
-    flush(&mut buf, if in_string { TokenKind::String } else { TokenKind::Plain }, &theme, &mut segments);
+    flush(
+        &mut buf,
+        if in_string {
+            TokenKind::String
+        } else {
+            TokenKind::Plain
+        },
+        &theme,
+        &mut segments,
+    );
 
     // A run of digits is a number: the walk above cannot know whether a digit
     // run ends until the next character, so reclassify whole-digit segments.
@@ -939,15 +960,21 @@ fn json_highlighted(
             let before: String = chars.iter().take(caret - col).collect();
             let after: String = chars.iter().skip(caret - col).collect();
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(before)),
+                div()
+                    .text_color(color(*seg_color))
+                    .child(SharedString::from(before)),
             );
             row = row.child(caret_bar(theme));
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(after)),
+                div()
+                    .text_color(color(*seg_color))
+                    .child(SharedString::from(after)),
             );
         } else {
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(text.clone())),
+                div()
+                    .text_color(color(*seg_color))
+                    .child(SharedString::from(text.clone())),
             );
         }
         col += text.chars().count();
@@ -969,7 +996,6 @@ fn caret_bar(theme: Theme) -> gpui::Div {
         .rounded(px(1.0))
         .bg(color(theme.input_text))
 }
-
 
 impl Drop for PluginWindowView {
     fn drop(&mut self) {
@@ -994,24 +1020,27 @@ impl Render for PluginWindowView {
         // the strip is 12px, and a fast drag leaves it - the window listener
         // keeps the ratio following the cursor anywhere on screen. Registered
         // per frame, so it exists exactly while a drag is in progress.
-        if self.drag_start.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if self
+            .drag_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             let drag = self.drag_start.clone();
             let ratio = self.split_ratio.clone();
             // The window listener gets &mut App, not the view's Context: notify
             // through the entity id captured here.
             let entity = cx.entity_id();
-            window.on_mouse_event(
-                move |event: &gpui::MouseMoveEvent, _phase, _win, cx| {
-                    if let Some((start_x, start_ratio)) =
-                        *drag.lock().unwrap_or_else(|e| e.into_inner())
-                    {
-                        let dx = event.position.x / px(1.0) - start_x;
-                        *ratio.lock().unwrap_or_else(|e| e.into_inner()) =
-                            (start_ratio + dx / 900.0).clamp(0.2, 0.8);
-                        cx.notify(entity);
-                    }
-                },
-            );
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _win, cx| {
+                if let Some((start_x, start_ratio)) =
+                    *drag.lock().unwrap_or_else(|e| e.into_inner())
+                {
+                    let dx = event.position.x / px(1.0) - start_x;
+                    *ratio.lock().unwrap_or_else(|e| e.into_inner()) =
+                        (start_ratio + dx / 900.0).clamp(0.2, 0.8);
+                    cx.notify(entity);
+                }
+            });
             let drag_for_up = self.drag_start.clone();
             window.on_mouse_event(move |_event: &gpui::MouseUpEvent, _phase, _win, _cx| {
                 *drag_for_up.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1133,7 +1162,10 @@ impl Render for PluginWindowView {
             .child({
                 // A freshly parsed tree starts open: a formatter the user has to
                 // click "展开全部" to see anything hides its answer.
-                if self.view.as_ref().is_some_and(|v| matches!(v, View::Tree { .. }))
+                if self
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| matches!(v, View::Tree { .. }))
                     && !self.tree_auto_expanded
                     && self.tree_expanded.is_empty()
                 {
@@ -1161,7 +1193,10 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
     } else {
         match &view.view {
             Some(View::Tree { .. }) => ("合法", theme.accent),
-            Some(View::Notice { level: NoticeLevel::Error, .. }) => ("非法", theme.accent),
+            Some(View::Notice {
+                level: NoticeLevel::Error,
+                ..
+            }) => ("非法", theme.accent),
             _ => ("—", theme.hint_text),
         }
     };
@@ -1187,9 +1222,27 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(tool_button("格式化", theme, cx, Box::new(|v: &mut PluginWindowView, cx| v.format(cx)), !empty))
-                .child(tool_button("压缩", theme, cx, Box::new(|v: &mut PluginWindowView, cx| v.minify(cx)), !empty))
-                .child(tool_button("复制", theme, cx, Box::new(|_v: &mut PluginWindowView, _cx| ()), false))
+                .child(tool_button(
+                    "格式化",
+                    theme,
+                    cx,
+                    Box::new(|v: &mut PluginWindowView, cx| v.format(cx)),
+                    !empty,
+                ))
+                .child(tool_button(
+                    "压缩",
+                    theme,
+                    cx,
+                    Box::new(|v: &mut PluginWindowView, cx| v.minify(cx)),
+                    !empty,
+                ))
+                .child(tool_button(
+                    "复制",
+                    theme,
+                    cx,
+                    Box::new(|_v: &mut PluginWindowView, _cx| ()),
+                    false,
+                ))
                 .child(div().w(px(1.0)).h(px(18.0)).bg(color(theme.separator)))
                 .child(
                     div()
@@ -1219,7 +1272,11 @@ fn tool_button(
     action: Box<dyn Fn(&mut PluginWindowView, &mut Context<PluginWindowView>)>,
     enabled: bool,
 ) -> gpui::Div {
-    let fg = if enabled { theme.item_text } else { theme.hint_text };
+    let fg = if enabled {
+        theme.item_text
+    } else {
+        theme.hint_text
+    };
     div()
         .flex()
         .items_center()
@@ -1267,11 +1324,14 @@ fn tree_node_row(
         format!("{path}.{}", node.key)
     };
     let descendant_matches = query.is_empty()
-        || node.children.iter().any(|child| subtree_matches(child, query));
+        || node
+            .children
+            .iter()
+            .any(|child| subtree_matches(child, query));
     let visible = query.is_empty()
         || node.key.to_ascii_lowercase().contains(query)
-            || node.value.to_ascii_lowercase().contains(query)
-            || descendant_matches;
+        || node.value.to_ascii_lowercase().contains(query)
+        || descendant_matches;
     if !visible {
         return div().child(SharedString::from(""));
     }
@@ -1332,7 +1392,11 @@ fn tree_node_row(
                 .rounded(px(3.0))
                 .text_size(px(10.0))
                 .text_color(color(theme.hint_text))
-                .child(SharedString::from(if is_open { "\u{25BE}" } else { "\u{25B8}" }))
+                .child(SharedString::from(if is_open {
+                    "\u{25BE}"
+                } else {
+                    "\u{25B8}"
+                }))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
@@ -1426,9 +1490,11 @@ fn tree_node_row(
 fn subtree_matches(node: &TreeNode, query: &str) -> bool {
     node.key.to_ascii_lowercase().contains(query)
         || node.value.to_ascii_lowercase().contains(query)
-        || node.children.iter().any(|child| subtree_matches(child, query))
+        || node
+            .children
+            .iter()
+            .any(|child| subtree_matches(child, query))
 }
-
 
 /// Open a detached plugin window.
 ///
@@ -1436,11 +1502,7 @@ fn subtree_matches(node: &TreeNode, query: &str) -> bool {
 /// on the async open freezes the event loop the window needs to finish
 /// opening — a deadlock, not a slow window. The window reports its own
 /// failures through the log; the caller lists a placeholder in the strip.
-pub fn open(
-    cx: &mut App,
-    engine: Arc<Engine>,
-    spec: WindowSpec,
-) {
+pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
     // The plugin's size hint wins over the default: a split editor and tree
     // needs room, and the host's default should not fight the plugin about it.
     let (w, h) = spec
@@ -1476,9 +1538,21 @@ pub fn open(
     );
     // Consume the async open task on the event loop: nothing here may
     // wait for it. Failures are logged; the window simply never appears.
-    cx.spawn(async move |_cx| {
-        if let Err(error) = open_result.await {
-            tracing::warn!(target: "flint", %error, "could not open a plugin window");
+    // The awaiter must be detached: a dropped task handle cancels the open,
+    // and this gpui build only runs tasks that nothing drops prematurely.
+    // Detached, the open completes - and the awaiter then activates the app:
+    // the launcher hides itself for this window, and without activation a
+    // Normal window of a background app sits behind every other window.
+    cx.spawn(async move |cx| match open_result.await {
+        Ok(handle) => {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                cx.activate(true);
+            });
         }
-    });
+        Err(error) => {
+            tracing::warn!(target: "flint", %error, "could not open a plugin window")
+        }
+    })
+    .detach();
 }

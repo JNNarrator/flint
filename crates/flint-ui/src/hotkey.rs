@@ -13,8 +13,9 @@
 //! CGEventTap, which is also why it should not trip anti-virus heuristics.
 
 use flint_config::{Chord, Modifiers};
+use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::{Code, HotKey};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+pub use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
 /// The platform's primary modifier plus Shift and Space.
 ///
@@ -227,6 +228,12 @@ impl HotkeyManager {
 
     pub fn chord(&self) -> &Chord {
         &self.chord
+    }
+
+    /// The registered hotkey's id, for polling the crate-global event
+    /// channel from a thread that cannot own the manager (it is not Send).
+    pub fn hotkey_id(&self) -> u32 {
+        self.hotkey.id()
     }
 
     /// Drain pending events without blocking. Returns true when the hotkey was

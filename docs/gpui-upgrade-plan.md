@@ -67,3 +67,31 @@
   修法：控制器改骑 `window.on_next_frame`——每帧一 tick、自重新注册，用窗口自己的 frame source（gpui 动画同款机制）。托盘与热键管理器放进控制器 state，托盘随 App 生命周期存活；打开独立插件窗口时启动器 pending_hide 让位，插件窗口立即可见。
   教训：**这个 gpui 里"启动期 spawn 的任务不跑"**，一切周期逻辑走帧回调或显式线程，别赌 spawn。
 - **开窗与隐藏的最终形态**：开窗需要 spawn 任务 await open_task（否则窗口不落地）；点击隐藏不能靠 observe_window_visibility（其投递走 spawn 任务=死），改为控制器每帧轮询 `occlusionState`（is_occluded）；插件 worker 不能在窗口 build 回调里启动（写 page_tx 会破坏开窗），放到第二 tick（第一帧）。托盘图标确认存在（火焰图标在微信图标左侧）。
+
+- **隐藏状态下的召唤与点击离开（最终闭环，2026-12-11 下午）**：
+  帧回调只在新窗口可见时跑——启动器一隐藏，tick 跟着消失，热键/托盘/二次启动全部失效。
+  修法：**flint-watcher 专用线程**（16ms 轮询）消费三个 crate-global 事件通道
+  （global-hotkey、tray 菜单/图标、二次启动 show_rx），召唤时先
+  `dispatch_on_main` 原生显示（tick 还不在），再置原子标志让下一 tick 聚焦输入框。
+  托盘/热键对象本身 !Send，但事件通道是全局的——线程只需要拷贝的 id。
+  **HotkeyManager 必须被 ControllerState 持有**：它的 Drop 会反注册全局热键。
+- **点击离开的唯一可靠信号**：PopUp 窗口是 `NSPanel + NonactivatingPanel`，
+  `isKeyWindow` 在别的 app 拿焦点时仍为 true，`NSApp.isActive`、frontmostApplication
+  都不可判。用全局 NSEvent 监视器（Spotlight 同款，block2 RcBlock）：
+  它只收到**别的 app** 的鼠标/键盘事件，点启动器自己的事件走常规路径。
+  tick 里 `take_click_away()` 消费标志 + `is_visible` 判断，避免隐藏期间的陈旧点击误杀。
+- **dispatch_on_main 三个坑**：
+  1) `_dispatch_main_q` 是**队列对象本体**而非指针——必须 `addr_of!(_dispatch_main_q)` 传地址，
+     传读出的值会让 block 派到垃圾队列上，watcher 线程 EXC_BAD_INSTRUCTION 直接崩。
+  2) `Box<dyn FnOnce>` 转 `*mut c_void` 会丢 vtable——context 必须双层装箱。
+  3) `dispatch_async_f` 在 Apple 上链 `System`（libdispatch 在 libSystem 内）。
+- **插件窗口时序**：开窗请求从**事件回调**发起时，其 spawn 的 awaiter 不跑（这个构建的调度规律），
+  窗口永远不出现；改为 LauncherView 里 `pending_plugin_open` 队列，controller_tick 里统一
+  `plugin_window::open`（tick 里的 spawn 会跑）。窗口 awaiter 里 `activate_window()` + `cx.activate(true)`，
+  否则后台 app 的 Normal 窗口开在所有窗口后面。启动器**不能**在请求时立即隐藏
+  （app 失活→窗口垫底），改为 tick 检测「有 detached 窗口且面板失 key」才隐藏。
+- **自动化测试的 IME 陷阱**：osascript keystroke 在拼音输入法下会进候选态，
+  Enter 被输入法吞去上屏——表现为 Enter 时灵时不灵、文本乱码。自动化键注入一律用
+  剪贴板粘贴（pbcopy + ⌘V）绕过 IME；Enter 在无候选态时才可靠到达 on_key。
+- 全链路真机验收通过：热键→json→Enter→OpenWindow→延迟队列→tick 排水→awaiter→
+  插件窗口前台打开（编辑区+树形视图）→启动器自动让位；文件夹条目 Enter 正常打开 Finder。

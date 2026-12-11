@@ -67,6 +67,17 @@ impl Tray {
     }
 
     /// Non-blocking poll. Called from the controller loop, never blocks the UI.
+    /// The menu item ids, for polling the crate-global event channels from
+    /// a thread that cannot own the tray (it is not Send). Order:
+    /// (show, plugins, quit).
+    pub fn action_ids(&self) -> (MenuId, MenuId, MenuId) {
+        (
+            self.show_id.clone(),
+            self.plugins_id.clone(),
+            self.quit_id.clone(),
+        )
+    }
+
     pub fn poll(&self) -> Option<TrayAction> {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.show_id {

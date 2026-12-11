@@ -174,6 +174,17 @@ pub fn show(window: &Window) -> bool {
     show_raw(native_handle(window))
 }
 
+/// Whether the launcher panel is the application's key window. It resigns
+/// key to a plugin window the moment one opens (same app), which is the
+/// reliable "the launcher must now step aside" signal.
+pub fn is_panel_key(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe { msg_send![native, isKeyWindow] }
+}
+
 /// Whether the window is currently ordered in (visible on screen).
 pub fn is_visible(window: &Window) -> bool {
     let native = ns_window(window);
@@ -202,20 +213,128 @@ pub fn lower_below_input_method(window: &Window) -> bool {
     }
 }
 
-/// Whether the window is currently occluded (covered, minimised, or on another
-/// Space). `isVisible` stays true in all of those - AppKit keeps the window
-/// ordered in - so dismissal has to ask the occlusion state, which is what
-/// `observe_window_visibility` delivers and what this reads directly.
-pub fn is_occluded(window: &Window) -> bool {
-    let native = ns_window(window);
-    if native.is_null() {
-        return true;
-    }
+/// Whether the window is the key window *and* its application is frontmost.
+///
+/// This is the click-away signal: when the user clicks another app's window
+/// or the desktop, the panel resigns key and the app deactivates. It is what
+/// `observe_window_activation` used to deliver (through a task that never
+/// runs in this gpui build), read directly instead.
+///
+/// Deliberately NOT the occlusion state: a panel merely covered by another
+/// window is not a dismissal - at launch the panel can sit under a fullscreen
+/// app, and occlusion-based polling would hide it before the user ever saw
+/// it.
+/// Click-away dismissal: a global mouse monitor.
+///
+/// The panel is a non-activating NSPanel (that is what gpui's PopUp kind
+/// builds), so neither key-window state (per-app, and it never resigns while
+/// the app is background) nor the frontmost application (unchanged while the
+/// user works in the panel) can tell a click away from normal use. The
+/// mechanism Spotlight uses is the one that works: watch every mouse-down on
+/// the system, and dismiss on any press that is not ours.
+///
+/// Global monitors only see *other* applications' events - clicks on the
+/// launcher itself arrive as ordinary events and never reach the handler, so
+/// no hit-testing is needed.
+static CLICK_AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Install the system-wide mouse-down monitor. Call once, on the main
+/// thread; the monitor is intentionally leaked - it must live as long as the
+/// app.
+pub fn arm_global_click_monitor() -> bool {
+    use std::sync::atomic::Ordering;
+
+    let block: block2::RcBlock<dyn Fn(std::ptr::NonNull<objc2_app_kit::NSEvent>)> =
+        block2::RcBlock::new(|_event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
+            CLICK_AWAY.store(true, Ordering::Relaxed);
+        });
     unsafe {
-        // NSWindowOcclusionStateVisible is 2 (1 << 1); anything else means
-        // the window is not actually on screen.
-        let state: u64 = msg_send![native, occlusionState];
-        state & 2 == 0
+        use objc2_app_kit::NSEvent;
+        // Left and right mouse-downs: either is a deliberate press.
+        let mask = objc2_app_kit::NSEventMask::LeftMouseDown
+            | objc2_app_kit::NSEventMask::RightMouseDown
+            | objc2_app_kit::NSEventMask::OtherMouseDown
+            | objc2_app_kit::NSEventMask::KeyDown;
+        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &*block);
+        monitor.is_some() && {
+            std::mem::forget(block);
+            true
+        }
     }
 }
 
+/// Consume the "the user pressed the mouse outside the launcher" flag.
+pub fn take_click_away() -> bool {
+    CLICK_AWAY.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Run a closure on the main queue, asynchronously.
+///
+/// The controller thread (hotkey, tray, summon watching) may not touch
+/// AppKit: those calls belong to the main thread. This hands the closure to
+/// GCD's main queue. `Send + 'static` bounds are what GCD requires anyway.
+pub fn dispatch_on_main(f: impl FnOnce() + Send + 'static) {
+    // On Apple targets libdispatch lives inside libSystem; the main queue
+    // is the exported `_dispatch_main_q` object (dispatch_get_main_queue is
+    // a header inline, not a symbol - this is how the dispatch2 crate does
+    // it too).
+    // `_dispatch_main_q` is the queue *object itself*, not a pointer to
+    // one: the queue argument is its address. (Reading the static's value
+    // hands GCD the object's first field as a queue, which dispatches the
+    // block onto garbage and crashes.)
+    #[cfg(target_vendor = "apple")]
+    unsafe extern "C" {
+        static _dispatch_main_q: std::ffi::c_void;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    unsafe extern "C" {
+        fn dispatch_get_main_queue() -> *const std::ffi::c_void;
+    }
+    unsafe extern "C" {
+        fn dispatch_async_f(
+            queue: *const std::ffi::c_void,
+            context: *mut std::ffi::c_void,
+            work: unsafe extern "C" fn(*mut std::ffi::c_void),
+        );
+    }
+    extern "C" fn trampoline(ctx: *mut std::ffi::c_void) {
+        // The context points at a Box<Box<dyn FnOnce>>: the outer box is
+        // thin (so it survives the `c_void` round-trip), the inner fat box
+        // keeps the vtable in memory. Rebuilding the outer box drops the
+        // inner one, which runs the closure.
+        let inner = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce() + Send>) };
+        inner();
+    }
+    let raw =
+        Box::into_raw(Box::new(Box::new(f) as Box<dyn FnOnce() + Send>)) as *mut std::ffi::c_void;
+    #[cfg(target_vendor = "apple")]
+    let queue: *const std::ffi::c_void = std::ptr::addr_of!(_dispatch_main_q);
+    #[cfg(not(target_vendor = "apple"))]
+    let queue = unsafe { dispatch_get_main_queue() };
+    unsafe {
+        dispatch_async_f(queue, raw, trampoline);
+    }
+}
+
+/// Show the window and bring the application to the front - the summon path
+/// for when the controller tick is not running (the launcher is hidden and
+/// its frame source stopped). Call on the main thread only.
+pub fn show_activated_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![native.0 as *mut AnyObject, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+    }
+    true
+}
+
+/// Terminate the app from outside the UI thread. Runs on the main queue.
+pub fn terminate_app() {
+    dispatch_on_main(|| unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, terminate: std::ptr::null_mut::<AnyObject>()];
+    });
+}
