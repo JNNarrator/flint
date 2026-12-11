@@ -18,8 +18,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false, optional = true }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", optional = true }
+# `font-kit` must stay on: without it gpui_macos compiles the text pipeline
+# out and silently renders no text at all (icons and backgrounds still draw).
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", default-features = false, features = ["font-kit"], optional = true }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", features = ["font-kit"], optional = true }
 global-hotkey = { workspace = true, optional = true }
 tray-icon = { version = "0.24", optional = true }
 # Needed by both native-window modules: macOS reads the NSView, Windows reads
