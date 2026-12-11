@@ -80,11 +80,6 @@ pub struct PluginWindowView {
     caret_display: f32,
     /// Whether a mouse drag is selecting text in the editor.
     dragging: bool,
-    /// The measured advance width of one monospace character (Menlo 13px),
-    /// resolved from the text system at render time. Zed maps clicks through
-    /// the text layout's measured bounds; without this the 7.8px constant was
-    /// a guess that drifted from the real font metrics.
-    char_width: f32,
     /// The editor column's left edge in window coordinates, measured by the
     /// canvas at the top of the editor each frame. Mouse events arrive in
     /// window coordinates; without the true origin every column computation
@@ -195,7 +190,6 @@ impl PluginWindowView {
             selection_anchor: None,
             caret_display: 0.0,
             dragging: false,
-            char_width: 7.8,
             editor_origin_x: 0.0,
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tree_expanded: HashSet::new(),
@@ -632,9 +626,9 @@ impl PluginWindowView {
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(
-                        move |view: &mut Self, event: &gpui::MouseDownEvent, _w, cx| {
+                        move |view: &mut Self, event: &gpui::MouseDownEvent, window, cx| {
                             let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = ((x / view.char_width).round() as f32).max(0.0) as usize;
+                            let column = click_column(window, &line_text, x);
                             view.select_all = false;
                             view.caret = offset + column.min(line_text.chars().count());
                             view.selection_anchor = Some(view.caret);
@@ -647,10 +641,10 @@ impl PluginWindowView {
                     ),
                 )
                 .on_mouse_move(cx.listener(
-                    move |view: &mut Self, event: &gpui::MouseMoveEvent, _w, cx| {
+                    move |view: &mut Self, event: &gpui::MouseMoveEvent, window, cx| {
                         if view.dragging {
                             let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = ((x / view.char_width).round() as f32).max(0.0) as usize;
+                            let column = click_column(window, &line_text2, x);
                             view.caret = offset + column.min(line_text2.chars().count());
                             view.caret_display = view.caret as f32;
                             cx.notify();
@@ -876,6 +870,31 @@ fn caret_line_start(input: &str, offset: usize) -> usize {
     input[..byte].rfind('\n').map_or(0, |j| j + 1)
 }
 
+/// Map a click's x offset from the line's left edge to a column, the way
+/// Zed's editor does it: layout the line with the real text system and take
+/// the closest character boundary. Dividing by an average character width
+/// drifts as soon as the line is not pure ASCII monospace - a CJK glyph in a
+/// JSON string is double-width, a digit is not - while the layout's glyph
+/// positions are exactly where the text is drawn.
+fn click_column(window: &mut gpui::Window, line: &str, x: f32) -> usize {
+    let run = gpui::TextRun {
+        len: line.len(),
+        font: gpui::font("Menlo"),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window
+        .text_system()
+        .layout_line(line, px(13.0), &[run], None);
+    let boundary = layout.closest_index_for_x(px(x));
+    // The layout speaks UTF-8 byte indices; the caret counts characters.
+    line.char_indices()
+        .take_while(|(i, _)| *i < boundary)
+        .count()
+}
+
 /// Is this keystroke a copy/paste modifier (⌘ on macOS, Ctrl elsewhere)?
 fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
     #[cfg(target_os = "macos")]
@@ -1032,14 +1051,6 @@ impl Drop for PluginWindowView {
 
 impl Render for PluginWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Measure the monospace advance width from the text system: Zed's hit-test
-        // uses the font's real metrics, not a hardcoded constant.
-        let font = gpui::font("Menlo");
-        let font_id = window.text_system().resolve_font(&font);
-        if let Ok(width) = window.text_system().em_width(font_id, px(13.0)) {
-            self.char_width = width / px(1.0);
-        }
-
         // While dragging the splitter, capture mouse moves at the window level:
         // the strip is 12px, and a fast drag leaves it - the window listener
         // keeps the ratio following the cursor anywhere on screen. Registered

@@ -104,3 +104,12 @@
   存进 view（entity.update），点击时 `event.position.x - 列原点` 换算列号。
   别用猜的常量（6+depth*14 那种），偏移量随窗口/分栏/内边距漂移。
   点击/拖选时光标直接落位（`caret_display = caret`），不要滑行动画——滑行只留给方向键。
+
+- **编辑器点击移植 Zed 的 hit-test（2026-12-11 晚）**：Zed 编辑器点击定位用的是
+  `text_system().layout_line()` 拿到真实字形布局，再 `closest_index_for_x(x)`
+  取最近字符边界——不是「平均字宽 × 列号」。平均字宽在 Menlo 等宽 ASCII 下勉强对，
+  一遇中文（双宽 fallback）立刻漂移。Flint 已照搬：`click_column()` 在点击时
+  layout 该行、取最近边界、把 UTF-8 字节索引换算成字符数（布局说的是字节，光标数的是字符）。
+  真机 A/B 验证：点击中文行 x=340 → 光标落在「器|引号」边界（341px）；左移 20px 点击
+  → 光标落在「动|器」边界，恰好一个中文字宽。编辑器鼠标事件在 `cx.listener`
+  的第三个参数就是 `&mut Window`，handler 里直接 `window.text_system()` 可用。
