@@ -175,7 +175,9 @@ struct DetachedWindow {
     title: String,
     /// Flipped off by the window itself when it goes away.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: gpui::AnyWindowHandle,
+    /// Filled in once the async open task finishes. Never dereferenced
+    /// before that, so a placeholder is safe.
+    handle: Option<gpui::AnyWindowHandle>,
 }
 
 /// One entry in the window strip.
@@ -2075,8 +2077,9 @@ impl LauncherView {
         };
         // Focusing a window is a window operation, not a page one: the launcher
         // does not own its content.
-        let handle = window.handle;
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        if let Some(handle) = window.handle {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
         true
     }
 
@@ -2123,7 +2126,7 @@ impl LauncherView {
             self.next_detached_id += 1;
             let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let title = request.title.clone();
-            let opened = crate::plugin_window::open(
+            crate::plugin_window::open(
                 cx,
                 self.engine.clone(),
                 crate::plugin_window::WindowSpec {
@@ -2138,21 +2141,15 @@ impl LauncherView {
                     alive: alive.clone(),
                 },
             );
-            match opened {
-                Ok(handle) => {
-                    // Listed in the same strip as pages: to the user it is one
-                    // more thing they opened.
-                    self.detached.push(DetachedWindow {
-                        title,
-                        alive,
-                        handle,
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(target: "flint", %error, "could not open a plugin window");
-                    self.notify("插件窗口打不开，看日志");
-                }
-            }
+            // Fire-and-forget: `open` consumes the async open task itself.
+            // Listed in the same strip as pages: to the user it is one
+            // more thing they opened. The handle, when it lands, is never
+            // dereferenced before that, so a placeholder is safe.
+            self.detached.push(DetachedWindow {
+                title,
+                alive,
+                handle: None,
+            });
             return;
         }
 
