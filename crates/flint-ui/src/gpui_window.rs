@@ -3110,6 +3110,11 @@ pub fn run(
                 .start(flint_platform::index_path())
         };
 
+        // Shared flag: the window visibility observer sets it, the controller
+        // loop checks it.
+        let hide_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let hide_requested_for_window = hide_requested.clone();
         let open_task = cx
             .open_window(
                 WindowOptions {
@@ -3144,42 +3149,20 @@ pub fn run(
                             LauncherView::new(index, keymap.clone(), watcher, initial, cx)
                         });
 
-                        // Hide when the window loses focus: click anywhere else and
-                        // the launcher is gone. Registered here rather than in
-                        // `new` because the observer needs the window handle.
-                        view.update(cx, |_view, cx| {
-                            cx.observe_window_activation(window, |view, window, _cx| {
-                                if window.is_window_active() {
-                                    view.has_been_active = true;
-                                    return;
+                        // Hide when the window loses visibility: click anywhere else
+                        // and the launcher is gone. observe_window_visibility replaces
+                        // the old observe_window_activation. The callback updates
+                        // the view through the entity handle.
+                        {
+                            let view = view.clone();
+                            let hide_requested_clone = hide_requested_for_window.clone();
+                            window.observe_window_visibility(move |visibility, _window, _cx| {
+                                if visibility == gpui::WindowVisibility::Hidden {
+                                    hide_requested_clone.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                if !view.has_been_active {
-                                    return;
-                                }
-                                // Give activation a moment to settle before treating
-                                // a blur as a real dismissal.
-                                let settled = view
-                                    .suppress_hide_until
-                                    .is_none_or(|until| std::time::Instant::now() >= until);
-                                if !settled {
-                                    return;
-                                }
-                                // Losing focus is a temporary leave, not a
-                                // discard: open pages, their input and the
-                                // query all survive. Only ⌘W throws anything
-                                // away.
-                                //
-                                // Persist before hiding: leaving is the most
-                                // likely moment for the process to end, and the
-                                // page state is what the user would miss.
-                                view.save_pages();
-                                // Defer the hide: it fires delegate callbacks
-                                // that re-enter the app state, and we are
-                                // inside an observer right now.
-                                view.pending_hide = true;
-                            })
-                            .detach();
-                        });
+                            });
+                        }
+
                         // The launcher must be typeable the instant it appears: no
                         // "click the box first" step. This is the single most common
                         // way launchers feel slow.
@@ -3208,6 +3191,7 @@ pub fn run(
         cx.activate(true);
         cx.spawn(async move |cx: &mut gpui::AsyncApp| {
             let window_handle = open_task.await.expect("failed to open launcher window");
+
 
         // "Show me" requests from a second launch arrive on this channel.
         let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
@@ -3253,6 +3237,7 @@ pub fn run(
         // doing that while a borrow is held logs "RefCell already borrowed".
         {
             let native = native_slot.get();
+            let hide_requested_for_loop = hide_requested.clone();
             cx.spawn(async move |cx: &mut gpui::AsyncApp| {
                 // The caret blinks on its own clock: 16 ms polls, toggled every
                 // ~500 ms (31 ticks). Driving it from the existing loop avoids a
@@ -3260,6 +3245,21 @@ pub fn run(
                 let mut ticks: u64 = 0;
 
                 loop {
+                    // Check if the window was hidden (click away).
+                    if hide_requested_for_loop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = window_handle.update(cx, |view, _window, _cx| {
+                            if view.has_been_active {
+                                if !view.suppress_hide_until
+                                    .is_some_and(|until| std::time::Instant::now() < until)
+                                {
+                                    view.save_pages();
+                                    view.pending_hide = true;
+                                }
+                            }
+                            view.has_been_active = true;
+                        });
+                        hide_requested_for_loop.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // 16 ms: the poll interval is pure added latency.
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(16))
