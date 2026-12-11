@@ -525,7 +525,7 @@ impl PluginWindowView {
                         .px(px(crate::gpui_window::INPUT_PADDING_X))
                         .text_size(px(11.0))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from(self.input_label.clone())),
+                        .child(self.input_label.clone().to_string()),
                 )
                 .child(
                     div()
@@ -544,7 +544,7 @@ impl PluginWindowView {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(color(theme.hint_text))
-                                .child(SharedString::from("输入 JSON…")),
+                                .child("输入 JSON…".to_string()),
                         ),
                 );
         }
@@ -559,7 +559,7 @@ impl PluginWindowView {
                     .h(px(20.0))
                     .text_size(px(11.5))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from((i + 1).to_string())),
+                    .child((i + 1).to_string().to_string()),
             );
         }
 
@@ -633,7 +633,7 @@ impl PluginWindowView {
                 );
             row = row.child(
                 json_highlighted(line, line_caret, is_current && !self.select_all, theme)
-                    .font_family(SharedString::from("Menlo")),
+                    .font_family("Menlo".to_string()),
             );
             body = body.child(row);
             offset += line.chars().count() + 1;
@@ -650,7 +650,7 @@ impl PluginWindowView {
                     .px(px(crate::gpui_window::INPUT_PADDING_X))
                     .text_size(px(11.0))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from(self.input_label.clone())),
+                    .child(self.input_label.clone().to_string()),
             )
             .child(
                 div()
@@ -704,13 +704,13 @@ fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::D
                     div()
                         .text_size(px(12.0))
                         .text_color(color(theme.item_text))
-                        .child(SharedString::from("树形视图")),
+                        .child("树形视图".to_string()),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from(format!("{count} 节点"))),
+                        .child(format!("{count} 节点").to_string()),
                 )
                 .child(tool_button("展开全部", theme, cx, Box::new(|v: &mut PluginWindowView, _cx| {
                     v.expand_all()
@@ -723,7 +723,7 @@ fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::D
                         div()
                             .text_size(px(11.0))
                             .text_color(color(theme.accent))
-                            .child(SharedString::from(format!("已复制：{just_copied}"))),
+                            .child(format!("已复制：{just_copied}").to_string()),
                     )
                 }),
         );
@@ -738,7 +738,7 @@ fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::D
                     div()
                         .text_size(px(12.0))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from("输入 JSON 后在这里展示树形结构")),
+                        .child("输入 JSON 后在这里展示树形结构".to_string()),
                 ),
         );
     }
@@ -941,15 +941,15 @@ fn json_highlighted(
             let before: String = chars.iter().take(caret - col).collect();
             let after: String = chars.iter().skip(caret - col).collect();
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(before)),
+                div().text_color(color(*seg_color)).child(before.to_string()),
             );
             row = row.child(caret_bar(theme));
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(after)),
+                div().text_color(color(*seg_color)).child(after.to_string()),
             );
         } else {
             row = row.child(
-                div().text_color(color(*seg_color)).child(SharedString::from(text.clone())),
+                div().text_color(color(*seg_color)).child(text.clone().to_string()),
             );
         }
         col += text.chars().count();
@@ -1043,13 +1043,13 @@ impl Render for PluginWindowView {
                         div()
                             .text_size(px(13.0))
                             .text_color(color(theme.item_text))
-                            .child(SharedString::from(self.title.clone())),
+                            .child(self.title.clone().to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(color(theme.hint_text))
-                            .child(SharedString::from("独立窗口")),
+                            .child("独立窗口".to_string()),
                     ),
             )
             .child(
@@ -1071,7 +1071,7 @@ impl Render for PluginWindowView {
                             .hover(|style| style.bg(color(theme.item_selected_bg)))
                             .text_size(px(12.0))
                             .text_color(color(theme.hint_text))
-                            .child(SharedString::from("–"))
+                            .child("–".to_string())
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|_view: &mut Self, _event, window, _cx| {
@@ -1090,7 +1090,7 @@ impl Render for PluginWindowView {
                             .hover(|style| style.bg(color(theme.item_selected_bg)))
                             .text_size(px(12.0))
                             .text_color(color(theme.hint_text))
-                            .child(SharedString::from("✕"))
+                            .child("✕".to_string())
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(|_view: &mut Self, _event, window, _cx| {
@@ -1182,7 +1182,7 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                 .text_size(px(11.0))
                 .text_color(color(badge_color))
                 .bg(color(theme.item_selected_bg))
-                .child(SharedString::from(badge)),
+                .child(badge.to_string()),
         )
         .child(
             div()
@@ -1201,7 +1201,7 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                         .text_size(px(12.0))
                         .text_color(color(theme.panel))
                         .bg(color(theme.accent))
-                        .child(SharedString::from("执行 ⌘↩"))
+                        .child("执行 ⌘↩".to_string())
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|view: &mut PluginWindowView, _e, _w, cx| {
@@ -1238,7 +1238,7 @@ fn tool_button(
                 style
             }
         })
-        .child(SharedString::from(label.to_string()))
+        .child(label.to_string().to_string())
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |view: &mut PluginWindowView, _e, _w, cx| {
@@ -1275,7 +1275,7 @@ fn tree_node_row(
             || node.value.to_ascii_lowercase().contains(query)
             || descendant_matches;
     if !visible {
-        return div().child(SharedString::from(""));
+        return div().child("".to_string());
     }
 
     // While searching, a matching path is open so the match is visible rather
@@ -1334,7 +1334,7 @@ fn tree_node_row(
                 .rounded(px(3.0))
                 .text_size(px(10.0))
                 .text_color(color(theme.hint_text))
-                .child(SharedString::from(if is_open { "\u{25BE}" } else { "\u{25B8}" }))
+                .child(if is_open { "\u{25BE}" } else { "\u{25B8}" }.to_string())
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
@@ -1357,13 +1357,13 @@ fn tree_node_row(
         div()
             .text_size(px(12.5))
             .text_color(color(theme.json_key))
-            .child(SharedString::from(node.key.clone())),
+            .child(node.key.clone().to_string()),
     );
     row = row.child(
         div()
             .text_size(px(12.5))
             .text_color(color(theme.json_punct))
-            .child(SharedString::from(":")),
+            .child(":".to_string()),
     );
     if !node.value.is_empty() {
         let value_color = if node.value.starts_with('"') {
@@ -1382,7 +1382,7 @@ fn tree_node_row(
             div()
                 .text_size(px(11.5))
                 .text_color(color(value_color))
-                .child(SharedString::from(node.value.clone())),
+                .child(node.value.clone().to_string()),
         );
     }
     // Clicking a node copies it - its key for a container, its key=value for a

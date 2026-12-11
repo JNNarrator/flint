@@ -714,15 +714,14 @@ impl Render for LauncherView {
                     } else {
                         theme.input_text
                     }))
-                    .child(SharedString::from(
+                    .child(
                         if self.state.active_body() == &crate::page::PageBody::Settings {
                             "设置".to_string()
                         } else if empty {
                             "搜索应用与文件…".to_string()
                         } else {
                             search.clone()
-                        },
-                    ));
+                        }.to_string());
 
                 // The text hugs its content so the caret can sit immediately
                 // beside it; the outer row still takes the remaining width.
@@ -741,11 +740,11 @@ impl Render for LauncherView {
                 div()
                     .text_size(px(10.5))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from(if self.state.took_us == 0 {
+                    .child(if self.state.took_us == 0 {
                         String::new()
                     } else {
                         format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
-                    })),
+                    }.to_string()),
             );
 
         let body = self.list_body_height();
@@ -764,11 +763,11 @@ impl Render for LauncherView {
                 div()
                     .text_size(px(13.0))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from(if self.state.input.is_empty() {
+                    .child(if self.state.input.is_empty() {
                         "输入以开始搜索".to_string()
                     } else {
                         "没有匹配项".to_string()
-                    })),
+                    }.to_string()),
             );
         } else {
             // Section headers only when the list genuinely mixes sources.
@@ -843,9 +842,7 @@ impl Render for LauncherView {
                         .px(px(INPUT_PADDING_X))
                         .text_size(px(12.0))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from(
-                            "还没有安装插件：放进插件目录即可，无需重启",
-                        )),
+                        .child("还没有安装插件：放进插件目录即可，无需重启".to_string()),
                 );
             }
             let permanent: Vec<(String, Vec<flint_protocol::Capability>)> = self
@@ -927,14 +924,14 @@ impl Render for LauncherView {
                 div()
                     .text_size(px(15.0))
                     .text_color(color(theme.item_text))
-                    .child(SharedString::from(headline)),
+                    .child(headline.to_string()),
             );
             for line in details.iter().take(shown) {
                 body = body.child(
                     div()
                         .text_size(px(11.0))
                         .text_color(color(theme.item_subtitle))
-                        .child(SharedString::from(line.clone())),
+                        .child(line.clone().to_string()),
                 );
             }
             // What the permission itself means, not just what this call does.
@@ -943,17 +940,17 @@ impl Render for LauncherView {
                     .mt(px(4.0))
                     .text_size(px(11.0))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from(consequence)),
+                    .child(consequence.to_string()),
             );
             if details.len() > shown {
                 body = body.child(
                     div()
                         .text_size(px(11.0))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from(format!(
+                        .child(format!(
                             "还有 {} 项",
                             details.len() - shown
-                        ))),
+                        ).to_string()),
                 );
             }
 
@@ -995,13 +992,13 @@ impl Render for LauncherView {
                             div()
                                 .text_size(px(17.0))
                                 .text_color(color(theme.accent))
-                                .child(SharedString::from("插件请求权限")),
+                                .child("插件请求权限".to_string()),
                         )
                         .child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(color(theme.hint_text))
-                                .child(SharedString::from(plugin)),
+                                .child(plugin.to_string()),
                         ),
                 )
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
@@ -1016,13 +1013,13 @@ impl Render for LauncherView {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(color(theme.accent))
-                                .child(SharedString::from(capability)),
+                                .child(capability.to_string()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(color(theme.hint_text))
-                                .child(SharedString::from(risk)),
+                                .child(risk.to_string()),
                         ),
                 )
                 .child(body)
@@ -1074,7 +1071,7 @@ impl Render for LauncherView {
                                         },
                                     ),
                                 )
-                                .child(SharedString::from(label)),
+                                .child(label.to_string()),
                         );
                     }
                     choices
@@ -1125,17 +1122,17 @@ impl Render for LauncherView {
                                 } else {
                                     theme.item_text
                                 }))
-                                .child(SharedString::from(title.clone())),
+                                .child(title.clone().to_string()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(color(theme.hint_text))
-                                .child(SharedString::from(if *plugin {
+                                .child(if *plugin {
                                     "插件窗口"
                                 } else {
                                     "宿主"
-                                })),
+                                }.to_string()),
                         ),
                 );
             }
@@ -1172,7 +1169,7 @@ impl Render for LauncherView {
                             div()
                                 .text_size(px(17.0))
                                 .text_color(color(theme.input_text))
-                                .child(SharedString::from("切换窗口")),
+                                .child("切换窗口".to_string()),
                         ),
                 )
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
@@ -1325,9 +1322,9 @@ impl Render for LauncherView {
                 .child(
                     div()
                         .text_color(color(theme.accent))
-                        .child(SharedString::from(scope.display.to_string())),
+                        .child(scope.display.to_string().to_string()),
                 )
-                .child(SharedString::from(format!("› {} · Esc 退出", scope.text)))
+                .child(format!("› {} · Esc 退出", scope.text).to_string())
         });
 
         let mut list_column = div()
@@ -1470,7 +1467,7 @@ fn page_strip(
                                 // clickable instead.
                                 theme.item_subtitle
                             }))
-                            .child(SharedString::from(title)),
+                            .child(title.to_string()),
                     ),
             );
         if active {
@@ -1511,13 +1508,13 @@ fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
         .px(px(INPUT_PADDING_X))
         .text_size(px(10.5))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(format!(
+        .child(format!(
             "{} 允许一次 · ⌘{} 始终允许 · {} 拒绝",
             hint(flint_config::Action::Open, "⏎"),
             hint(flint_config::Action::Open, "⏎"),
             hint(flint_config::Action::Dismiss, "Esc"),
-        )))
-        .child(SharedString::from("Flint"))
+        ).to_string())
+        .child("Flint".to_string())
 }
 
 /// One plugin: name and state on top, permissions underneath.
@@ -1606,16 +1603,16 @@ fn plugin_row(
                                 } else {
                                     theme.item_text
                                 }))
-                                .child(SharedString::from(format!(
+                                .child(format!(
                                     "{}  {}",
                                     info.name, info.version
-                                ))),
+                                ).to_string()),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(color(state.1))
-                                .child(SharedString::from(state.0)),
+                                .child(state.0.to_string()),
                         ),
                 )
                 .child(
@@ -1632,7 +1629,7 @@ fn plugin_row(
                         .text_size(px(11.0))
                         .text_color(color(theme.accent))
                         .hover(move |style| style.bg(color(theme.item_selected_bg)))
-                        .child(SharedString::from("移除"))
+                        .child("移除".to_string())
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |view: &mut LauncherView, _event, window, cx| {
@@ -1647,7 +1644,7 @@ fn plugin_row(
             div()
                 .text_size(px(10.5))
                 .text_color(color(theme.item_subtitle))
-                .child(SharedString::from(permissions)),
+                .child(permissions.to_string()),
         )
 }
 
@@ -1660,7 +1657,7 @@ fn notice_row(message: &str, theme: Theme) -> impl IntoElement {
         .px(px(INPUT_PADDING_X))
         .text_size(px(11.5))
         .text_color(color(theme.accent))
-        .child(SharedString::from(message.to_string()))
+        .child(message.to_string().to_string())
 }
 
 /// ambiguous, and losing the query on the way back.
@@ -1688,14 +1685,14 @@ pub(crate) fn page_input_row(
             div()
                 .text_size(px(15.0))
                 .text_color(color(theme.input_placeholder))
-                .child(SharedString::from("输入内容…")),
+                .child("输入内容…".to_string()),
         );
     } else {
         line = line.child(
             div()
                 .text_size(px(15.0))
                 .text_color(color(theme.input_text))
-                .child(SharedString::from(text.to_string())),
+                .child(text.to_string().to_string()),
         );
         line = line.child(caret);
     }
@@ -1711,11 +1708,11 @@ pub(crate) fn page_input_row(
             div()
                 .text_size(px(10.5))
                 .text_color(color(theme.hint_text))
-                .child(SharedString::from(if label.is_empty() {
+                .child(if label.is_empty() {
                     "输入".to_string()
                 } else {
                     label.to_string()
-                })),
+                }.to_string()),
         )
         .child(line)
 }
@@ -1740,9 +1737,9 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
             let mut block = div()
                 .text_size(px(12.5))
                 .text_color(color(theme.item_text))
-                .child(SharedString::from(content.clone()));
+                .child(content.clone().to_string());
             if *mono {
-                block = block.font_family(SharedString::from("Menlo"));
+                block = block.font_family("Menlo".to_string());
             }
             pane = pane.child(block);
         }
@@ -1770,7 +1767,7 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                     div()
                         .text_size(px(12.5))
                         .text_color(color(theme.item_text))
-                        .child(SharedString::from(message.clone())),
+                        .child(message.clone().to_string()),
                 );
         }
         Some(flint_protocol::View::List { items }) => {
@@ -1784,15 +1781,13 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                             div()
                                 .text_size(px(13.0))
                                 .text_color(color(theme.item_text))
-                                .child(SharedString::from(item.title.clone())),
+                                .child(item.title.clone().to_string()),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(color(theme.item_subtitle))
-                                .child(SharedString::from(
-                                    item.subtitle.clone().unwrap_or_default(),
-                                )),
+                                .child(item.subtitle.clone().unwrap_or_default().to_string()),
                         ),
                 );
             }
@@ -1808,7 +1803,7 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                 div()
                     .text_size(px(12.0))
                     .text_color(color(theme.hint_text))
-                    .child(SharedString::from("等待插件…")),
+                    .child("等待插件…".to_string()),
             );
         }
     }
@@ -1822,13 +1817,13 @@ fn tree_outline(node: &flint_protocol::TreeNode, theme: Theme, depth: usize) -> 
         .text_size(px(12.5))
         .text_color(color(theme.item_text))
         .pl(px(depth as f32 * 14.0))
-        .child(SharedString::from(node.key.clone()));
+        .child(node.key.clone().to_string());
     if !node.value.is_empty() {
         block = block.child(
             div()
                 .text_size(px(11.0))
                 .text_color(color(theme.item_subtitle))
-                .child(SharedString::from(node.value.clone())),
+                .child(node.value.clone().to_string()),
         );
     }
     let mut block = block;
@@ -1884,7 +1879,7 @@ fn settings_row(
                         } else {
                             theme.item_text
                         }))
-                        .child(SharedString::from(label.to_string())),
+                        .child(label.to_string().to_string()),
                 ),
         )
         .child(
@@ -1895,7 +1890,7 @@ fn settings_row(
                 } else {
                     theme.item_subtitle
                 }))
-                .child(SharedString::from(value.to_string())),
+                .child(value.to_string().to_string()),
         )
 }
 
@@ -1909,7 +1904,7 @@ fn section_header(label: String, theme: Theme) -> impl IntoElement {
         .px(px(18.0))
         .text_size(px(10.5))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(label))
+        .child(label.to_string())
 }
 
 /// The second-level pane: a plugin's `Detail` rendered as data.
@@ -1935,14 +1930,14 @@ fn detail_pane(
                     div()
                         .text_size(px(10.5))
                         .text_color(color(theme.hint_text))
-                        .child(SharedString::from(field.label.clone())),
+                        .child(field.label.clone().to_string()),
                 )
                 .child(
                     div()
                         .text_size(px(12.5))
                         .text_color(color(theme.item_text))
                         .text_ellipsis()
-                        .child(SharedString::from(field.value.clone())),
+                        .child(field.value.clone().to_string()),
                 ),
         );
     }
@@ -1986,7 +1981,7 @@ fn detail_pane(
                                 .text_size(px(15.0))
                                 .text_color(color(theme.item_selected_text))
                                 .text_ellipsis()
-                                .child(SharedString::from(detail.title.clone())),
+                                .child(detail.title.clone().to_string()),
                         )
                         .when_some(detail.subtitle.clone(), |el, subtitle| {
                             el.child(
@@ -1994,7 +1989,7 @@ fn detail_pane(
                                     .text_size(px(11.0))
                                     .text_color(color(theme.item_subtitle))
                                     .text_ellipsis()
-                                    .child(SharedString::from(subtitle)),
+                                    .child(subtitle.to_string()),
                             )
                         }),
                 ),
@@ -2978,13 +2973,13 @@ fn footer(
         .px(px(18.0))
         .text_size(px(11.0))
         .text_color(color(theme.hint_text))
-        .child(SharedString::from(text))
+        .child(text.to_string())
         // Stamped from the crate version so a release never ships a footer
         // that disagrees with `flint --version`.
-        .child(SharedString::from(concat!(
+        .child(concat!(
             "Flint ",
             env!("CARGO_PKG_VERSION")
-        )))
+        ).to_string())
 }
 
 pub(crate) fn color(packed: u32) -> gpui::Rgba {
