@@ -40,3 +40,25 @@
 - API 漂移未知（git rev 比 0.2.2 新非常多，变更面试了才知道）
 - feature 漂移（runtime_shaders 可能不存在）
 - 回归面大（整个 UI 都要重验）
+
+## 进展（2026-12-11）
+
+- 阶段 0-4 全部完成：编译修复、SharedString→String（71 处）、observe_window_visibility、
+  Application::with_platform、open_window async、编辑器每行自处理点击 + 字体度量，
+  应用以 flint 1.3.4 跑起来。
+- **关键坑：font-kit feature**。gpui 以 `default-features = false` 引入时，
+  `font-kit` 不在默认集里，而 gpui 自己的 manifest 只在 `[dev-dependencies]` 里启用它——
+  正常构建没人启用，gpui_macos 就**静默禁用整条文字管线**：
+  图标和背景照常绘制，文字一个字都不显示（gpui_macos::platform 只在 WARN 日志里说了一句）。
+  排查方法：给最小复现程序加 env_logger，日志里那句
+  "gpui_macos was compiled without the `font-kit` feature, so no text will be rendered"
+  就是答案。修法：flint-ui 的 gpui/gpui_platform 依赖都加 `features = ["font-kit"]`。
+  **任何"升级后文字消失"的问题，先查这个。**
+- 验证方法沉淀：`.temp/` 下放最小 gpui 探针 crate（与主仓同 rev），
+  文字/图片/背景各渲染一行，加 env_logger 跑，截图对比——
+  能在几分钟内区分"我们的代码问题"和"gpui 环境问题"。
+- 遗留：编辑器点击定位待真机验证；全 UI 回归未做；
+  `instance::tests::second_acquire_fails_while_the_first_holds_the_lock`
+  在全量并行跑时偶发失败（单跑必过，与 font-kit 改动无关，时序 flaky）。
+
+> AI生成
