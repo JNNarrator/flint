@@ -41,6 +41,10 @@ pub struct WindowSpec {
     pub size_hint: Option<(u32, u32)>,
     /// Palette to draw with, resolved by the caller from the user's preference.
     pub appearance: crate::theme::Appearance,
+    /// Font size for the editor pane.
+    pub editor_font_size: u32,
+    /// Font size for the tree pane.
+    pub tree_font_size: u32,
     /// Set to false when the window goes away.
     ///
     /// The launcher keeps a handle to every detached window so the strip can
@@ -53,6 +57,10 @@ pub struct PluginWindowView {
     /// Which palette to draw with. A detached window is still Flint's window:
     /// an OS title bar would be the one piece of chrome we do not control.
     appearance: crate::theme::Appearance,
+    /// Font size for the editor pane, from the user's settings.
+    editor_font_size: u32,
+    /// Font size for the tree pane, from the user's settings.
+    tree_font_size: u32,
     engine: Arc<Engine>,
     source: String,
     window: u64,
@@ -120,6 +128,8 @@ impl PluginWindowView {
             view,
             size_hint: _,
             appearance,
+            editor_font_size,
+            tree_font_size,
             alive,
         } = spec;
         let _ = appearance;
@@ -173,6 +183,8 @@ impl PluginWindowView {
         let loaded_snapshot = loaded.clone();
         let view = Self {
             appearance,
+            editor_font_size,
+            tree_font_size,
             engine,
             source,
             window,
@@ -549,13 +561,13 @@ impl PluginWindowView {
                                 // h_full resolves against it, and an auto-height
                                 // row leaves it 0 - the bar vanished in the
                                 // empty editor.
-                                .h(px(20.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .text_color(color(theme.hint_text))
-                                        .child("输入 JSON…".to_string()),
-                                )
+                                .h(px(editor_row_height(self.editor_font_size)))
+                        .child(
+                            div()
+                                .text_size(px(self.editor_font_size as f32))
+                                .text_color(color(theme.hint_text))
+                                .child("输入 JSON…".to_string()),
+                        )
                                 // Last child, so the caret paints OVER the
                                 // placeholder glyph it sits at - the first
                                 // column is exactly where that glyph begins,
@@ -571,6 +583,10 @@ impl PluginWindowView {
         }
 
         let lines: Vec<String> = self.editor.text().split('\n').map(String::from).collect();
+        // Row height follows the font: the caret bar, the selection highlight
+        // and the click hit area all scale with the setting instead of the
+        // text outgrowing its 20px rows at large sizes.
+        let row_h = editor_row_height(self.editor_font_size);
 
         // The gutter: one number per line, right-aligned against the text
         // column - left-hanging digits read as their own column of content,
@@ -579,11 +595,11 @@ impl PluginWindowView {
         for (i, _line) in lines.iter().enumerate() {
             gutter = gutter.child(
                 div()
-                    .h(px(20.0))
+                    .h(px(row_h))
                     .w_full()
                     .text_right()
                     .pr(px(6.0))
-                    .text_size(px(11.5))
+                    .text_size(px(self.editor_font_size as f32 - 1.5))
                     .text_color(color(theme.hint_text))
                     .child(SharedString::from((i + 1).to_string())),
             );
@@ -609,7 +625,16 @@ impl PluginWindowView {
             },
         )
         .h(px(0.0));
-        let mut body = div().flex().flex_col().flex_1().child(measure);
+        // min-h 0 + overflow hidden: a long document must not grow this column
+        // past the pane, or the click-through filler below the text ends up
+        // outside the window and the visible black area stops responding.
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(measure);
         let mut offset = 0usize;
         let text = self.editor.text().to_string();
         let sel = self.editor.selection_range();
@@ -637,15 +662,20 @@ impl PluginWindowView {
             let mut row = div()
                 .flex()
                 .items_center()
-                .text_size(px(13.0))
-                .h(px(20.0))
+                .text_size(px(self.editor_font_size as f32))
+                .h(px(row_h))
                 .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(
                         move |view: &mut Self, event: &gpui::MouseDownEvent, window, cx| {
                             let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = click_column(window, &line_text, x);
+                            let column = click_column(
+                                window,
+                                &line_text,
+                                x,
+                                view.editor_font_size as f32,
+                            );
                             view.editor
                                 .click(offset + column.min(line_text.chars().count()));
                             // A click is a jump, not a glide: the bar lands
@@ -660,7 +690,12 @@ impl PluginWindowView {
                     move |view: &mut Self, event: &gpui::MouseMoveEvent, window, cx| {
                         if view.dragging {
                             let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = click_column(window, &line_text2, x);
+                            let column = click_column(
+                                window,
+                                &line_text2,
+                                x,
+                                view.editor_font_size as f32,
+                            );
                             view.editor
                                 .drag(offset + column.min(line_text2.chars().count()));
                             view.caret_display = view.editor.caret() as f32;
@@ -689,10 +724,12 @@ impl PluginWindowView {
         }
 
         // Below the last line the pane is still the editor: a click parks the
-        // caret at the end of the document, and a drag into the region lands
-        // the selection there. Without this filler only the text rows owned
-        // the mouse, and the blank rest of the pane ignored every click.
-        let end = text.chars().count();
+        // caret at the end of the LAST LINE - not the very end of the text,
+        // because a document ending in a newline puts that position on an
+        // empty row the user cannot see below the text they read. Clicking the
+        // black area is the imprecise way to say "go to the end of what is
+        // written", so that is where it must land.
+        let end = last_line_end(&text);
         let filler = div()
             .flex_1()
             .on_mouse_down(
@@ -746,6 +783,7 @@ impl PluginWindowView {
                 div()
                     .flex()
                     .flex_1()
+                    .min_h(px(0.0))
                     .child(gutter)
                     .child(div().w(px(1.0)).bg(color(theme.separator)))
                     .child(body),
@@ -782,7 +820,7 @@ impl PluginWindowView {
                     .flex_wrap()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(self.tree_font_size as f32))
                             .text_color(color(theme.item_text))
                             .child(SharedString::from("树形视图")),
                     )
@@ -821,22 +859,25 @@ impl PluginWindowView {
             pane = pane.child(
                 div().flex_1().items_center().child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(self.tree_font_size as f32))
                         .text_color(color(theme.hint_text))
                         .child(SharedString::from("输入 JSON 后在这里展示树形结构")),
                 ),
             );
         }
         if let Some(flint_protocol::View::Tree { root }) = &self.view {
-            pane = pane.child(div().flex_1().overflow_hidden().child(tree_node_row(
-                root,
-                String::new(),
-                0,
-                &self.tree_expanded,
-                &query,
-                theme,
-                cx,
-            )));
+            pane = pane.child(div().flex_1().overflow_hidden().min_h(px(0.0)).child(
+                tree_node_row(
+                    root,
+                    String::new(),
+                    0,
+                    &self.tree_expanded,
+                    &query,
+                    theme,
+                    self.tree_font_size,
+                    cx,
+                ),
+            ));
         }
         pane
     }
@@ -887,7 +928,7 @@ fn sanitize(id: &str) -> String {
 /// drifts as soon as the line is not pure ASCII monospace - a CJK glyph in a
 /// JSON string is double-width, a digit is not - while the layout's glyph
 /// positions are exactly where the text is drawn.
-fn click_column(window: &mut gpui::Window, line: &str, x: f32) -> usize {
+fn click_column(window: &mut gpui::Window, line: &str, x: f32, font_size: f32) -> usize {
     let run = gpui::TextRun {
         len: line.len(),
         font: gpui::font("Menlo"),
@@ -898,7 +939,7 @@ fn click_column(window: &mut gpui::Window, line: &str, x: f32) -> usize {
     };
     let layout = window
         .text_system()
-        .layout_line(line, px(13.0), &[run], None);
+        .layout_line(line, px(font_size), &[run], None);
     let boundary = layout.closest_index_for_x(px(x));
     // The layout speaks UTF-8 byte indices; the caret counts characters.
     line.char_indices()
@@ -937,6 +978,27 @@ fn caret_line(input: &str, caret: usize) -> usize {
     // input holds a multibyte character (Chinese keys are valid JSON). Walk
     // characters instead.
     input.chars().take(caret).filter(|c| *c == '\n').count()
+}
+
+/// The caret offset of the end of the last line that shows text: the full
+/// length, minus one trailing newline if there is one.
+///
+/// "The end of the document" after a trailing newline sits on an empty row the
+/// user never sees; "the end of the last line" is where their reading stops,
+/// and where a click into the blank area below the text should land.
+fn last_line_end(text: &str) -> usize {
+    let end = text.chars().count();
+    if text.ends_with('\n') {
+        end - 1
+    } else {
+        end
+    }
+}
+
+/// One editor row's height for a font size: room for the glyphs plus the
+/// leading, scaled with the setting (13px font rode in a 20px row).
+fn editor_row_height(font: u32) -> f32 {
+    font as f32 + 7.0
 }
 
 /// One editor line: JSON syntax highlighted segment by segment.
@@ -1044,7 +1106,9 @@ fn caret_overlay(
         move |bounds, window, cx: &mut gpui::App| {
             // `Entity::update` on `&mut App` returns the closure's value
             // directly (no Result): the window is alive while it paints.
-            let target: Option<(usize, f32)> =
+            // The font size rides along with the position so the layout the
+            // caret is placed against is the same one the text was drawn in.
+            let target: Option<(usize, f32, f32)> =
                 entity.update(cx, |view: &mut PluginWindowView, _| {
                     if view.editor.is_select_all() {
                         return None;
@@ -1059,9 +1123,13 @@ fn caret_overlay(
                     if !view.caret_on {
                         return None;
                     }
-                    Some((display - offset, view.editor_origin_x))
+                    Some((
+                        display - offset,
+                        view.editor_origin_x,
+                        view.editor_font_size as f32,
+                    ))
                 });
-            target.map(|(col, origin_x)| {
+            target.map(|(col, origin_x, font_size)| {
                 // The layout speaks UTF-8 byte indices; the caret counts
                 // characters. Same mapping as `click_column`, inverted.
                 let byte = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
@@ -1076,7 +1144,7 @@ fn caret_overlay(
                 let layout =
                     window
                         .text_system()
-                        .layout_line(line.as_str(), px(13.0), &[run], None);
+                        .layout_line(line.as_str(), px(font_size), &[run], None);
                 let x = origin_x + layout.x_for_index(byte) / px(1.0);
                 gpui::Bounds {
                     origin: gpui::point(px(x), bounds.origin.y + px(1.0)),
@@ -1411,6 +1479,7 @@ fn tree_node_row(
     expanded: &HashSet<String>,
     query: &str,
     theme: Theme,
+    font_size: u32,
     cx: &mut Context<PluginWindowView>,
 ) -> gpui::Div {
     let self_path = if path.is_empty() {
@@ -1448,6 +1517,7 @@ fn tree_node_row(
                 expanded,
                 query,
                 theme,
+                font_size,
                 cx,
             ));
         }
@@ -1471,7 +1541,7 @@ fn tree_node_row(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .h(px(22.0))
+        .h(px(font_size as f32 + 9.5))
         .pl(px(6.0))
         .hover(|style| style.bg(color(theme.item_selected_bg)));
     row = row.child(guides);
@@ -1513,7 +1583,7 @@ fn tree_node_row(
     // clipboard wants the exact token, not the whole pair fused together.
     row = row.child(
         div()
-            .text_size(px(12.5))
+            .text_size(px(font_size as f32))
             .text_color(color(theme.json_key))
             .child(SharedString::from(node.key.clone()))
             .on_mouse_down(
@@ -1531,7 +1601,7 @@ fn tree_node_row(
     );
     row = row.child(
         div()
-            .text_size(px(12.5))
+            .text_size(px(font_size as f32))
             .text_color(color(theme.json_punct))
             .child(SharedString::from(":")),
     );
@@ -1550,7 +1620,7 @@ fn tree_node_row(
         };
         row = row.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(font_size as f32 - 1.0))
                 .text_color(color(value_color))
                 .child(SharedString::from(node.value.clone()))
                 .on_mouse_down(
@@ -1581,6 +1651,7 @@ fn tree_node_row(
                 expanded,
                 query,
                 theme,
+                font_size,
                 cx,
             ));
         }

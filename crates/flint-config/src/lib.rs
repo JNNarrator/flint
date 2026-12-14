@@ -55,10 +55,24 @@ pub struct Config {
     /// the kind of thing that deserves an off switch.
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Font size for the editor pane in detached plugin windows.
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: u32,
+    /// Font size for the tree pane in detached plugin windows.
+    #[serde(default = "default_tree_font_size")]
+    pub tree_font_size: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_editor_font_size() -> u32 {
+    13
+}
+
+fn default_tree_font_size() -> u32 {
+    12
 }
 
 /// Where a plugin's window appears.
@@ -102,6 +116,8 @@ impl Default for Config {
             keys: keymap::RawKeymap::default(),
             plugin_windows: PluginWindowMode::default(),
             check_updates: true,
+            editor_font_size: 13,
+            tree_font_size: 12,
         }
     }
 }

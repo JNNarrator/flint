@@ -18,6 +18,8 @@ pub enum Setting {
     Glass(GlassPref),
     PluginWindows(PluginWindowMode),
     CheckUpdates(bool),
+    EditorFontSize(u32),
+    TreeFontSize(u32),
 }
 
 impl Setting {
@@ -28,23 +30,41 @@ impl Setting {
             Setting::Glass(_) => "glass",
             Setting::PluginWindows(_) => "plugin_windows",
             Setting::CheckUpdates(_) => "check_updates",
+            Setting::EditorFontSize(_) => "editor_font_size",
+            Setting::TreeFontSize(_) => "tree_font_size",
         }
     }
 
     /// The exact string the deserializer accepts.
     ///
     /// Derived from serde rather than hand-written, so a rename in the enum
-    /// cannot leave the writer emitting a value the reader rejects.
+    /// cannot leave the writer emitting a value the reader rejects. Numbers
+    /// (the font sizes) render as bare integers, which TOML reads back as
+    /// `u32`.
     pub fn value(self) -> String {
         let json = match self {
             Setting::Appearance(value) => serde_json::to_value(value),
             Setting::Glass(value) => serde_json::to_value(value),
             Setting::PluginWindows(value) => serde_json::to_value(value),
             Setting::CheckUpdates(value) => serde_json::to_value(value),
+            Setting::EditorFontSize(value) => serde_json::to_value(value),
+            Setting::TreeFontSize(value) => serde_json::to_value(value),
         };
         match json {
             Ok(serde_json::Value::String(text)) => text,
+            Ok(serde_json::Value::Number(number)) => number.to_string(),
             _ => String::new(),
+        }
+    }
+    /// The TOML item form: a quoted string for the enum and bool settings,
+    /// a bare integer for the font sizes - the shape the reader's `u32`
+    /// fields expect, or the file it just wrote would not parse back.
+    fn toml_item(self) -> toml_edit::Item {
+        match self {
+            Setting::EditorFontSize(size) | Setting::TreeFontSize(size) => {
+                toml_edit::value(i64::from(size))
+            }
+            _ => toml_edit::value(self.value()),
         }
     }
 }
@@ -56,7 +76,7 @@ pub fn save(path: &Path, setting: Setting) -> std::io::Result<()> {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
 
-    document[setting.key()] = toml_edit::value(setting.value());
+    document[setting.key()] = setting.toml_item();
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -126,6 +146,28 @@ mod tests {
     }
 
     #[test]
+    fn a_font_size_round_trips_through_the_file() {
+        // The sizes are numbers, not strings: the writer must emit a bare
+        // integer or the reader rejects the file it just wrote.
+        let path = temp("font-size");
+        save(&path, Setting::EditorFontSize(15)).unwrap();
+        save(&path, Setting::TreeFontSize(11)).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("editor_font_size = 15"),
+            "the size must be written as a bare integer:\n{text}"
+        );
+        assert!(text.contains("tree_font_size = 11"));
+
+        let (config, _problem) = crate::Config::load_or_default(&path);
+        assert_eq!(config.editor_font_size, 15);
+        assert_eq!(config.tree_font_size, 11);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn a_corrupt_file_is_an_error_not_a_silent_overwrite() {
         // Silently replacing a file the user broke would lose their work.
         let path = temp("corrupt");
@@ -146,6 +188,8 @@ mod tests {
             Setting::Glass(GlassPref::Glass),
             Setting::PluginWindows(PluginWindowMode::Attached),
             Setting::PluginWindows(PluginWindowMode::Detached),
+            Setting::EditorFontSize(14),
+            Setting::TreeFontSize(13),
         ] {
             assert!(
                 !setting.value().is_empty(),

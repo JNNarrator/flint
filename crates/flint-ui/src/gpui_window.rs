@@ -54,8 +54,8 @@ const PROMPT_LINE_HEIGHT: f32 = 16.0;
 const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Autostart, appearance, glass, plugin window mode.
-const SETTINGS_ROWS: usize = 4;
+/// Autostart, appearance, glass, plugin window mode, font sizes.
+const SETTINGS_ROWS: usize = 6;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +64,10 @@ pub struct InitialSettings {
     pub glass: crate::theme::GlassMode,
     /// Whether the launcher may ask GitHub for a newer release on its own.
     pub check_updates: bool,
+    /// Font size for the editor pane in detached plugin windows.
+    pub editor_font_size: u32,
+    /// Font size for the tree pane in detached plugin windows.
+    pub tree_font_size: u32,
 }
 /// The input area a plugin page owns.
 const PAGE_INPUT_HEIGHT: f32 = 56.0;
@@ -79,6 +83,19 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// The font sizes the settings page cycles through: the common readable
+/// steps, small enough to walk with Enter rather than a separate stepper UI.
+const FONT_STEPS: &[u32] = &[11, 12, 13, 14, 15, 16, 18, 20];
+
+/// The next size in the cycle, wrapping around at the top.
+fn next_font_size(current: u32) -> u32 {
+    FONT_STEPS
+        .iter()
+        .find(|&&size| size > current)
+        .copied()
+        .unwrap_or(FONT_STEPS[0])
 }
 
 pub struct LauncherView {
@@ -142,6 +159,10 @@ pub struct LauncherView {
     /// Where plugin windows appear: inside this window or on their own.
     /// Whether the launcher may ask GitHub for a newer release on its own.
     check_updates: bool,
+    /// Font size for the editor pane in detached plugin windows.
+    editor_font_size: u32,
+    /// Font size for the tree pane in detached plugin windows.
+    tree_font_size: u32,
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
@@ -296,6 +317,8 @@ impl LauncherView {
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
             check_updates: settings.check_updates,
+            editor_font_size: settings.editor_font_size,
+            tree_font_size: settings.tree_font_size,
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
             notice_until: None,
@@ -2132,18 +2155,20 @@ impl LauncherView {
             // callback spawns a task that never runs in this gpui build,
             // and the window would never appear. From the frame tick the
             // same spawn does run.
-            self.pending_plugin_open
-                .push(crate::plugin_window::WindowSpec {
-                    source: owner,
-                    window: window_id,
-                    title: request.title,
-                    input_label: request.input_label,
-                    input: request.input,
-                    view: request.view,
-                    size_hint: request.size_hint,
-                    appearance: self.state.appearance,
-                    alive: alive.clone(),
-                });
+                    self.pending_plugin_open
+                        .push(crate::plugin_window::WindowSpec {
+                            source: owner,
+                            window: window_id,
+                            title: request.title,
+                            input_label: request.input_label,
+                            input: request.input,
+                            view: request.view,
+                            size_hint: request.size_hint,
+                            appearance: self.state.appearance,
+                            editor_font_size: self.editor_font_size,
+                            tree_font_size: self.tree_font_size,
+                            alive: alive.clone(),
+                        });
             let _ = cx;
             // Fire-and-forget: `open` consumes the async open task itself.
             // Listed in the same strip as pages: to the user it is one
@@ -2508,6 +2533,16 @@ impl LauncherView {
                 if self.check_updates { "开" } else { "关" }.to_string(),
                 "refresh",
             ),
+            (
+                "编辑器字号".to_string(),
+                format!("{} px", self.editor_font_size),
+                "font",
+            ),
+            (
+                "树形字号".to_string(),
+                format!("{} px", self.tree_font_size),
+                "font",
+            ),
         ]
     }
 
@@ -2540,6 +2575,20 @@ impl LauncherView {
                 } else {
                     "不再自动检查更新"
                 });
+            }
+            4 => {
+                self.editor_font_size = next_font_size(self.editor_font_size);
+                self.persist(flint_config::persist::Setting::EditorFontSize(
+                    self.editor_font_size,
+                ));
+                self.notify(format!("编辑器字号 {}", self.editor_font_size));
+            }
+            5 => {
+                self.tree_font_size = next_font_size(self.tree_font_size);
+                self.persist(flint_config::persist::Setting::TreeFontSize(
+                    self.tree_font_size,
+                ));
+                self.notify(format!("树形字号 {}", self.tree_font_size));
             }
             _ => {}
         }
@@ -3080,6 +3129,8 @@ pub fn run(
             flint_config::GlassPref::Glass => crate::theme::GlassMode::Glass,
         },
         check_updates: config.check_updates,
+        editor_font_size: config.editor_font_size,
+        tree_font_size: config.tree_font_size,
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
