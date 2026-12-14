@@ -107,6 +107,14 @@ pub struct PluginWindowView {
     tree_expanded: HashSet<String>,
     /// The tree's search filter. Empty shows everything.
     tree_search: String,
+    /// The ⌘F search box's query. When non-empty the editor shows only
+    /// matching lines (highlighted) and ↑↓ jump between occurrences.
+    search_query: String,
+    /// Whether the search box has focus: keystrokes edit the query instead
+    /// of the document until it closes.
+    search_focused: bool,
+    /// Which occurrence of the search query the caret sits on.
+    match_index: usize,
     /// What was just copied from the tree, shown briefly so a copy is felt.
     /// `copied_at` retires the note on the next tick past two seconds - a
     /// "已复制" that never leaves is a stale lie.
@@ -217,6 +225,9 @@ impl PluginWindowView {
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tree_expanded: HashSet::new(),
             tree_search: String::new(),
+            search_query: String::new(),
+            search_focused: false,
+            match_index: 0,
             copied_node: None,
             copied_at: None,
             tree_auto_expanded: false,
@@ -310,13 +321,53 @@ impl PluginWindowView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let command = is_modifier(&event.keystroke);
+
+        // The search box takes every keystroke while it is open: typing
+        // edits the query, ↑↓ walk matches, Enter/Escape close it.
+        if self.search_focused {
+            match key {
+                "escape" | "enter" => {
+                    self.search_focused = false;
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.search_query.pop();
+                    self.match_index = 0;
+                    cx.notify();
+                }
+                "up" | "arrowup" => self.step_match(-1, cx),
+                "down" | "arrowdown" => self.step_match(1, cx),
+                _ => {
+                    if let Some(ch) = event.keystroke.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().any(|c| c.is_control())
+                    {
+                        self.search_query.push_str(ch);
+                        self.match_index = 0;
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
+        // ⌘F opens (or closes) the search box - the standard door.
+        if command && key == "f" {
+            self.search_focused = !self.search_focused;
+            if self.search_focused {
+                self.match_index = 0;
+            }
+            cx.notify();
+            return;
+        }
+
         // The editing grammar lives in `flint_core::EditorModel`; this
         // handler only maps keystrokes onto it. The model owns text, caret
         // and selection as one fact, so every edit path replaces what is
         // selected and every motion doubles as a selection with Shift.
-        let key = event.keystroke.key.as_str();
         let extend = event.keystroke.modifiers.shift;
-        let command = is_modifier(&event.keystroke);
         let word = is_word_modifier(&event.keystroke);
         match key {
             "escape" => {
@@ -522,6 +573,29 @@ impl PluginWindowView {
             .scroll_to_item(line, ScrollStrategy::Nearest);
     }
 
+    /// Move to the previous/next occurrence of the search query and put
+    /// the caret on it. Occurrences are case-insensitive, at char offsets;
+    /// the caret lands on the first character of the match.
+    fn step_match(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        let text = self.editor.text().to_string();
+        let mut occurrences = match_occurrences(&text, &self.search_query);
+        if occurrences.is_empty() {
+            return;
+        }
+        let len = occurrences.len() as i64;
+        let mut idx = self.match_index as i64 + delta as i64;
+        idx = idx.rem_euclid(len);
+        self.match_index = idx as usize;
+        let caret = occurrences[idx as usize];
+        self.editor.click(caret);
+        self.caret_display = caret as f32;
+        self.follow_caret();
+        cx.notify();
+    }
+
     /// Map whichever pane just scrolled onto the other, proportionally. True
     /// when a pane moved and the other was re-positioned.
     ///
@@ -680,6 +754,13 @@ impl PluginWindowView {
         let caret_row = caret_line(&text, self.editor.caret());
         let font_size = self.editor_font_size as f32;
 
+        // The ⌘F filter: only matching lines are rows (their numbers stay
+        // original), and the matched text is highlighted in each row.
+        let query = self.search_query.to_lowercase();
+        let visible: Vec<usize> = (0..lines.len())
+            .filter(|&i| query.is_empty() || lines[i].to_lowercase().contains(&query))
+            .collect();
+
         // The line list, virtualized: only the visible rows are built, and the
         // wheel scrolls the pane. Line numbers live in each row, so the gutter
         // and the text can never drift apart while scrolling.
@@ -687,14 +768,16 @@ impl PluginWindowView {
         let entity_fill = entity.clone();
         let entity_drag_end = entity.clone();
         let entity_up = entity.clone();
-        let list = uniform_list("editor-lines", lines.len(), {
+        let list = uniform_list("editor-lines", visible.len(), {
             let lines = lines;
+            let visible = visible;
             let starts = starts;
             let entity = entity;
+            let query = query;
             move |range, _window, _cx| {
                 let range_start = range.start;
                 let mut out = Vec::with_capacity(range.len());
-                for i in range {
+                for &i in &visible[range.clone()] {
                     let line = &lines[i];
                     let offset = starts[i];
                     let is_current = i == caret_row;
@@ -720,7 +803,7 @@ impl PluginWindowView {
                     // left edge with a zero-size canvas: mouse events arrive
                     // in window coordinates, and this origin is what turns
                     // them into columns.
-                    let is_first = i == range_start;
+                    let is_first = i == range.start;
                     let mut row = div().flex().h(px(row_h)).overflow_hidden();
                     if is_first {
                         let entity = entity.clone();
@@ -810,7 +893,7 @@ impl PluginWindowView {
                                     el.bg(color(theme.item_selected_bg))
                                 })
                                 .child(
-                                    json_highlighted(line, theme)
+                                    highlighted_line(line, &query, theme)
                                         .font_family(SharedString::from("Menlo")),
                                 )
                                 // The caret is an overlay painted over the
@@ -869,6 +952,43 @@ impl PluginWindowView {
             });
         });
 
+        // The ⌘F search box: a single row above the list while it has focus.
+        // Typing goes to the query (see `on_key`), ↑↓ walk matches, Enter/Escape
+        // close it and drop the caret back into the document.
+        let search_row = if self.search_focused {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(crate::gpui_window::INPUT_PADDING_X))
+                .py(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(SharedString::from("搜索")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .bg(color(theme.item_selected_bg))
+                        .rounded(px(6.0))
+                        .px(px(8.0))
+                        .text_size(px(13.0))
+                        .text_color(color(theme.item_text))
+                        .child(if self.search_query.is_empty() {
+                            SharedString::from("输入关键字，↑↓ 切换匹配")
+                        } else {
+                            SharedString::from(self.search_query.clone())
+                        }),
+                )
+        } else {
+            div()
+        };
+
         // The pane is the editor, all of it: the caret blinks on its half-second
         // tick, right-click paste works in the blank space too, and the list
         // stretches the full height so it owns every scroll and click. The
@@ -895,12 +1015,19 @@ impl PluginWindowView {
                     .text_color(color(theme.hint_text))
                     .child(SharedString::from(self.input_label.clone())),
             )
+            .child(search_row)
             .child(list)
     }
 
     /// The right pane: a search box over a tree, with expand-all / collapse-all.
     fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
-        let query = self.tree_search.to_ascii_lowercase();
+        // The ⌘F query filters the tree too; the tree's own box stays for
+        // filtering after the search is closed.
+        let query = if self.search_query.is_empty() {
+            self.tree_search.to_lowercase()
+        } else {
+            self.search_query.to_lowercase()
+        };
         let count = self
             .view
             .as_ref()
@@ -1198,6 +1325,88 @@ fn json_tokens(line: &str) -> Vec<(String, TokenKind)> {
         tokens.push((chars[start..i].iter().collect(), TokenKind::Plain));
     }
     tokens
+}
+
+/// One editor line: JSON syntax highlighted, with the search query's
+/// occurrences wrapped in a highlight. The match segments reuse the tokenizer
+/// so a match inside a string still reads green, just on a tinted background.
+fn highlighted_line(line: &str, query: &str, theme: Theme) -> gpui::Div {
+    if query.is_empty() {
+        return json_highlighted(line, theme);
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let needle: Vec<char> = query.chars().collect();
+    let mut row = div().flex().items_center();
+    let mut from = 0usize;
+    let mut pos = find_subsequence(&chars[from..], &needle);
+    while let Some(p) = pos {
+        let abs = from + p;
+        if abs > from {
+            row = row.child(json_highlighted(
+                &chars[from..abs].iter().collect::<String>(),
+                theme,
+            ));
+        }
+        let matched: String = chars[abs..abs + needle.len()].iter().collect();
+        row = row.child(
+            div()
+                .bg(color(theme.accent_soft))
+                .child(json_highlighted(&matched, theme)),
+        );
+        from = abs + needle.len();
+        pos = find_subsequence(&chars[from..], &needle);
+    }
+    if from < chars.len() {
+        row = row.child(json_highlighted(
+            &chars[from..].iter().collect::<String>(),
+            theme,
+        ));
+    }
+    row
+}
+
+/// Every char offset of `query` in `text` (case-insensitive), for the
+/// search box's ↑↓ navigation and the editor's row filter.
+fn match_occurrences(text: &str, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    // Char offsets, not byte ones: the caret counts characters, and a
+    // byte offset into Chinese text would land mid-glyph.
+    let hay: Vec<char> = text.to_lowercase().chars().collect();
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while from <= hay.len() {
+        match find_subsequence(&hay[from..], &needle) {
+            Some(p) => {
+                out.push(from + p);
+                from = from + p + needle.len();
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// The first index of `needle` in `hay`, char-based so multibyte text
+/// (Chinese keys) slices safely.
+fn find_subsequence(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if hay.len() < needle.len() {
+        return None;
+    }
+    'outer: for start in 0..=hay.len().saturating_sub(needle.len()) {
+        for (i, c) in needle.iter().enumerate() {
+            if hay[start + i] != *c {
+                continue 'outer;
+            }
+        }
+        return Some(start);
+    }
+    None
 }
 
 /// One editor line: JSON syntax highlighted segment by segment.
@@ -1971,5 +2180,36 @@ mod tests {
         // font became a setting.
         assert_eq!(editor_row_height(13), 20.0);
         assert!(editor_row_height(20) > editor_row_height(13));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn occurrences_are_char_offsets_even_in_chinese_text() {
+        // Byte offsets would land mid-glyph; the caret counts characters.
+        let text = "{\"键\":\"值a\",\"键b\":\"值\"}";
+        let hits = match_occurrences(text, "值");
+        assert_eq!(hits, vec![6, 16]);
+    }
+
+    #[test]
+    fn occurrences_skip_past_the_current_match() {
+        let hits = match_occurrences("aaa", "a");
+        assert_eq!(hits, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn an_empty_query_matches_nothing() {
+        assert!(match_occurrences("abc", "").is_empty());
+    }
+
+    #[test]
+    fn find_subsequence_is_case_sensitive_on_chars() {
+        let hay: Vec<char> = "abcABC".chars().collect();
+        assert_eq!(find_subsequence(&hay, &['b']), Some(1));
+        assert_eq!(find_subsequence(&hay, &['x']), None);
     }
 }
