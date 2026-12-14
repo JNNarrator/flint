@@ -151,6 +151,14 @@ div 的监听器拿不到元素自身 bounds。两种拿真实原点的办法：
   前台 app；测试启动器输入前先 `activate`。
 - 多步验证固定套路：唤出 → 输入 → 截图（image understanding 逐轮核对）→ 按键 →
   再截图。截图核对光标像素位置与点击像素的差值，是 hit-test 精度的客观度量。
+- **修饰键时灵时不灵**：`keystroke "a" using command down` 在拼音 IME 下会把 ⌘A
+  当成裸字母 a 打进输入框。可靠做法：先用 TIS API 把系统输入源切到英文
+  （`TISSelectInputSource`，ABC id `com.apple.keylayout.ABC`），再用 `key code N
+  using command down`（比 keystroke 稳）；键码：33=`[`，30=`]`（34 是 `i`，
+  shift+34 会打出大写 I——踩过）。测完记得把输入源切回 ITABC。
+- **字节级验证**：不确定的文本状态（缩进空格、不可见字符）不要靠截图读，
+  ⌘A+⌘C 复制全文后 `pbpaste | od -c` 看字节。空格缩进这种视觉上
+  “看不见”的东西，剪贴板里一目了然。
 - 已知 flaky：`flint-platform` 的单实例锁测试在全量并行跑时偶发失败
   （单跑必过，时序问题，与改动无关）。stash 对照 + 带改动连跑两次可确认。
 
@@ -159,6 +167,23 @@ div 的监听器拿不到元素自身 bounds。两种拿真实原点的办法：
 回调里 `foreground_executor().block_on()` 等异步开窗（曾用于 plugin_window::open）
 会冻结事件循环，而开窗任务恰恰要事件循环推进——**自锁，应用卡死**。
 修法是即发即弃：回调只提交，spawn 的 awaiter 自己消化，失败只记日志。
+
+## 11. 编辑语法放宿主：flint_core::EditorModel
+
+编辑器行为（Zed 那套：Enter 自动缩进/空对展开、括号引号自动配对、孪生闭合符
+跳过、闭合符反缩进，加上选区统一模型、goal column、词/行/文档 motion、
+cut/copy/paste、中文安全偏移）最初长在 `PluginWindowView` 里——这意味着每个
+未来插件的文本面都要重写一遍。
+
+正确形态是**纯逻辑模型**：`flint_core::EditorModel` 不依赖 gpui/平台，只持有
+text + caret + anchor + select_all + goal_column，方法就是编辑语法本身；
+21 个单测直接在模型层跑。视图只保留三件事：渲染、测量后的点击/拖选、
+粘贴管道。任何插件的文本输入面 `EditorModel` 一接就有整套编辑体验。
+
+- **click 留下的 anchor==caret 空范围不算选区**，否则吞掉点击后的所有编辑。
+- 选区是统一事实：⌘A/拖选/Shift 方向键都走同一条 delete-first 折叠路径。
+- 粘贴故意绕过配对规则（Zed 也如此）；配对/跳过/反缩进只对逐键输入生效。
+- 真机验证不靠截图读缩进，用剪贴板字节对账（§9）。
 
 ---
 
@@ -174,5 +199,7 @@ div 的监听器拿不到元素自身 bounds。两种拿真实原点的办法：
 8. 回调里禁止 block_on（§10）。
 9. 验证用剪贴板粘贴绕 IME，点击用 CGEvent session tap（§9）。
 10. 改完跑全量测试 + 重打包装机，真机过一遍再提交。
+11. 新插件需要文本输入面时，直接接 `flint_core::EditorModel`（§11）。
+12. 键盘自动化先切英文输入源，修饰键才可靠；文本状态用 `pbpaste | od -c` 字节对账（§9）。
 
 > AI生成
