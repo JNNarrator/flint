@@ -290,7 +290,7 @@ fn a_declared_plugin_still_gets_its_window() {
     let nested = root.join("example");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::copy(dir.join("plugin.toml"), nested.join("plugin.toml")).unwrap();
-    std::fs::copy(root.join(staged_binary()), dir.join(staged_binary())).unwrap();
+    std::fs::copy(dir.join(staged_binary()), nested.join(staged_binary())).unwrap();
 
     let host = flint_host::Host::new(Some(root.clone()), None);
     host.discover();
