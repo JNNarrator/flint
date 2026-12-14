@@ -173,6 +173,10 @@ impl PluginWindowView {
             std::fs::read_to_string(&path).unwrap_or_else(|_| initial_input)
         };
         // Read again for the reopen re-query: the literal below moves `loaded`.
+        // The snapshot seeds the debounce queue: a reopened window holds what
+        // the last session typed, and the tree must parse it without waiting
+        // for the user to touch a key. The timer loop sends it on its first
+        // tick, the worker answers with a tree, and the pane fills itself.
         let loaded_snapshot = loaded.clone();
         let view = Self {
             appearance,
@@ -199,7 +203,9 @@ impl PluginWindowView {
             search_focus: cx.focus_handle(),
             focus_handle: cx.focus_handle(),
             caret_on: true,
-            pending: None,
+            // Empty text has nothing to parse; skip the round-trip.
+            pending: (!loaded_snapshot.trim().is_empty())
+                .then(|| (std::time::Instant::now(), loaded_snapshot)),
             tx,
             rx,
             close_requested: false,
@@ -483,7 +489,13 @@ impl PluginWindowView {
 
     /// Paste the clipboard into the input at the caret.
     fn paste(&mut self, cx: &mut Context<Self>) {
-        self.select_all = false;
+        // A paste over a select-all replaces the document, like every editor:
+        // without this, ⌘A ⌘V appended and left the old text in place.
+        if self.select_all {
+            self.input.clear();
+            self.caret = 0;
+            self.select_all = false;
+        }
         self.selection_anchor = None;
         if let Ok(contents) = flint_platform::clipboard_text() {
             if contents.is_empty() {
