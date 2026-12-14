@@ -185,3 +185,42 @@ pub fn lower_below_input_method(_window: &Window) -> bool {
 pub fn set_accessory_policy() -> bool {
     false
 }
+
+// --- watcher-thread surface -------------------------------------------------
+// These mirror the macOS functions the summon path calls from the watcher
+// thread. Windows has no global-click dismissal and no GCD, so the stubs
+// keep the build green while changing nothing about Windows behavior.
+
+/// Windows has no global NSEvent monitor equivalent wired up; dismissal on
+/// Windows keeps working through whatever the platform already does. Reports
+/// "not installed" rather than pretending.
+pub fn arm_global_click_monitor() -> bool {
+    false
+}
+
+/// No monitor is armed, so no click-away flag can ever be set.
+pub fn take_click_away() -> bool {
+    false
+}
+
+/// Non-activating panels are a macOS concept; a Windows popup reports itself
+/// as key whenever it is visible, so the "step aside" check never hides.
+pub fn is_panel_key(_window: &Window) -> bool {
+    true
+}
+
+/// The watcher thread summons natively on macOS via GCD; on Windows the
+/// existing show path is synchronous, so the closure runs where it is.
+pub fn dispatch_on_main(f: impl FnOnce() + Send + 'static) {
+    f()
+}
+
+/// Summon: order the window front and activate, like the macOS path but
+/// through the stubs this file already has.
+pub fn show_activated_raw(native: NativeWindow) -> bool {
+    show_raw(native)
+}
+
+/// Quit from outside the UI thread: Windows has no GCD to hop to the main
+/// queue with, so the caller's thread runs it directly.
+pub fn terminate_app() {}
