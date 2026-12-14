@@ -138,7 +138,7 @@ fn app_display_names(path: &Path) -> Option<Vec<String>> {
 
     // Base name from Info.plist.
     let plist = path.join("Contents").join("Info.plist");
-    if let Some(text) = std::fs::read_to_string(&plist).ok() {
+    if let Ok(text) = std::fs::read_to_string(&plist) {
         for key in ["CFBundleDisplayName", "CFBundleName"] {
             if let Some(value) = plist_value(&text, key) {
                 names.push(value);
@@ -161,21 +161,17 @@ fn app_display_names(path: &Path) -> Option<Vec<String>> {
             let strings = entry.path().join("InfoPlist.strings");
             if let Some(text) = read_strings(&strings) {
                 for key in ["CFBundleDisplayName", "CFBundleName"] {
-                    if let Some(value) = strings_value(&text, key) {
-                        if !names.iter().any(|n| n == &value) {
-                            names.push(value);
-                        }
+                    if let Some(value) = strings_value(&text, key)
+                        && !names.iter().any(|n| n == &value)
+                    {
+                        names.push(value);
                     }
                 }
             }
         }
     }
 
-    if names.is_empty() {
-        None
-    } else {
-        Some(names)
-    }
+    if names.is_empty() { None } else { Some(names) }
 }
 
 /// The string that follows `<key>name</key>` in an Info.plist.
@@ -199,7 +195,9 @@ fn read_strings(path: &Path) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         String::from_utf16(
             &bytes[2..]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<_>>(),
         )
@@ -276,13 +274,13 @@ pub fn scan_into(
                 // named WeChat.app on disk. Files have no equivalent - their
                 // name is whatever their author chose.
                 #[cfg(target_os = "macos")]
-                if kind == flint_core::Kind::App {
-                    if let Some(aliases) = app_display_names(&path) {
-                        let node = (index.len() - 1) as u32;
-                        for alias in aliases {
-                            if alias != name {
-                                index.set_alias(node, &alias);
-                            }
+                if kind == flint_core::Kind::App
+                    && let Some(aliases) = app_display_names(&path)
+                {
+                    let node = (index.len() - 1) as u32;
+                    for alias in aliases {
+                        if alias != name {
+                            index.set_alias(node, &alias);
                         }
                     }
                 }

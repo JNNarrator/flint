@@ -167,9 +167,7 @@ fn handle_query(params: &Value) -> Vec<Item> {
     // It matches both its keyword ("hello") and its display name ("示例"):
     // a user who knows the plugin by the name in plugin.toml must be able to
     // find it, exactly as they find an app by its Chinese name.
-    let matches = "hello".contains(text)
-        || text.contains("hello")
-        || text.contains("示例");
+    let matches = "hello".contains(text) || text.contains("hello") || text.contains("示例");
     if !matches || text.is_empty() {
         return Vec::new();
     }

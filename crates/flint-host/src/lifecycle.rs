@@ -492,11 +492,18 @@ entry = "missing-binary"
         manager.discover();
         assert!(manager.info("dev.example.gone").is_some(), "discovered");
 
-        manager.remove("dev.example.gone").expect("removal must succeed");
+        manager
+            .remove("dev.example.gone")
+            .expect("removal must succeed");
 
         assert!(!plugin.exists(), "the directory is gone");
         assert!(manager.info("dev.example.gone").is_none(), "forgotten");
-        assert!(manager.list().iter().all(|info| info.id != "dev.example.gone"));
+        assert!(
+            manager
+                .list()
+                .iter()
+                .all(|info| info.id != "dev.example.gone")
+        );
 
         // Removing an unknown plugin is an error, not a silent no-op.
         assert!(manager.remove("dev.example.gone").is_err());

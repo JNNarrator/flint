@@ -778,7 +778,8 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
         PluginAction::Uninstall { id } => {
             let host = Host::new(Some(dir.clone()), None);
             host.discover();
-            host.remove_plugin(&id).map_err(|error| anyhow::anyhow!(error))?;
+            host.remove_plugin(&id)
+                .map_err(|error| anyhow::anyhow!(error))?;
             println!("已移除：{id}");
             println!("重启 Flint 或等两秒，热插拔会把它从列表里清掉。");
             Ok(())

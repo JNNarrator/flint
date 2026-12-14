@@ -248,14 +248,14 @@ pub fn arm_global_click_monitor() -> bool {
         block2::RcBlock::new(|_event: std::ptr::NonNull<objc2_app_kit::NSEvent>| {
             CLICK_AWAY.store(true, Ordering::Relaxed);
         });
-    unsafe {
+    {
         use objc2_app_kit::NSEvent;
         // Left and right mouse-downs: either is a deliberate press.
         let mask = objc2_app_kit::NSEventMask::LeftMouseDown
             | objc2_app_kit::NSEventMask::RightMouseDown
             | objc2_app_kit::NSEventMask::OtherMouseDown
             | objc2_app_kit::NSEventMask::KeyDown;
-        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &*block);
+        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
         monitor.is_some() && {
             std::mem::forget(block);
             true

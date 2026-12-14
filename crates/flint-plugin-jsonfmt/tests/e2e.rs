@@ -19,11 +19,18 @@ fn plugin_dir(tag: &str) -> std::path::PathBuf {
         dir.join("plugin.toml"),
     )
     .unwrap();
+    // Cargo names Windows binaries with the .exe suffix; the source must
+    // match what the build actually produced or the copy is NotFound.
+    #[cfg(target_os = "windows")]
+    let plugin_binary = "flint-plugin-jsonfmt.exe";
+    #[cfg(not(target_os = "windows"))]
+    let plugin_binary = "flint-plugin-jsonfmt";
     std::fs::copy(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release/flint-plugin-jsonfmt")
+            .join("../../target/release")
+            .join(plugin_binary)
             .as_path(),
-        dir.join("flint-plugin-jsonfmt"),
+        dir.join(plugin_binary),
     )
     .unwrap();
     dir

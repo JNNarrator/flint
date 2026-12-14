@@ -54,7 +54,11 @@ fn a_sidecar_plugin_answers_a_query() {
     // The plugin is findable by its display name, not just its keyword: a
     // user who knows it as 示例 must be able to search for it.
     let by_name = provider.query(&Query::new("示例"), 10);
-    assert_eq!(by_name.len(), 3, "searching the display name finds the plugin");
+    assert_eq!(
+        by_name.len(),
+        3,
+        "searching the display name finds the plugin"
+    );
     assert_eq!(by_name[0].title, "示例插件结果 1");
 
     let _ = std::fs::remove_dir_all(&dir);

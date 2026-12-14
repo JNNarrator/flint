@@ -863,7 +863,10 @@ mod tests {
         let hits = index.search("微信", 10);
         assert_eq!(hits.len(), 1, "the localized name finds the app");
         assert_eq!(index.kind(hits[0].node), Kind::App);
-        assert_eq!(index.path(hits[0].node), PathBuf::from("/Applications/WeChat.app"));
+        assert_eq!(
+            index.path(hits[0].node),
+            PathBuf::from("/Applications/WeChat.app")
+        );
 
         // The bundle name still finds it, once: matching both names must not
         // return the same app twice.

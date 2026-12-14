@@ -170,6 +170,24 @@ pub struct Sidecar {
     handler: Arc<Mutex<Option<RequestHandler>>>,
 }
 
+/// Command::new on Windows does not append `.exe` to a path that already
+/// names a file, and plugin manifests name their entry without the suffix.
+/// Add it, so `entry = "flint-plugin-jsonfmt"` spawns the binary Cargo
+/// actually produced.
+fn plugin_command(entry: &std::path::Path) -> Command {
+    #[cfg(target_os = "windows")]
+    let entry = if entry.extension().is_none() {
+        let mut with_exe = entry.to_path_buf();
+        with_exe.set_extension("exe");
+        with_exe
+    } else {
+        entry.to_path_buf()
+    };
+    #[cfg(not(target_os = "windows"))]
+    let entry = entry.to_path_buf();
+    Command::new(entry)
+}
+
 impl Sidecar {
     pub fn spawn(manifest: &Manifest, dir: &std::path::Path) -> Result<Arc<Self>, SidecarError> {
         Self::spawn_with_timeout(manifest, dir, DEFAULT_TIMEOUT)
@@ -186,7 +204,7 @@ impl Sidecar {
         timeout: Duration,
     ) -> Result<Arc<Self>, SidecarError> {
         let entry = dir.join(&manifest.entry);
-        let mut command = Command::new(&entry);
+        let mut command = plugin_command(&entry);
         command
             .args(&manifest.args)
             .current_dir(dir)
@@ -297,7 +315,7 @@ impl Sidecar {
     /// Replace the dead process with a fresh one.
     fn spawn_process(&self) -> Result<(), SidecarError> {
         let entry = self.dir.join(&self.manifest.entry);
-        let mut command = Command::new(&entry);
+        let mut command = plugin_command(&entry);
         command
             .args(&self.manifest.args)
             .current_dir(&self.dir)

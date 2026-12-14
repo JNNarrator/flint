@@ -94,7 +94,11 @@ impl TreeNode {
 
     /// Number of nodes under this one, for a window title and summaries.
     pub fn size(&self) -> usize {
-        1 + self.children.iter().map(|child| child.size()).sum::<usize>()
+        1 + self
+            .children
+            .iter()
+            .map(|child| child.size())
+            .sum::<usize>()
     }
 }
 

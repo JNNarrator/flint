@@ -157,16 +157,12 @@ pub struct LauncherView {
     /// They are not pages: their content is not rendered here, and the strip
     /// only needs enough to list and focus them.
     detached: Vec<DetachedWindow>,
-    /// Set when a prompt just appeared: focus is taken on the next frame,
-    /// after the element that receives keystrokes exists.
-    focus_prompt: bool,
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
-    /// A one-line message from a background task, drained by the controller
-    /// loop. The update check runs off the main thread so a slow or offline
-    /// network never delays the first frame.
-    incoming_notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Set when a prompt just appeared: the tick applies the window size
+    /// the prompt needs (the modal panel is taller than the search row).
+    focus_prompt: bool,
     /// A keystroke that has not been sent to the plugin yet.
     ///
     /// Debounced because a fast typist produces a dozen of them a second and
@@ -239,11 +235,9 @@ impl LauncherView {
             ));
         }
         // At most once a day, off the main thread. A launcher must open fast
-        // even when the network is slow or absent, so this never blocks.
-        let incoming_notice: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        // even when the network is slow or absent, so this never blocks. The
+        // outcome goes to the log: a silent update check is invisible.
         if settings.check_updates {
-            let slot = incoming_notice.clone();
             let data_dir = flint_platform::data_dir();
             std::thread::spawn(move || {
                 if !flint_host::update::is_due(&data_dir) {
@@ -254,8 +248,7 @@ impl LauncherView {
                     if let Ok(flint_host::update::Outcome::Available { latest, .. }) =
                         flint_host::update::compare(env!("CARGO_PKG_VERSION"), &release)
                     {
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("有新版本 {latest} · 运行 flint update"));
+                        tracing::info!(target: "flint", %latest, "update available");
                     }
                 }
             });
@@ -308,7 +301,6 @@ impl LauncherView {
             notice_until: None,
             focus_prompt: false,
             prompts,
-            incoming_notice,
             detached: Vec::new(),
             pending_page_event: None,
         };
@@ -3187,7 +3179,7 @@ pub fn run(
         // loop checks it.
         let hide_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let hide_requested_for_window = hide_requested.clone();
+        let _hide_requested_for_window = hide_requested.clone();
 
         // "Show me" requests from a second launch arrive on this channel.
         // Created before the window: the controller (registered in the
@@ -3285,7 +3277,7 @@ pub fn run(
                     // themselves are not Send.
                     let tray_ids = tray.as_ref().map(crate::tray::Tray::action_ids);
                     let hotkey_id = hotkeys.as_ref().map(|hotkeys| hotkeys.hotkey_id());
-                    let state = std::sync::Arc::new(ControllerState {
+                    let state = std::rc::Rc::new(ControllerState {
                         tray,
                         hotkeys,
                         native_slot: native_slot.clone(),
@@ -3327,8 +3319,6 @@ pub fn run(
 
                         let native = crate::mac_window::native_handle(window);
                         let show_rx = show_rx;
-                        let summon = summon;
-                        let summon_plugins = summon_plugins;
                         std::thread::Builder::new()
                             .name("flint-watcher".to_string())
                             .spawn(move || {
@@ -3419,7 +3409,8 @@ pub fn run(
         // itself rides the window's frame source (see the build callback).
         cx.spawn(async move |_cx: &mut gpui::AsyncApp| {
             let _window = open_task.await.expect("failed to open launcher window");
-        });
+        })
+        .detach();
     });
     Ok(())
 }
@@ -3432,10 +3423,12 @@ struct ControllerState {
     /// Owned for its lifetime only: the icon vanishes when this drops. All
     /// events arrive through crate-global channels that the watcher
     /// thread drains, so nothing here is polled from the tick.
+    #[allow(dead_code)]
     tray: Option<crate::tray::Tray>,
     /// Owned for its lifetime: dropping this unregisters the global hotkey,
     /// which must survive for the whole app. The watcher thread polls the
     /// crate-global event channel with a copied id; it never touches this.
+    #[allow(dead_code)]
     hotkeys: Option<crate::hotkey::HotkeyManager>,
     native_slot: std::rc::Rc<std::cell::Cell<crate::mac_window::NativeWindow>>,
     view: gpui::Entity<LauncherView>,
@@ -3455,13 +3448,21 @@ struct ControllerState {
 /// show/hide requests, poll the tray, blink the caret. Re-arms itself on
 /// the window's next frame, so the frame source keeps it alive.
 fn controller_tick(
-    state: &std::sync::Arc<ControllerState>,
+    state: &std::rc::Rc<ControllerState>,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
     state
         .ticks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A prompt that just appeared needs the taller modal window; the flag
+    // is set by the prompt drain below, the size applies on this frame.
+    let prompt_just_shown = state
+        .view
+        .update(cx, |view, _cx| std::mem::take(&mut view.focus_prompt));
+    if prompt_just_shown {
+        state.view.read(cx).sync_window_size(window);
+    }
     // Dismissal: another application became frontmost after the panel had
     // the user's focus - a click on another window or the desktop.
     // `observe_window_activation` used to deliver this; its delivery runs
@@ -3484,7 +3485,7 @@ fn controller_tick(
         // A click that happened while the launcher was hidden is stale, not
         // a dismissal: the monitor cannot know visibility, the tick does.
         let _ = crate::mac_window::take_click_away();
-        let _ = state.view.update(cx, |view, _cx| {
+        state.view.update(cx, |view, _cx| {
             view.pending_show = true;
             view.has_been_active = true;
             view.suppress_hide_until =
@@ -3495,7 +3496,7 @@ fn controller_tick(
         .summon_plugins
         .swap(false, std::sync::atomic::Ordering::Relaxed)
     {
-        let _ = state.view.update(cx, |view, cx| {
+        state.view.update(cx, |view, cx| {
             view.open_page(crate::page::PageBody::Plugins);
             cx.notify();
         });
@@ -3519,7 +3520,7 @@ fn controller_tick(
     // window when it opens, and that is the moment to hide - never before,
     // or the app deactivates and the Normal window opens behind everything.
     if !state.view.read(cx).detached.is_empty() && !crate::mac_window::is_panel_key(window) {
-        let _ = state.view.update(cx, |view, _cx| {
+        state.view.update(cx, |view, _cx| {
             if !view.pending_hide {
                 view.pending_hide = true;
             }
@@ -3530,19 +3531,17 @@ fn controller_tick(
     // launcher while it was on screen. The panel is a non-activating NSPanel,
     // so neither key-window state nor the frontmost application can tell a
     // click away from normal use - the monitor is the one signal that works.
-    if crate::mac_window::take_click_away() {
-        if crate::mac_window::is_visible(window) {
-            let _ = state.view.update(cx, |view, _cx| {
-                if view.has_been_active
-                    && !view
-                        .suppress_hide_until
-                        .is_some_and(|until| std::time::Instant::now() < until)
-                {
-                    view.save_pages();
-                    view.pending_hide = true;
-                }
-            });
-        }
+    if crate::mac_window::take_click_away() && crate::mac_window::is_visible(window) {
+        state.view.update(cx, |view, _cx| {
+            if view.has_been_active
+                && !view
+                    .suppress_hide_until
+                    .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                view.save_pages();
+                view.pending_hide = true;
+            }
+        });
     }
 
     // Start the plugin worker once the view (and its engine) exists.
@@ -3578,6 +3577,45 @@ fn controller_tick(
         *state.page_tx.lock().expect("page_tx poisoned") = Some(started);
     }
 
+    // The attached-page pipeline, both halves: the debounced keystroke goes
+    // to the worker, and the views the worker returns land in their pages.
+    // Both halves were lost when the controller moved to the frame tick -
+    // without them a plugin page accepted typing and never answered.
+    if let Some(request) = state
+        .view
+        .update(cx, |view, _cx| view.take_due_page_event())
+        && let Some(tx) = state.page_tx.lock().expect("page_tx poisoned").as_ref()
+    {
+        let _ = tx.send(request);
+    }
+    while let Ok((page_id, page_view)) = state.page_result_rx.try_recv() {
+        state.view.update(cx, |view, cx| {
+            if view.apply_page_view(page_id, page_view) {
+                cx.notify();
+            }
+        });
+    }
+
+    // Host confirmations: the worker pushed a request; show it as the modal
+    // prompt, one at a time - the prompt UI is single-request.
+    state.view.update(cx, |view, cx| {
+        if view.state.prompt.is_none()
+            && let Some(request) = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            view.state.prompt = Some(request);
+            view.focus_prompt = true;
+            cx.notify();
+        }
+    });
+
+    // Forget detached windows that closed themselves; the strip would keep
+    // offering dead tabs forever otherwise.
+    if state.view.update(cx, |view, _cx| view.prune_detached()) {
+        state.view.update(cx, |view, _cx| {
+            view.save_pages();
+        });
+    }
+
     let (show, hide) = state.view.update(cx, |view, _cx| {
         let show = std::mem::take(&mut view.pending_show);
         let hide = std::mem::take(&mut view.pending_hide);
@@ -3600,7 +3638,7 @@ fn controller_tick(
         // blur observer treats as a dismissal and hides it again.
         crate::mac_window::show_raw(state.native_slot.get());
         cx.activate(true);
-        let handle = state.view.update(cx, |view, cx| view.focus_handle.clone());
+        let handle = state.view.update(cx, |view, _cx| view.focus_handle.clone());
         window.activate_window();
         window.focus(&handle, cx);
         window.refresh();
@@ -3618,7 +3656,7 @@ fn controller_tick(
         .load(std::sync::atomic::Ordering::Relaxed)
         .is_multiple_of(31)
     {
-        let _ = state.view.update(cx, |view, cx| {
+        state.view.update(cx, |view, cx| {
             view.caret_on = !view.caret_on;
             cx.notify();
         });
@@ -3627,7 +3665,7 @@ fn controller_tick(
 }
 
 /// Register the next tick on the window's frame source.
-fn rearm(state: &std::sync::Arc<ControllerState>, window: &mut gpui::Window) {
-    let state = std::sync::Arc::clone(state);
+fn rearm(state: &std::rc::Rc<ControllerState>, window: &mut gpui::Window) {
+    let state = std::rc::Rc::clone(state);
     window.on_next_frame(move |w, c| controller_tick(&state, w, c));
 }

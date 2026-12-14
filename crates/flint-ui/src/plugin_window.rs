@@ -19,7 +19,7 @@ use gpui::{
     Styled, Window, div, prelude::*, px,
 };
 
-use crate::gpui_window::{color, view_pane};
+use crate::gpui_window::color;
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
@@ -63,8 +63,6 @@ pub struct PluginWindowView {
     /// hand-drawn (for the input method), so the caret is ours to track.
     caret: usize,
     view: Option<View>,
-    /// The plugin's requested initial size, kept for re-opening.
-    size_hint: Option<(u32, u32)>,
     /// Editor/tree split ratio, shared with the window-level drag listener
     /// (a 'static closure cannot borrow `self`).
     split_ratio: std::sync::Arc<std::sync::Mutex<f32>>,
@@ -99,8 +97,6 @@ pub struct PluginWindowView {
     /// all empties the set and the next render "helpfully" expands it again -
     /// collapse all would do nothing.
     tree_auto_expanded: bool,
-    /// Focus for the tree's search box, separate from the editor's input.
-    search_focus: FocusHandle,
     focus_handle: FocusHandle,
     caret_on: bool,
     pending: Option<(Instant, String)>,
@@ -123,9 +119,9 @@ impl PluginWindowView {
             window,
             title,
             input_label,
-            input,
+            input: _,
             view,
-            size_hint,
+            size_hint: _,
             appearance,
             alive,
         } = spec;
@@ -170,7 +166,7 @@ impl PluginWindowView {
             // holds what the previous session typed.
             let path = std::path::Path::new("/tmp/flint-plugin-input")
                 .join(format!("{}.txt", sanitize(&source)));
-            std::fs::read_to_string(&path).unwrap_or_else(|_| initial_input)
+            std::fs::read_to_string(&path).unwrap_or(initial_input)
         };
         // Read again for the reopen re-query: the literal below moves `loaded`.
         // The snapshot seeds the debounce queue: a reopened window holds what
@@ -188,7 +184,6 @@ impl PluginWindowView {
             input: loaded,
             caret: 0,
             view: Some(view),
-            size_hint,
             split_ratio: std::sync::Arc::new(std::sync::Mutex::new(0.5)),
             select_all: false,
             selection_anchor: None,
@@ -200,7 +195,6 @@ impl PluginWindowView {
             tree_search: String::new(),
             copied_node: None,
             tree_auto_expanded: false,
-            search_focus: cx.focus_handle(),
             focus_handle: cx.focus_handle(),
             caret_on: true,
             // Empty text has nothing to parse; skip the round-trip.
@@ -704,7 +698,7 @@ impl PluginWindowView {
             |_, _, _| (),
             move |bounds, _t, _window, cx: &mut gpui::App| {
                 let origin = bounds.origin.x / px(1.0);
-                let _ = entity.update(cx, |view, _| {
+                entity.update(cx, |view, _| {
                     if view.editor_origin_x != origin {
                         view.editor_origin_x = origin;
                     }
@@ -722,8 +716,8 @@ impl PluginWindowView {
                 || self
                     .selection_anchor
                     .map(|anchor| {
-                        let lo = anchor.min(self.caret) as usize;
-                        let hi = anchor.max(self.caret) as usize;
+                        let lo = anchor.min(self.caret);
+                        let hi = anchor.max(self.caret);
                         let row_lo = caret_line(&self.input, lo);
                         let row_hi = caret_line(&self.input, hi);
                         i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
@@ -817,16 +811,6 @@ impl PluginWindowView {
             )
     }
 
-    /// The split body: editor on the left, tree on the right.
-    fn tree_split(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .flex_row()
-            .size_full()
-            .child(self.input_editor(theme, cx).w(px(280.0)))
-            .child(div().w(px(1.0)).bg(color(theme.separator)))
-            .child(div().flex_1().child(self.tree_pane(theme, cx)))
-    }
     /// The right pane: a search box over a tree, with expand-all / collapse-all.
     fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
         let query = self.tree_search.to_ascii_lowercase();
@@ -933,29 +917,7 @@ impl PluginWindowView {
 enum TokenKind {
     Key,
     String,
-    Number,
-    Punct,
     Plain,
-}
-
-/// Flush one token into the segment list.
-fn push_segment(
-    segments: &mut Vec<(String, u32)>,
-    buf: &mut String,
-    kind: TokenKind,
-    theme: Theme,
-) {
-    if !buf.is_empty() {
-        let color = match kind {
-            TokenKind::Key => theme.json_key,
-            TokenKind::String => theme.json_string,
-            TokenKind::Number => theme.json_number,
-            TokenKind::Punct => theme.json_punct,
-            TokenKind::Plain => theme.item_text,
-        };
-        segments.push((buf.clone(), color));
-        buf.clear();
-    }
 }
 
 /// Every dotted path in the tree, for expand-all.
@@ -975,19 +937,17 @@ fn collect_paths(node: &TreeNode, path: String, out: &mut HashSet<String>) {
 
 /// A plugin id is not a safe filename: turn it into one.
 fn sanitize(id: &str) -> String {
-    id.replace('.', "_").replace(':', "_").replace('/', "_")
+    id.replace(['.', ':', '/'], "_")
 }
 
 /// The byte offset of the line the offset sits on. `offset` is a character
 /// count; slicing by it would panic on multibyte input, so walk characters.
 fn caret_line_start(input: &str, offset: usize) -> usize {
     let mut byte = 0;
-    let mut chars = 0;
-    for (i, c) in input.char_indices() {
+    for (chars, (i, _c)) in input.char_indices().enumerate() {
         if chars >= offset {
             return input[..i].rfind('\n').map_or(0, |j| j + 1);
         }
-        chars += 1;
         byte = i;
     }
     input[..byte].rfind('\n').map_or(0, |j| j + 1)
@@ -1134,14 +1094,12 @@ fn json_highlighted(line: &str, caret: usize, is_current: bool, theme: Theme) ->
     let mut buf = String::new();
     let mut in_string = false;
 
-    let mut flush =
+    let flush =
         |buf: &mut String, kind: TokenKind, theme: &Theme, segments: &mut Vec<(String, u32)>| {
             if !buf.is_empty() {
                 let color = match kind {
                     TokenKind::Key => theme.json_key,
                     TokenKind::String => theme.json_string,
-                    TokenKind::Number => theme.json_number,
-                    TokenKind::Punct => theme.json_punct,
                     TokenKind::Plain => theme.item_text,
                 };
                 segments.push((buf.clone(), color));
@@ -1509,12 +1467,15 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
         )
 }
 
+/// One toolbar action, handed to a button as a boxed closure.
+type ToolAction = Box<dyn Fn(&mut PluginWindowView, &mut Context<PluginWindowView>)>;
+
 /// One small toolbar button.
 fn tool_button(
     label: &str,
     theme: Theme,
     cx: &mut Context<PluginWindowView>,
-    action: Box<dyn Fn(&mut PluginWindowView, &mut Context<PluginWindowView>)>,
+    action: ToolAction,
     enabled: bool,
 ) -> gpui::Div {
     let fg = if enabled {
