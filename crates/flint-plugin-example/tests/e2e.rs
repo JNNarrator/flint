@@ -32,7 +32,6 @@ fn staged_binary() -> &'static str {
 }
 
 fn plugin_dir(tag: &str) -> PathBuf {
-    let plugin_binary = staged_binary();
     let dir = std::env::temp_dir().join(format!("flint-e2e-plugin-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
