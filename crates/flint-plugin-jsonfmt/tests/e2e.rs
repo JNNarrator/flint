@@ -21,10 +21,16 @@ fn plugin_dir(tag: &str) -> std::path::PathBuf {
     .unwrap();
     // Cargo injects the exact path of the binary it built for this crate's
     // own integration tests - debug or release, .exe or not - so the copy
-    // always matches what this run actually built.
+    // always matches what this run actually built. The copy carries the .exe
+    // suffix on Windows: the host appends it when spawning (a bare name does
+    // not match a file), so the staged file must have it too.
+    #[cfg(target_os = "windows")]
+    let plugin_binary = "flint-plugin-jsonfmt.exe";
+    #[cfg(not(target_os = "windows"))]
+    let plugin_binary = "flint-plugin-jsonfmt";
     std::fs::copy(
         std::path::Path::new(env!("CARGO_BIN_EXE_flint-plugin-jsonfmt")),
-        dir.join("flint-plugin-jsonfmt"),
+        dir.join(plugin_binary),
     )
     .unwrap();
     dir

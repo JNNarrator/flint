@@ -21,9 +21,15 @@ fn plugin_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("flint-e2e-plugin-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // The host appends .exe when the manifest entry has no suffix (Windows
+    // does not match a bare name to a file), so the copy must carry it too.
+    #[cfg(target_os = "windows")]
+    let plugin_binary = "flint-plugin-example.exe";
+    #[cfg(not(target_os = "windows"))]
+    let plugin_binary = "flint-plugin-example";
     std::fs::copy(
         env!("CARGO_BIN_EXE_flint-plugin-example"),
-        dir.join("flint-plugin-example"),
+        dir.join(plugin_binary),
     )
     .unwrap();
     std::fs::copy(
