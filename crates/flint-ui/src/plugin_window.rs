@@ -86,7 +86,10 @@ pub struct PluginWindowView {
     /// The tree's search filter. Empty shows everything.
     tree_search: String,
     /// What was just copied from the tree, shown briefly so a copy is felt.
+    /// `copied_at` retires the note on the next tick past two seconds - a
+    /// "已复制" that never leaves is a stale lie.
     copied_node: Option<String>,
+    copied_at: Option<Instant>,
     /// Whether the tree has been auto-expanded once. Without this, collapse
     /// all empties the set and the next render "helpfully" expands it again -
     /// collapse all would do nothing.
@@ -185,6 +188,7 @@ impl PluginWindowView {
             tree_expanded: HashSet::new(),
             tree_search: String::new(),
             copied_node: None,
+            copied_at: None,
             tree_auto_expanded: false,
             focus_handle: cx.focus_handle(),
             caret_on: true,
@@ -234,6 +238,14 @@ impl PluginWindowView {
                         }
                         while let Ok(next) = view.rx.try_recv() {
                             view.view = Some(next);
+                            dirty = true;
+                        }
+                        // The copy note retires after two seconds.
+                        if let Some(at) = view.copied_at
+                            && at.elapsed() >= std::time::Duration::from_secs(2)
+                        {
+                            view.copied_node = None;
+                            view.copied_at = None;
                             dirty = true;
                         }
                         if dirty {
@@ -372,10 +384,15 @@ impl PluginWindowView {
     /// The split body: editor on the left, tree on the right. The right pane
     /// shows a notice until the JSON is valid, but the two are always side by
     /// side - hiding the editor until then is where typed text gets lost.
-    fn editor_pane(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn editor_pane(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         // The split is draggable: a grab strip between the two panes, like any
         // real tool's splitter. The ratio is clamped so neither pane can vanish.
-        let editor_w = px(*self.split_ratio.lock().unwrap_or_else(|e| e.into_inner()) * 900.0);
+        // The row width comes from the live window, never a constant: the
+        // plugin's size hint and the user resizing both leave any guess behind,
+        // and the panes must split the true width or they drift unequal.
+        let ratio = *self.split_ratio.lock().unwrap_or_else(|e| e.into_inner());
+        let row_w = (window.bounds().size.width / px(1.0) - 2.0).max(12.0);
+        let editor_w = px(ratio * (row_w - 12.0));
         div()
             .flex()
             .flex_row()
@@ -454,12 +471,21 @@ impl PluginWindowView {
     /// The window's input editor: a line-number gutter beside syntax-highlighted
     /// JSON text, with a caret drawn at its column. A click moves the caret.
     fn input_editor(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
-        // Empty: a placeholder and a caret, nothing else - no gutter of one
-        // number, no highlight block floating beside nothing.
+        // Empty: a placeholder and a blinking caret - and the whole pane is
+        // already the editor. A click anywhere parks the caret (there is only
+        // one place for it: the start), instead of the pane ignoring the
+        // mouse until text exists.
         if self.editor.text().is_empty() {
             return div()
                 .flex_col()
                 .size_full()
+                .cursor_text()
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|view: &mut Self, _e, _w, cx| {
+                        view.paste(cx);
+                    }),
+                )
                 .child(
                     div()
                         .flex()
@@ -470,48 +496,102 @@ impl PluginWindowView {
                         .text_color(color(theme.hint_text))
                         .child(SharedString::from(self.input_label.clone())),
                 )
-                .child(
+                .child({
+                    // Measure the text column's origin so the overlay caret
+                    // lands at the true first column, the same as the
+                    // populated branch does for its rows.
+                    let entity = cx.entity();
+                    let measure = gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _t, _window, cx: &mut gpui::App| {
+                            let origin = bounds.origin.x / px(1.0);
+                            entity.update(cx, |view, _| {
+                                if view.editor_origin_x != origin {
+                                    view.editor_origin_x = origin;
+                                }
+                            });
+                        },
+                    )
+                    .h(px(0.0));
                     div()
                         .flex()
-                        .items_center()
+                        .flex_1()
+                        .flex_col()
+                        .items_start()
                         .px(px(crate::gpui_window::INPUT_PADDING_X))
-                        .child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(18.0))
-                                .mx(px(0.5))
-                                .rounded(px(1.0))
-                                .bg(color(theme.input_text)),
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|view: &mut Self, _e, _w, cx| {
+                                view.editor.click(0);
+                                view.caret_display = 0.0;
+                                view.dragging = true;
+                                cx.notify();
+                            }),
                         )
+                        .on_mouse_move(cx.listener(|view: &mut Self, _e, _w, cx| {
+                            if view.dragging {
+                                view.editor.drag(0);
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|view: &mut Self, _e, _w, _c| {
+                                view.dragging = false;
+                            }),
+                        )
+                        .child(measure)
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .text_color(color(theme.hint_text))
-                                .child("输入 JSON…".to_string()),
-                        ),
-                );
+                                .flex()
+                                .items_center()
+                                // An explicit height: the overlay caret's
+                                // h_full resolves against it, and an auto-height
+                                // row leaves it 0 - the bar vanished in the
+                                // empty editor.
+                                .h(px(20.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(color(theme.hint_text))
+                                        .child("输入 JSON…".to_string()),
+                                )
+                                // Last child, so the caret paints OVER the
+                                // placeholder glyph it sits at - the first
+                                // column is exactly where that glyph begins,
+                                // and a bar underneath it would be invisible.
+                                .child(caret_overlay(
+                                    cx.entity(),
+                                    String::new(),
+                                    0,
+                                    theme.input_text,
+                                )),
+                        )
+                });
         }
 
         let lines: Vec<String> = self.editor.text().split('\n').map(String::from).collect();
 
-        // The gutter: one number per line.
+        // The gutter: one number per line, right-aligned against the text
+        // column - left-hanging digits read as their own column of content,
+        // hugging the code reads as chrome.
         let mut gutter = div().flex().flex_col().w(px(34.0));
         for (i, _line) in lines.iter().enumerate() {
             gutter = gutter.child(
                 div()
                     .h(px(20.0))
+                    .w_full()
+                    .text_right()
+                    .pr(px(6.0))
                     .text_size(px(11.5))
                     .text_color(color(theme.hint_text))
                     .child(SharedString::from((i + 1).to_string())),
             );
         }
 
-        // The text: each line highlighted, caret bar at its column. The caret
-        // is a global character count; each line needs its own offset so the
-        // bar can land mid-line, which is what a click sets.
-        // The bar is drawn at `caret_display`, which glides toward `caret`:
-        // the easing is what makes arrow keys feel smooth.
-        let display_caret = self.caret_display.round() as usize;
+        // The text: each line highlighted, the caret painted on top of it as
+        // an overlay (see `caret_overlay`). The caret is a global character
+        // count; each row owns the slice it can land in.
         // Measure the text column's true left edge, every frame, with a
         // zero-height canvas: mouse events arrive in window coordinates, and
         // this origin is what turns them into columns. Everything to the left
@@ -545,7 +625,6 @@ impl PluginWindowView {
                 })
                 .unwrap_or(false)
                 || is_current;
-            let line_caret = display_caret.saturating_sub(offset);
             // Each row handles its own click: gpui routes the event to the
             // row under the cursor, so there is no global y->line math to drift.
             // The row's own leading spaces are part of its text, so a click
@@ -595,22 +674,64 @@ impl PluginWindowView {
                         view.dragging = false;
                     }),
                 );
-            row = row.child(
-                json_highlighted(
-                    line,
-                    line_caret,
-                    is_current && !self.editor.is_select_all(),
-                    theme,
-                )
-                .font_family(SharedString::from("Menlo")),
-            );
+            row = row.child(json_highlighted(line, theme).font_family(SharedString::from("Menlo")));
+            // The caret is an overlay painted over the text (last child, so
+            // it lands on top), never an inline element: a bar that takes
+            // layout space shoves the characters after it sideways.
+            row = row.child(caret_overlay(
+                cx.entity(),
+                line.clone(),
+                offset,
+                theme.input_text,
+            ));
             body = body.child(row);
             offset += line.chars().count() + 1;
         }
 
+        // Below the last line the pane is still the editor: a click parks the
+        // caret at the end of the document, and a drag into the region lands
+        // the selection there. Without this filler only the text rows owned
+        // the mouse, and the blank rest of the pane ignored every click.
+        let end = text.chars().count();
+        let filler = div()
+            .flex_1()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view: &mut Self, _e, _w, cx| {
+                    view.editor.click(end);
+                    view.caret_display = end as f32;
+                    view.dragging = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |view: &mut Self, _e, _w, cx| {
+                if view.dragging {
+                    view.editor.drag(end);
+                    view.caret_display = end as f32;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|view: &mut Self, _e, _w, _c| {
+                    view.dragging = false;
+                }),
+            );
+        body = body.child(filler);
+
+        // The pane is the editor, all of it: the caret blinks on its half-second
+        // tick, right-click paste works in the blank space too, and the content
+        // row stretches the full height so the filler has somewhere to be.
         div()
             .flex_col()
             .size_full()
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|view: &mut Self, _e, _w, cx| {
+                    view.paste(cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -624,15 +745,9 @@ impl PluginWindowView {
             .child(
                 div()
                     .flex()
-                    .cursor_text()
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(|view: &mut Self, _e, _w, cx| {
-                            view.paste(cx);
-                        }),
-                    )
+                    .flex_1()
                     .child(gutter)
-                    .child(div().h(px(1.0)).bg(color(theme.separator)))
+                    .child(div().w(px(1.0)).bg(color(theme.separator)))
                     .child(body),
             )
     }
@@ -829,7 +944,7 @@ fn caret_line(input: &str, caret: usize) -> usize {
 /// Keys are the word before a colon outside a string; strings are quoted runs;
 /// numbers and punctuation get their own colors. A per-line walk rather than a
 /// full parser - enough to read a document at a glance.
-fn json_highlighted(line: &str, caret: usize, is_current: bool, theme: Theme) -> gpui::Div {
+fn json_highlighted(line: &str, theme: Theme) -> gpui::Div {
     let mut segments: Vec<(String, u32)> = Vec::new();
     let mut buf = String::new();
     let mut in_string = false;
@@ -898,54 +1013,85 @@ fn json_highlighted(line: &str, caret: usize, is_current: bool, theme: Theme) ->
         }
     }
 
-    // Build the row: each segment is split at the caret so the bar renders
-    // at any character position, not just between segments. Without this the
-    // bar only appeared at segment boundaries - and most segments are several
-    // characters, so the caret was almost never visible.
+    // Build the row: one colored div per segment, nothing else. The caret
+    // is painted over the row as an overlay (`caret_overlay`), never spliced
+    // into the text - an inline bar takes layout space and shoves every
+    // character after it sideways, which no real editor does.
     let mut row = div().flex().items_center();
-    let mut col = 0usize;
     for (text, seg_color) in segments.iter() {
-        if is_current && col < caret && col + text.chars().count() > caret {
-            // The caret falls inside this segment: split it.
-            let chars: Vec<char> = text.chars().collect();
-            let before: String = chars.iter().take(caret - col).collect();
-            let after: String = chars.iter().skip(caret - col).collect();
-            row = row.child(
-                div()
-                    .text_color(color(*seg_color))
-                    .child(SharedString::from(before)),
-            );
-            row = row.child(caret_bar(theme));
-            row = row.child(
-                div()
-                    .text_color(color(*seg_color))
-                    .child(SharedString::from(after)),
-            );
-        } else {
-            row = row.child(
-                div()
-                    .text_color(color(*seg_color))
-                    .child(SharedString::from(text.clone())),
-            );
-        }
-        col += text.chars().count();
-    }
-    if is_current && col == caret {
-        row = row.child(caret_bar(theme));
-    }
-    if is_current && segments.is_empty() && caret == 0 {
-        row = row.child(caret_bar(theme));
+        row = row.child(
+            div()
+                .text_color(color(*seg_color))
+                .child(SharedString::from(text.clone())),
+        );
     }
     row
 }
 
-fn caret_bar(theme: Theme) -> gpui::Div {
-    div()
-        .w(px(1.5))
-        .h(px(18.0))
-        .mx(px(0.5))
-        .rounded(px(1.0))
-        .bg(color(theme.input_text))
+/// The caret, as a zero-width canvas that paints a 1.5px bar OVER the row's
+/// text. Each row carries one for the slice of the document it owns
+/// (`offset..=offset + line length`); the canvas resolves the gliding
+/// `caret_display` column against the row's own line layout so the bar can
+/// land anywhere without the text ever moving. Blinking simply skips the
+/// paint - an overlay that is absent takes no space, so nothing shifts.
+fn caret_overlay(
+    entity: gpui::Entity<PluginWindowView>,
+    line: String,
+    offset: usize,
+    input_ink: u32,
+) -> gpui::Canvas<Option<gpui::Bounds<gpui::Pixels>>> {
+    gpui::canvas(
+        move |bounds, window, cx: &mut gpui::App| {
+            // `Entity::update` on `&mut App` returns the closure's value
+            // directly (no Result): the window is alive while it paints.
+            let target: Option<(usize, f32)> =
+                entity.update(cx, |view: &mut PluginWindowView, _| {
+                    if view.editor.is_select_all() {
+                        return None;
+                    }
+                    let display = view.caret_display.round() as usize;
+                    let line_len = line.chars().count();
+                    if display < offset || display > offset + line_len {
+                        return None;
+                    }
+                    // Blink off-beat: no quad at all. An overlay quad costs
+                    // no layout, so the off-beat leaves everything in place.
+                    if !view.caret_on {
+                        return None;
+                    }
+                    Some((display - offset, view.editor_origin_x))
+                });
+            target.map(|(col, origin_x)| {
+                // The layout speaks UTF-8 byte indices; the caret counts
+                // characters. Same mapping as `click_column`, inverted.
+                let byte = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
+                let run = gpui::TextRun {
+                    len: line.len(),
+                    font: gpui::font("Menlo"),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let layout =
+                    window
+                        .text_system()
+                        .layout_line(line.as_str(), px(13.0), &[run], None);
+                let x = origin_x + layout.x_for_index(byte) / px(1.0);
+                gpui::Bounds {
+                    origin: gpui::point(px(x), bounds.origin.y + px(1.0)),
+                    size: gpui::size(px(1.5), bounds.size.height - px(2.0)),
+                }
+            })
+        },
+        move |_, quad, window, _cx: &mut gpui::App| {
+            if let Some(bounds) = quad {
+                window.paint_quad(gpui::fill(bounds, color(input_ink)));
+            }
+        },
+    )
+    .w(px(0.0))
+    .h_full()
 }
 
 impl Drop for PluginWindowView {
@@ -974,13 +1120,16 @@ impl Render for PluginWindowView {
             // The window listener gets &mut App, not the view's Context: notify
             // through the entity id captured here.
             let entity = cx.entity_id();
-            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _win, cx| {
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, win, cx| {
                 if let Some((start_x, start_ratio)) =
                     *drag.lock().unwrap_or_else(|e| e.into_inner())
                 {
                     let dx = event.position.x / px(1.0) - start_x;
+                    // The ratio follows the true row width, the same measure
+                    // editor_pane uses, so a drag lands where the strip sits.
+                    let row_w = (win.bounds().size.width / px(1.0) - 2.0).max(24.0);
                     *ratio.lock().unwrap_or_else(|e| e.into_inner()) =
-                        (start_ratio + dx / 900.0).clamp(0.2, 0.8);
+                        (start_ratio + dx / (row_w - 12.0)).clamp(0.2, 0.8);
                     cx.notify(entity);
                 }
             });
@@ -1117,7 +1266,7 @@ impl Render for PluginWindowView {
                     }
                     self.tree_auto_expanded = true;
                 }
-                self.editor_pane(theme, cx)
+                self.editor_pane(theme, window, cx)
             })
     }
 }
@@ -1360,12 +1509,25 @@ fn tree_node_row(
     }
     // key + colon, then the value in its own color: a string is green, a
     // number amber, anything else plain - so a row reads as a type, not just
-    // text.
+    // text. The key and the value each carry their own click-to-copy: a
+    // clipboard wants the exact token, not the whole pair fused together.
     row = row.child(
         div()
             .text_size(px(12.5))
             .text_color(color(theme.json_key))
-            .child(SharedString::from(node.key.clone())),
+            .child(SharedString::from(node.key.clone()))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener({
+                    let key = node.key.clone();
+                    move |view: &mut PluginWindowView, _e, _w, c| {
+                        let _ = flint_platform::copy_to_clipboard(&key);
+                        view.copied_node = Some(key.clone());
+                        view.copied_at = Some(Instant::now());
+                        c.notify();
+                    }
+                }),
+            ),
     );
     row = row.child(
         div()
@@ -1390,26 +1552,21 @@ fn tree_node_row(
             div()
                 .text_size(px(11.5))
                 .text_color(color(value_color))
-                .child(SharedString::from(node.value.clone())),
+                .child(SharedString::from(node.value.clone()))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener({
+                        let value = node.value.clone();
+                        move |view: &mut PluginWindowView, _e, _w, c| {
+                            let _ = flint_platform::copy_to_clipboard(&value);
+                            view.copied_node = Some(value.clone());
+                            view.copied_at = Some(Instant::now());
+                            c.notify();
+                        }
+                    }),
+                ),
         );
     }
-    // Clicking a node copies it - its key for a container, its key=value for a
-    // leaf. No per-node buttons: two "复制" on every row is noise, and the row
-    // itself is the obvious thing to click.
-    let copy_text = if node.value.is_empty() {
-        node.key.clone()
-    } else {
-        format!("{}={}", node.key, node.value)
-    };
-    let copy_text_for_click = copy_text.clone();
-    row = row.on_mouse_down(
-        gpui::MouseButton::Left,
-        cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
-            let _ = flint_platform::copy_to_clipboard(&copy_text_for_click);
-            view.copied_node = Some(copy_text_for_click.clone());
-            c.notify();
-        }),
-    );
 
     // The node is a column: its row on top, its children stacked below. Without
     // this wrapper the children were appended to the same horizontal flex as the
