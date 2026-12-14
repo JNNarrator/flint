@@ -15,8 +15,9 @@ use std::time::Instant;
 use flint_host::Engine;
 use flint_protocol::{NoticeLevel, TreeNode, View, WindowEvent, WindowEventKind};
 use gpui::{
-    App, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    Styled, Window, div, prelude::*, px,
+    point, App, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 
 use crate::gpui_window::color;
@@ -24,6 +25,9 @@ use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 const WINDOW_WIDTH: f32 = 960.0;
+/// The line-number column's width. The click mapping adds this to the row's
+/// measured left edge to get the text column's origin, so both must agree.
+const GUTTER_W: f32 = 34.0;
 
 /// Everything a detached window needs to exist.
 ///
@@ -85,6 +89,16 @@ pub struct PluginWindowView {
     /// window coordinates; without the true origin every column computation
     /// drifts by whatever padding, gutter and splitter sit to the left.
     editor_origin_x: f32,
+    /// The editor line list's scroll handle: the wheel scrolls the pane and
+    /// caret motion scrolls the viewport to keep the caret visible.
+    editor_scroll: UniformListScrollHandle,
+    /// The tree pane's scroll handle: the wheel scrolls an overflowing tree.
+    tree_scroll: ScrollHandle,
+    /// Last seen scroll offsets of both panes, for synchronized scrolling:
+    /// whichever pane moved maps its progress onto the other. Cached so the
+    /// tick can tell "the user moved this pane" from "we just moved that one".
+    sync_editor_scroll: f32,
+    sync_tree_scroll: f32,
     /// Drag state for the splitter: where it started and what ratio that was.
     drag_start: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
     /// Nodes expanded in a tree view, keyed by their dotted path ("a.b.c"). A
@@ -196,6 +210,10 @@ impl PluginWindowView {
             caret_display: 0.0,
             dragging: false,
             editor_origin_x: 0.0,
+            editor_scroll: UniformListScrollHandle::new(),
+            tree_scroll: ScrollHandle::new(),
+            sync_editor_scroll: 0.0,
+            sync_tree_scroll: 0.0,
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tree_expanded: HashSet::new(),
             tree_search: String::new(),
@@ -258,6 +276,14 @@ impl PluginWindowView {
                         {
                             view.copied_node = None;
                             view.copied_at = None;
+                            dirty = true;
+                        }
+                        // Synchronized scrolling: whichever pane the user
+                        // just moved maps its progress (0..1 of its own
+                        // scrollable height) onto the other. Comparing both
+                        // panes against the cached offsets is what keeps the
+                        // two mappings from feeding back into each other.
+                        if view.sync_scrolling() {
                             dirty = true;
                         }
                         if dirty {
@@ -390,6 +416,11 @@ impl PluginWindowView {
                 }
             }
         }
+        // Keep the caret row in view: arrows, Home/End and edits all land on
+        // some line, and the viewport follows at Nearest distance.
+        let line = caret_line(self.editor.text(), self.editor.caret());
+        self.editor_scroll
+            .scroll_to_item(line, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -463,6 +494,7 @@ impl PluginWindowView {
         {
             self.editor.paste(&contents);
             self.queue();
+            self.follow_caret();
             cx.notify();
         }
     }
@@ -473,11 +505,58 @@ impl PluginWindowView {
     fn set_input(&mut self, text: &str, cx: &mut Context<Self>) {
         self.editor.set_text(text);
         self.caret_display = text.chars().count() as f32;
+        self.follow_caret();
         let _ = self.tx.send(text.to_string());
         let path = std::path::Path::new("/tmp/flint-plugin-input")
             .join(format!("{}.txt", sanitize(&self.source)));
         let _ = std::fs::write(&path, text);
         cx.notify();
+    }
+
+    /// Scroll the line list so the caret's row is visible. Called after any
+    /// edit that can move the caret far (paste, format) - the keyboard path
+    /// does the same at the end of `on_key`.
+    fn follow_caret(&mut self) {
+        let line = caret_line(self.editor.text(), self.editor.caret());
+        self.editor_scroll
+            .scroll_to_item(line, ScrollStrategy::Nearest);
+    }
+
+    /// Map whichever pane just scrolled onto the other, proportionally. True
+    /// when a pane moved and the other was re-positioned.
+    ///
+    /// GPUI scroll offsets run negative (scrolling down drives y toward
+    /// -max_offset), so the progress is read as -offset and written back
+    /// negated: a positive offset would clamp to zero and the pane would
+    /// never move.
+    fn sync_scrolling(&mut self) -> bool {
+        let editor_off =
+            -self.editor_scroll.0.borrow().base_handle.offset().y / px(1.0);
+        let tree_off = -self.tree_scroll.offset().y / px(1.0);
+        let editor_moved = (editor_off - self.sync_editor_scroll).abs() > 0.5;
+        let tree_moved = (tree_off - self.sync_tree_scroll).abs() > 0.5;
+        self.sync_editor_scroll = editor_off;
+        self.sync_tree_scroll = tree_off;
+
+        let editor_max = self.editor_scroll.0.borrow().base_handle.max_offset().y / px(1.0);
+        let tree_max = self.tree_scroll.max_offset().y / px(1.0);
+        if editor_moved && !tree_moved && editor_max > 1.0 && tree_max > 1.0 {
+            // The editor scrolled: the tree follows at the same progress.
+            let target = (editor_off / editor_max * tree_max).clamp(0.0, tree_max);
+            self.tree_scroll.set_offset(point(px(0.0), px(-target)));
+            return true;
+        }
+        if tree_moved && !editor_moved && editor_max > 1.0 && tree_max > 1.0 {
+            // The tree scrolled: the editor follows at the same progress.
+            let target = (tree_off / tree_max * editor_max).clamp(0.0, editor_max);
+            self.editor_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(-target)));
+            return true;
+        }
+        false
     }
 
     /// The window's input editor: a line-number gutter beside syntax-highlighted
@@ -588,178 +667,215 @@ impl PluginWindowView {
         // text outgrowing its 20px rows at large sizes.
         let row_h = editor_row_height(self.editor_font_size);
 
-        // The gutter: one number per line, right-aligned against the text
-        // column - left-hanging digits read as their own column of content,
-        // hugging the code reads as chrome.
-        let mut gutter = div().flex().flex_col().w(px(34.0));
-        for (i, _line) in lines.iter().enumerate() {
-            gutter = gutter.child(
-                div()
-                    .h(px(row_h))
-                    .w_full()
-                    .text_right()
-                    .pr(px(6.0))
-                    .text_size(px(self.editor_font_size as f32 - 1.5))
-                    .text_color(color(theme.hint_text))
-                    .child(SharedString::from((i + 1).to_string())),
-            );
-        }
-
-        // The text: each line highlighted, the caret painted on top of it as
-        // an overlay (see `caret_overlay`). The caret is a global character
-        // count; each row owns the slice it can land in.
-        // Measure the text column's true left edge, every frame, with a
-        // zero-height canvas: mouse events arrive in window coordinates, and
-        // this origin is what turns them into columns. Everything to the left
-        // (window padding, gutter, splitter) is invisible to the row itself.
-        let entity = cx.entity();
-        let measure = gpui::canvas(
-            |_, _, _| (),
-            move |bounds, _t, _window, cx: &mut gpui::App| {
-                let origin = bounds.origin.x / px(1.0);
-                entity.update(cx, |view, _| {
-                    if view.editor_origin_x != origin {
-                        view.editor_origin_x = origin;
-                    }
-                });
-            },
-        )
-        .h(px(0.0));
-        // min-h 0 + overflow hidden: a long document must not grow this column
-        // past the pane, or the click-through filler below the text ends up
-        // outside the window and the visible black area stops responding.
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_hidden()
-            .child(measure);
+        // Per-line start offsets: what slice of the document each row owns,
+        // for click mapping and the caret overlay. Computed once per frame.
+        let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
         let mut offset = 0usize;
-        let text = self.editor.text().to_string();
-        let sel = self.editor.selection_range();
-        for (i, line) in lines.iter().enumerate() {
-            let is_current = i == caret_line(&text, self.editor.caret());
-            // A selection covers the rows between its ends; a caret alone
-            // covers its own row.
-            let in_selection = sel
-                .map(|(lo, hi)| {
-                    let row_lo = caret_line(&text, lo);
-                    let row_hi = caret_line(&text, hi);
-                    i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
-                })
-                .unwrap_or(false)
-                || is_current;
-            // Each row handles its own click: gpui routes the event to the
-            // row under the cursor, so there is no global y->line math to drift.
-            // The row's own leading spaces are part of its text, so a click
-            // maps straight through the measured column origin.
-            // Owned copy: the click closures below outlive this loop iteration,
-            // and borrowing `line` from `lines` would dangle with it. Each
-            // closure gets its own clone.
-            let line_text = line.clone();
-            let line_text2 = line.clone();
-            let mut row = div()
-                .flex()
-                .items_center()
-                .text_size(px(self.editor_font_size as f32))
-                .h(px(row_h))
-                .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(
-                        move |view: &mut Self, event: &gpui::MouseDownEvent, window, cx| {
-                            let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = click_column(
-                                window,
-                                &line_text,
-                                x,
-                                view.editor_font_size as f32,
-                            );
-                            view.editor
-                                .click(offset + column.min(line_text.chars().count()));
-                            // A click is a jump, not a glide: the bar lands
-                            // where the pointer did, immediately.
-                            view.caret_display = view.editor.caret() as f32;
-                            view.dragging = true;
-                            cx.notify();
-                        },
-                    ),
-                )
-                .on_mouse_move(cx.listener(
-                    move |view: &mut Self, event: &gpui::MouseMoveEvent, window, cx| {
-                        if view.dragging {
-                            let x = event.position.x / px(1.0) - view.editor_origin_x;
-                            let column = click_column(
-                                window,
-                                &line_text2,
-                                x,
-                                view.editor_font_size as f32,
-                            );
-                            view.editor
-                                .drag(offset + column.min(line_text2.chars().count()));
-                            view.caret_display = view.editor.caret() as f32;
-                            cx.notify();
-                        }
-                    },
-                ))
-                .on_mouse_up(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view: &mut Self, _e, _w, _c| {
-                        view.dragging = false;
-                    }),
-                );
-            row = row.child(json_highlighted(line, theme).font_family(SharedString::from("Menlo")));
-            // The caret is an overlay painted over the text (last child, so
-            // it lands on top), never an inline element: a bar that takes
-            // layout space shoves the characters after it sideways.
-            row = row.child(caret_overlay(
-                cx.entity(),
-                line.clone(),
-                offset,
-                theme.input_text,
-            ));
-            body = body.child(row);
+        for line in &lines {
+            starts.push(offset);
             offset += line.chars().count() + 1;
         }
+        let text = self.editor.text().to_string();
+        let sel = self.editor.selection_range();
+        let caret_row = caret_line(&text, self.editor.caret());
+        let font_size = self.editor_font_size as f32;
 
+        // The line list, virtualized: only the visible rows are built, and the
+        // wheel scrolls the pane. Line numbers live in each row, so the gutter
+        // and the text can never drift apart while scrolling.
+        let entity = cx.entity();
+        let entity_fill = entity.clone();
+        let entity_drag_end = entity.clone();
+        let entity_up = entity.clone();
+        let list = uniform_list("editor-lines", lines.len(), {
+            let lines = lines;
+            let starts = starts;
+            let entity = entity;
+            move |range, _window, _cx| {
+                let range_start = range.start;
+                let mut out = Vec::with_capacity(range.len());
+                for i in range {
+                    let line = &lines[i];
+                    let offset = starts[i];
+                    let is_current = i == caret_row;
+                    // A selection covers the rows between its ends; a caret
+                    // alone covers its own row.
+                    let in_selection = sel
+                        .map(|(lo, hi)| {
+                            let row_lo = caret_line(&text, lo);
+                            let row_hi = caret_line(&text, hi);
+                            i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
+                        })
+                        .unwrap_or(false)
+                        || is_current;
+                    // Owned copies: the closures below outlive this loop
+                    // iteration, and borrowing would dangle with it.
+                    let line_text = line.clone();
+                    let line_text2 = line.clone();
+                    let entity_click = entity.clone();
+                    let entity_drag = entity.clone();
+                    let entity_overlay = entity.clone();
+
+                    // The first visible row measures the text column's true
+                    // left edge with a zero-size canvas: mouse events arrive
+                    // in window coordinates, and this origin is what turns
+                    // them into columns.
+                    let is_first = i == range_start;
+                    let mut row = div().flex().h(px(row_h)).overflow_hidden();
+                    if is_first {
+                        let entity = entity.clone();
+                        row = row.child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _t, _window, cx: &mut gpui::App| {
+                                    let origin =
+                                        bounds.origin.x / px(1.0) + GUTTER_W;
+                                    entity.update(cx, |view, _| {
+                                        if view.editor_origin_x != origin {
+                                            view.editor_origin_x = origin;
+                                        }
+                                    });
+                                },
+                            )
+                            .w(px(0.0))
+                            .h(px(0.0)),
+                        );
+                    }
+                    row = row
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            move |event: &gpui::MouseDownEvent, window, cx| {
+                                let (origin_x, font_size) = entity_click
+                                    .update(cx, |view, _| {
+                                        (view.editor_origin_x, view.editor_font_size as f32)
+                                    });
+                                let x = event.position.x / px(1.0) - origin_x;
+                                let column = click_column(window, &line_text, x, font_size);
+                                entity_click.update(cx, |view, cx| {
+                                    view.editor
+                                        .click(offset + column.min(line_text.chars().count()));
+                                    // A click is a jump, not a glide: the bar
+                                    // lands where the pointer did, immediately.
+                                    view.caret_display = view.editor.caret() as f32;
+                                    view.dragging = true;
+                                    cx.notify();
+                                });
+                                // The row handled it: the list's own
+                                // click-to-end listener must not fire too.
+                                cx.stop_propagation();
+                            },
+                        )
+                        .on_mouse_move(
+                            move |event: &gpui::MouseMoveEvent, window, cx| {
+                                let dragging =
+                                    entity_drag.update(cx, |view, _| view.dragging);
+                                if !dragging {
+                                    return;
+                                }
+                                let (origin_x, font_size) = entity_drag
+                                    .update(cx, |view, _| {
+                                        (view.editor_origin_x, view.editor_font_size as f32)
+                                    });
+                                let x = event.position.x / px(1.0) - origin_x;
+                                let column = click_column(window, &line_text2, x, font_size);
+                                entity_drag.update(cx, |view, cx| {
+                                    view.editor
+                                        .drag(offset + column.min(line_text2.chars().count()));
+                                    view.caret_display = view.editor.caret() as f32;
+                                    cx.notify();
+                                });
+                                cx.stop_propagation();
+                            },
+                        )
+                        .child(
+                            div()
+                                .w(px(GUTTER_W))
+                                .h(px(row_h))
+                                .flex_none()
+                                .text_right()
+                                .pr(px(6.0))
+                                .border_r_1()
+                                .border_color(color(theme.separator))
+                                .text_size(px(font_size - 1.5))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from((i + 1).to_string())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .text_size(px(font_size))
+                                .when(in_selection, |el| {
+                                    el.bg(color(theme.item_selected_bg))
+                                })
+                                .child(
+                                    json_highlighted(line, theme)
+                                        .font_family(SharedString::from("Menlo")),
+                                )
+                                // The caret is an overlay painted over the
+                                // text (last child, so it lands on top),
+                                // never an inline element: a bar that takes
+                                // layout space shoves the characters after
+                                // it sideways.
+                                .child(caret_overlay(
+                                    entity_overlay,
+                                    line.clone(),
+                                    offset,
+                                    theme.input_text,
+                                )),
+                        );
+                    out.push(row);
+                }
+                out
+            }
+        })
+        .track_scroll(&self.editor_scroll)
+        .flex_1()
+        .min_h(px(0.0))
+        .cursor_text()
         // Below the last line the pane is still the editor: a click parks the
         // caret at the end of the LAST LINE - not the very end of the text,
         // because a document ending in a newline puts that position on an
         // empty row the user cannot see below the text they read. Clicking the
         // black area is the imprecise way to say "go to the end of what is
-        // written", so that is where it must land.
-        let end = last_line_end(&text);
-        let filler = div()
-            .flex_1()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |view: &mut Self, _e, _w, cx| {
+        // written", so that is where it must land. Rows stop propagation, so
+        // this fires only on the blank space under the text.
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            move |_event, _window, cx| {
+                entity_fill.update(cx, |view, cx| {
+                    let end = last_line_end(view.editor.text());
                     view.editor.click(end);
                     view.caret_display = end as f32;
                     view.dragging = true;
                     cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(move |view: &mut Self, _e, _w, cx| {
+                });
+            },
+        )
+        .on_mouse_move(move |_event, _window, cx| {
+            entity_drag_end.update(cx, |view, cx| {
                 if view.dragging {
+                    let end = last_line_end(view.editor.text());
                     view.editor.drag(end);
                     view.caret_display = end as f32;
                     cx.notify();
                 }
-            }))
-            .on_mouse_up(
-                gpui::MouseButton::Left,
-                cx.listener(|view: &mut Self, _e, _w, _c| {
-                    view.dragging = false;
-                }),
-            );
-        body = body.child(filler);
+            });
+        })
+        .on_mouse_up(gpui::MouseButton::Left, move |_event, _window, cx| {
+            entity_up.update(cx, |view, _| {
+                view.dragging = false;
+            });
+        });
 
         // The pane is the editor, all of it: the caret blinks on its half-second
-        // tick, right-click paste works in the blank space too, and the content
-        // row stretches the full height so the filler has somewhere to be.
+        // tick, right-click paste works in the blank space too, and the list
+        // stretches the full height so it owns every scroll and click. The
+        // explicit `.flex()` matters: display defaults to block, and a block
+        // parent computes the list's height as 0 - an all-black pane.
         div()
+            .flex()
             .flex_col()
             .size_full()
             .cursor_text()
@@ -779,15 +895,7 @@ impl PluginWindowView {
                     .text_color(color(theme.hint_text))
                     .child(SharedString::from(self.input_label.clone())),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(gutter)
-                    .child(div().w(px(1.0)).bg(color(theme.separator)))
-                    .child(body),
-            )
+            .child(list)
     }
 
     /// The right pane: a search box over a tree, with expand-all / collapse-all.
@@ -866,18 +974,28 @@ impl PluginWindowView {
             );
         }
         if let Some(flint_protocol::View::Tree { root }) = &self.view {
-            pane = pane.child(div().flex_1().overflow_hidden().min_h(px(0.0)).child(
-                tree_node_row(
-                    root,
-                    String::new(),
-                    0,
-                    &self.tree_expanded,
-                    &query,
-                    theme,
-                    self.tree_font_size,
-                    cx,
-                ),
-            ));
+            // A scroll container, not a clip: the tree renders at its natural
+            // height and the wheel moves the viewport, so long documents stay
+            // reachable. tree_node_row stays recursive - node rows are of one
+            // height, but nesting state changes make virtualization churn.
+            pane = pane.child(
+                div()
+                    .id("tree-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_scroll()
+                    .track_scroll(&self.tree_scroll)
+                    .child(tree_node_row(
+                        root,
+                        String::new(),
+                        0,
+                        &self.tree_expanded,
+                        &query,
+                        theme,
+                        self.tree_font_size,
+                        cx,
+                    )),
+            );
         }
         pane
     }
