@@ -2744,6 +2744,68 @@ impl LauncherView {
             return;
         }
 
+        // Clipboard on whichever input has focus. The search field and
+        // plugin-page inputs have no caret model - the cursor is always at
+        // the end - so select-all is the whole text, ⌘X cuts it, and ⌘V
+        // appends: the Spotlight model. An empty field copies nothing.
+        let command = if cfg!(target_os = "macos") {
+            modifiers.cmd
+        } else {
+            modifiers.ctrl
+        };
+        if command && !modifiers.shift && !modifiers.alt {
+            match keystroke.key.as_str() {
+                "c" | "x" | "v" => {
+                    let page = self.state.page_owns_input();
+                    let text = if page {
+                        self.state.pages.active().state.input.clone()
+                    } else {
+                        self.state.input.clone()
+                    };
+                    match keystroke.key.as_str() {
+                        "c" => {
+                            if !text.is_empty() {
+                                let _ = flint_platform::copy_to_clipboard(&text);
+                            }
+                        }
+                        "x" => {
+                            if !text.is_empty() {
+                                let _ = flint_platform::copy_to_clipboard(&text);
+                            }
+                            if page {
+                                self.state.pages.active_mut().state.input.clear();
+                                self.queue_page_event();
+                            } else {
+                                self.state.input.clear();
+                                self.run_query(cx);
+                            }
+                        }
+                        _ => {
+                            if let Ok(contents) = flint_platform::clipboard_text()
+                                && !contents.is_empty()
+                            {
+                                if page {
+                                    self.state
+                                        .pages
+                                        .active_mut()
+                                        .state
+                                        .input
+                                        .push_str(&contents);
+                                    self.queue_page_event();
+                                } else {
+                                    self.state.input.push_str(&contents);
+                                    self.run_query(cx);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Backspace edits whichever input has focus.
         if keystroke.key == "backspace" {
             if self.state.page_owns_input() {

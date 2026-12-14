@@ -280,9 +280,79 @@ impl PluginWindowView {
                 self.close_requested = true;
                 window.remove_window();
             }
-            // Arrows move the caret. The input is hand-drawn, so without this
-            // the cursor is pinned at the end and editing in the middle is
-            // impossible.
+            // Word motion: Option+arrows on macOS, Ctrl+arrows on Windows.
+            // Skip the whitespace, then the word - the standard text-mate step.
+            _ if event.keystroke.key == "left" && is_word_modifier(&event.keystroke) => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.word_left();
+                cx.notify();
+            }
+            _ if event.keystroke.key == "right" && is_word_modifier(&event.keystroke) => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.word_right();
+                cx.notify();
+            }
+            // Line ends: ⌘←/→ on macOS, Home/End on Windows. Ctrl+Home/End on
+            // Windows and ⌘↑/↓ on macOS go to the document ends. Shift holds
+            // the anchor, so every motion doubles as a selection extension.
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "left" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.line_start_char();
+                cx.notify();
+            }
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "right" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.line_end_char();
+                cx.notify();
+            }
+            _ if is_modifier(&event.keystroke)
+                && matches!(event.keystroke.key.as_str(), "up" | "arrowup") =>
+            {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = 0;
+                cx.notify();
+            }
+            _ if is_modifier(&event.keystroke)
+                && matches!(event.keystroke.key.as_str(), "down" | "arrowdown") =>
+            {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = self.input.chars().count();
+                cx.notify();
+            }
+            _ if event.keystroke.key == "home" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = if is_modifier(&event.keystroke) {
+                    0
+                } else {
+                    self.line_start_char()
+                };
+                cx.notify();
+            }
+            _ if event.keystroke.key == "end" => {
+                if !event.keystroke.modifiers.shift {
+                    self.selection_anchor = None;
+                }
+                self.caret = if is_modifier(&event.keystroke) {
+                    self.input.chars().count()
+                } else {
+                    self.line_end_char()
+                };
+                cx.notify();
+            }
             // Arrows move the caret. gpui names them "left"/"right"; matching
             // both spellings costs nothing and survives a framework rename.
             "left" | "arrowleft" => {
@@ -346,13 +416,35 @@ impl PluginWindowView {
             // way to move text in or out is the toolbar - and a user who reaches
             // for ⌘C gets nothing.
             // Select all: the one editing shortcut a text editor cannot be
-            // without. The whole input becomes selected until the next edit.
+            // without. The whole input becomes selected until the next edit;
+            // the caret stays where it was, the selection is a separate fact.
             _ if is_modifier(&event.keystroke) && event.keystroke.key == "a" => {
                 self.select_all = true;
-                self.caret = 0;
                 cx.notify();
             }
-            _ if event.keystroke.modifiers.platform && event.keystroke.key == "c" => {
+            // Cut: the selection if there is one, otherwise the whole current
+            // line including its newline (the TextEdit convention).
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "x" => {
+                if let Some((lo, hi)) = self.selection_range() {
+                    let selected: String = self.input.chars().skip(lo).take(hi - lo).collect();
+                    let _ = flint_platform::copy_to_clipboard(&selected);
+                    self.delete_selection();
+                } else {
+                    let start = caret_line_start(&self.input, self.caret);
+                    let end = self.input[start..]
+                        .find('\n')
+                        .map_or(self.input.len(), |i| start + i + 1);
+                    let line = self.input[start..end].trim_end_matches('\n').to_string();
+                    let _ = flint_platform::copy_to_clipboard(&line);
+                    self.input.replace_range(start..end, "");
+                    self.caret = self.input[..start].chars().count();
+                    self.select_all = false;
+                    self.selection_anchor = None;
+                }
+                self.queue();
+                cx.notify();
+            }
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "c" => {
                 if self.select_all {
                     let _ = flint_platform::copy_to_clipboard(&self.input);
                 } else if let Some(anchor) = self.selection_anchor {
@@ -366,15 +458,23 @@ impl PluginWindowView {
                 }
                 cx.notify();
             }
-            _ if event.keystroke.modifiers.platform && event.keystroke.key == "v" => {
+            _ if is_modifier(&event.keystroke) && event.keystroke.key == "v" => {
                 self.paste(cx);
             }
-            // Enter breaks the line. Without this the key is a control key with no
-            // key_char, so it fell through to the typing branch and did nothing -
-            // a JSON document could never be multiline.
+            // Tab indents with two spaces: JSON never uses literal tabs, and a
+            // hard tab in a hand-drawn editor misaligns every row after it.
+            "tab" => {
+                self.delete_selection();
+                let before: String = self.input.chars().take(self.caret).collect();
+                let after: String = self.input.chars().skip(self.caret).collect();
+                self.input = format!("{before}  {after}");
+                self.caret += 2;
+                self.queue();
+                cx.notify();
+            }
+            // Enter breaks the line, replacing whatever is selected first.
             "enter" => {
-                self.select_all = false;
-                self.selection_anchor = None;
+                self.delete_selection();
                 let before: String = self.input.chars().take(self.caret).collect();
                 let after: String = self.input.chars().skip(self.caret).collect();
                 self.input = format!("{before}\n{after}");
@@ -382,16 +482,30 @@ impl PluginWindowView {
                 self.queue();
                 cx.notify();
             }
+            // Backspace deletes the selection when there is one - ⌘A then
+            // Del must empty the document, which is the editor behavior the
+            // user reached for - and only otherwise the character before
+            // the caret.
             "backspace" => {
-                self.select_all = false;
-                self.selection_anchor = None;
-                if self.caret > 0 {
+                if !self.delete_selection() && self.caret > 0 {
                     // Delete the character before the caret, keeping it in place
                     // relative to what is left of it.
                     let before: String = self.input.chars().take(self.caret - 1).collect();
                     let after: String = self.input.chars().skip(self.caret).collect();
                     self.input = before + &after;
                     self.caret -= 1;
+                }
+                self.queue();
+                cx.notify();
+            }
+            // Forward delete (fn+⌫ / Del on Windows): the selection, or the
+            // character after the caret.
+            "delete" => {
+                let len = self.input.chars().count();
+                if !self.delete_selection() && self.caret < len {
+                    let before: String = self.input.chars().take(self.caret).collect();
+                    let after: String = self.input.chars().skip(self.caret + 1).collect();
+                    self.input = format!("{before}{after}");
                 }
                 self.queue();
                 cx.notify();
@@ -406,8 +520,9 @@ impl PluginWindowView {
                     .filter(|c| !c.is_control())
                     .collect();
                 if !typed.is_empty() {
-                    self.select_all = false;
-                    self.selection_anchor = None;
+                    // Typing over a selection replaces it: collapse first, or
+                    // ⌘A then a letter would insert at the caret instead.
+                    self.delete_selection();
                     // Insert at the caret, not the end: typing in the middle of
                     // a document must edit the middle, not append.
                     let inserted: String = typed.into_iter().collect();
@@ -489,14 +604,10 @@ impl PluginWindowView {
 
     /// Paste the clipboard into the input at the caret.
     fn paste(&mut self, cx: &mut Context<Self>) {
-        // A paste over a select-all replaces the document, like every editor:
-        // without this, ⌘A ⌘V appended and left the old text in place.
-        if self.select_all {
-            self.input.clear();
-            self.caret = 0;
-            self.select_all = false;
-        }
-        self.selection_anchor = None;
+        // A paste replaces whatever is selected - select-all, a drag, or a
+        // shift-arrow run - like every editor. Without this ⌘A ⌘V appended
+        // and left the old text in place.
+        self.delete_selection();
         if let Ok(contents) = flint_platform::clipboard_text() {
             if contents.is_empty() {
                 return;
@@ -916,6 +1027,93 @@ fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         keystroke.modifiers.control
+    }
+}
+
+/// Word motion: Option+arrows on macOS, Ctrl+arrows on Windows. On Windows
+/// the plain Ctrl+arrow is the word shortcut, so it must not also be read as
+/// the line-end command modifier.
+fn is_word_modifier(keystroke: &gpui::Keystroke) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        keystroke.modifiers.alt && !keystroke.modifiers.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        keystroke.modifiers.control && !keystroke.modifiers.platform
+    }
+}
+
+impl PluginWindowView {
+    /// The active selection as (lo, hi) character offsets, if there is one:
+    /// select-all covers the whole document, a drag or shift-arrows cover
+    /// [anchor, caret).
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        if self.select_all {
+            return Some((0, self.input.chars().count()));
+        }
+        self.selection_anchor
+            .map(|a| (a.min(self.caret), a.max(self.caret)))
+    }
+
+    /// Delete the active selection and park the caret at its start. Every
+    /// edit - typing, Enter, Backspace, Delete, paste - collapses through
+    /// here first: an editor where ⌘A then Del keeps the text is not an
+    /// editor. Returns whether anything was removed.
+    fn delete_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.selection_range() else {
+            return false;
+        };
+        let before: String = self.input.chars().take(lo).collect();
+        let after: String = self.input.chars().skip(hi).collect();
+        self.input = format!("{before}{after}");
+        self.caret = lo;
+        self.select_all = false;
+        self.selection_anchor = None;
+        true
+    }
+
+    /// One word left of the caret: past the whitespace, then past the word.
+    fn word_left(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.caret;
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    /// One word right of the caret: past the whitespace, then the word.
+    fn word_right(&self) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.caret;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    /// The character offset of the start of the caret's line. The caret
+    /// counts characters while the line helper speaks UTF-8 bytes.
+    fn line_start_char(&self) -> usize {
+        self.input[..caret_line_start(&self.input, self.caret)]
+            .chars()
+            .count()
+    }
+
+    /// The character offset of the end of the caret's line, before the \n.
+    fn line_end_char(&self) -> usize {
+        let start = caret_line_start(&self.input, self.caret);
+        let end = self.input[start..]
+            .find('\n')
+            .map_or(self.input.len(), |i| start + i);
+        self.input[..end].chars().count()
     }
 }
 
