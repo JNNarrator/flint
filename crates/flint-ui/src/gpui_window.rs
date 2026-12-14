@@ -194,6 +194,9 @@ pub struct LauncherView {
 
 /// A plugin window that lives on its own.
 struct DetachedWindow {
+    /// The plugin that owns this window. One live window per plugin: the
+    /// strip lists two identical entries otherwise.
+    source: String,
     title: String,
     /// Flipped off by the window itself when it goes away.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2147,6 +2150,21 @@ impl LauncherView {
         // Detached mode hands the content to its own OS window. The launcher
         // keeps its search box and its page stack untouched.
         if detached {
+            // One live window per plugin: pressing Enter on the same entry
+            // again means "show me the one I have", not "open a second
+            // identical window". Two entries with the same title in the
+            // strip read as a bug because they are one.
+            if let Some(existing) = self.detached.iter().find(|window| {
+                window.source == owner
+                    && window.alive.load(std::sync::atomic::Ordering::Relaxed)
+            }) {
+                let handle = existing.handle;
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_view, window, _cx| window.activate_window());
+                }
+                return;
+            }
+
             let window_id = self.next_detached_id;
             self.next_detached_id += 1;
             let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2157,7 +2175,7 @@ impl LauncherView {
             // same spawn does run.
                     self.pending_plugin_open
                         .push(crate::plugin_window::WindowSpec {
-                            source: owner,
+                            source: owner.clone(),
                             window: window_id,
                             title: request.title,
                             input_label: request.input_label,
@@ -2175,6 +2193,7 @@ impl LauncherView {
             // more thing they opened. The handle, when it lands, is never
             // dereferenced before that, so a placeholder is safe.
             self.detached.push(DetachedWindow {
+                source: owner,
                 title,
                 alive,
                 handle: None,

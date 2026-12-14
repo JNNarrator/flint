@@ -895,13 +895,6 @@ impl PluginWindowView {
     }
 }
 
-#[derive(Clone, Copy)]
-enum TokenKind {
-    Key,
-    String,
-    Plain,
-}
-
 /// Every dotted path in the tree, for expand-all.
 fn collect_paths(node: &TreeNode, path: String, out: &mut HashSet<String>) {
     let self_path = if path.is_empty() {
@@ -1001,90 +994,117 @@ fn editor_row_height(font: u32) -> f32 {
     font as f32 + 7.0
 }
 
-/// One editor line: JSON syntax highlighted segment by segment.
+/// One line's runs, as (text, class) pairs. The classes are what the tests
+/// assert; `json_highlighted` turns them into colors.
 ///
-/// Keys are the word before a colon outside a string; strings are quoted runs;
-/// numbers and punctuation get their own colors. A per-line walk rather than a
-/// full parser - enough to read a document at a glance.
-fn json_highlighted(line: &str, theme: Theme) -> gpui::Div {
-    let mut segments: Vec<(String, u32)> = Vec::new();
-    let mut buf = String::new();
-    let mut in_string = false;
+/// What a run of a JSON line is, before it becomes a color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Key,
+    String,
+    Number,
+    Punct,
+    Plain,
+}
 
-    let flush =
-        |buf: &mut String, kind: TokenKind, theme: &Theme, segments: &mut Vec<(String, u32)>| {
-            if !buf.is_empty() {
-                let color = match kind {
-                    TokenKind::Key => theme.json_key,
-                    TokenKind::String => theme.json_string,
-                    TokenKind::Plain => theme.item_text,
-                };
-                segments.push((buf.clone(), color));
-                buf.clear();
-            }
-        };
-
-    for c in line.chars() {
-        match c {
-            '"' => {
-                // The word before this quote, if any, ends as plain: it is a
-                // key only when a colon follows it.
-                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
-                in_string = !in_string;
-                buf.push(c);
-            }
-            ':' if !in_string => {
-                // The buffer is the key: flush it as one, then the colon as
-                // punctuation. Without this keys rendered as plain white.
-                flush(&mut buf, TokenKind::Key, &theme, &mut segments);
-                segments.push((":".to_string(), theme.json_punct));
-            }
-            _ if in_string => {
-                buf.push(c);
-            }
-            _ if c.is_ascii_digit() => {
-                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
-                buf.push(c);
-            }
-            _ => {
-                flush(&mut buf, TokenKind::Plain, &theme, &mut segments);
-                if c.is_whitespace() {
-                    segments.push((c.to_string(), theme.item_text));
-                } else {
-                    segments.push((c.to_string(), theme.json_punct));
+/// Split one line of JSON into colored runs. Pure, so the tokenizer is tested
+/// without a window.
+///
+/// A quoted run is scanned whole, escapes included, so a `\"` inside a string
+/// does not flip an "inside a string" state and paint the rest of the line as
+/// a string; that parity bug is what made an escaped-quote document
+/// unreadable.
+fn json_tokens(line: &str) -> Vec<(String, TokenKind)> {
+    let mut tokens: Vec<(String, TokenKind)> = Vec::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // A quoted run: opening quote to its matching closer.
+        if c == '"' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
                 }
             }
+            let token: String = chars[start..i.min(chars.len())].iter().collect();
+            // A key is the quoted run directly followed by a colon.
+            let rest: String = chars[i.min(chars.len())..].iter().collect();
+            let kind = if rest.trim_start().starts_with(':') {
+                TokenKind::Key
+            } else {
+                TokenKind::String
+            };
+            tokens.push((token, kind));
+            continue;
         }
-    }
-    flush(
-        &mut buf,
-        if in_string {
-            TokenKind::String
-        } else {
-            TokenKind::Plain
-        },
-        &theme,
-        &mut segments,
-    );
-
-    // A run of digits is a number: the walk above cannot know whether a digit
-    // run ends until the next character, so reclassify whole-digit segments.
-    for seg in segments.iter_mut() {
-        if !seg.0.is_empty() && seg.0.chars().all(|c| c.is_ascii_digit()) {
-            seg.1 = theme.json_number;
+        // A number: digits, with the sign/point/exponent pieces JSON allows.
+        if c.is_ascii_digit()
+            || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_digit()
+                    || matches!(chars[i], '.' | '-' | '+' | 'e' | 'E'))
+            {
+                i += 1;
+            }
+            tokens.push((chars[start..i].iter().collect(), TokenKind::Number));
+            continue;
         }
+        // Punctuation.
+        if matches!(c, ':' | ',' | '{' | '}' | '[' | ']') {
+            tokens.push((c.to_string(), TokenKind::Punct));
+            i += 1;
+            continue;
+        }
+        // Whitespace and bare words (`true`, `false`, `null`) as plain text,
+        // merged into one run so a row is a handful of segments, not a hundred.
+        // The run stops before a digit or a sign that starts a number.
+        let start = i;
+        while i < chars.len()
+            && !matches!(chars[i], '"' | ':' | ',' | '{' | '}' | '[' | ']')
+            && !chars[i].is_ascii_digit()
+            && !(chars[i] == '-'
+                && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            i += 1;
+        }
+        tokens.push((chars[start..i].iter().collect(), TokenKind::Plain));
     }
+    tokens
+}
 
+/// One editor line: JSON syntax highlighted segment by segment.
+///
+/// Keys are the whole quoted run before a colon; string values, numbers and
+/// punctuation get their own colors. A per-line walk rather than a full parser
+/// - enough to read a document at a glance.
+fn json_highlighted(line: &str, theme: Theme) -> gpui::Div {
     // Build the row: one colored div per segment, nothing else. The caret
     // is painted over the row as an overlay (`caret_overlay`), never spliced
     // into the text - an inline bar takes layout space and shoves every
     // character after it sideways, which no real editor does.
     let mut row = div().flex().items_center();
-    for (text, seg_color) in segments.iter() {
+    for (text, kind) in json_tokens(line) {
+        let seg_color = match kind {
+            TokenKind::Key => theme.json_key,
+            TokenKind::String => theme.json_string,
+            TokenKind::Number => theme.json_number,
+            TokenKind::Punct => theme.json_punct,
+            TokenKind::Plain => theme.item_text,
+        };
         row = row.child(
             div()
-                .text_color(color(*seg_color))
-                .child(SharedString::from(text.clone())),
+                .text_color(color(seg_color))
+                .child(SharedString::from(text)),
         );
     }
     row
@@ -1729,4 +1749,109 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(line: &str) -> Vec<(String, TokenKind)> {
+        json_tokens(line)
+    }
+
+    #[test]
+    fn a_pair_splits_into_key_colon_and_string() {
+        let tokens = kinds(r#"  "a":"a""#);
+        let shape: Vec<(&str, TokenKind)> = tokens
+            .iter()
+            .map(|(text, kind)| (text.as_str(), *kind))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("  ", TokenKind::Plain),
+                ("\"a\"", TokenKind::Key),
+                (":", TokenKind::Punct),
+                ("\"a\"", TokenKind::String),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_escaped_quote_stays_inside_its_string() {
+        // THE parity bug: `\"` used to flip the in-string state and paint the
+        // rest of the line as a string. The whole quoted run is now one token.
+        let line = r#"  "p":"c:\\\"x\"","#;
+        let tokens = kinds(line);
+        let shape: Vec<(&str, TokenKind)> = tokens
+            .iter()
+            .map(|(text, kind)| (text.as_str(), *kind))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("  ", TokenKind::Plain),
+                (r#""p""#, TokenKind::Key),
+                (":", TokenKind::Punct),
+                (r#""c:\\\"x\"""#, TokenKind::String),
+                (",", TokenKind::Punct),
+            ]
+        );
+    }
+
+    #[test]
+    fn numbers_are_one_token_with_sign_point_and_exponent() {
+        let tokens = kinds(r#""n": -12.5e3"#);
+        assert_eq!(tokens.last().unwrap().0, "-12.5e3");
+        assert_eq!(tokens.last().unwrap().1, TokenKind::Number);
+    }
+
+    #[test]
+    fn bare_words_are_plain() {
+        let tokens = kinds("true");
+        assert_eq!(tokens, vec![("true".to_string(), TokenKind::Plain)]);
+    }
+
+    #[test]
+    fn an_unclosed_quote_is_a_string_and_does_not_panic() {
+        // Mid-typing: the user has opened a string and not closed it yet.
+        let tokens = kinds(r#""k": "abc"#);
+        assert_eq!(tokens.last().unwrap().1, TokenKind::String);
+    }
+
+    #[test]
+    fn chinese_keys_and_values_survive() {
+        let tokens = kinds(r#"  "键":"值""#);
+        let shape: Vec<(&str, TokenKind)> = tokens
+            .iter()
+            .map(|(text, kind)| (text.as_str(), *kind))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("  ", TokenKind::Plain),
+                ("\"键\"", TokenKind::Key),
+                (":", TokenKind::Punct),
+                ("\"值\"", TokenKind::String),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_line_end_skips_one_trailing_newline() {
+        // A click into the black area lands after the last visible character,
+        // not on the invisible empty row a trailing newline creates.
+        assert_eq!(last_line_end("a\nb\n"), 3);
+        assert_eq!(last_line_end("a\nb"), 3);
+        assert_eq!(last_line_end(""), 0);
+        assert_eq!(last_line_end("abc"), 3);
+    }
+
+    #[test]
+    fn row_height_scales_with_the_font() {
+        // The default 13px font rides a 20px row, the same as before the
+        // font became a setting.
+        assert_eq!(editor_row_height(13), 20.0);
+        assert!(editor_row_height(20) > editor_row_height(13));
+    }
 }
