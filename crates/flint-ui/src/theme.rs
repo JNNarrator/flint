@@ -76,18 +76,16 @@ impl GlassMode {
     ///    which makes the launcher unusable - so translucency is a tint, not a
     ///    window onto the desktop.
     ///
-    /// Note: GPUI's `WindowBackgroundAppearance::Blurred` does not appear to
-    /// produce an actual NSVisualEffectView blur on macOS 27 - the desktop shows
-    /// through sharp. Until that is resolved these modes differ by tint depth
-    /// and the highlight edge, not by blur. Raising alpha is what keeps the
-    /// result honest.
+    /// L3 lowers alpha slightly more than L2 because the light and shadow
+    /// overlays add visual depth without adding opacity - the panel itself can
+    /// be a touch more transparent and still read as solid enough for text.
     fn panel_alpha(self, appearance: Appearance) -> u32 {
         match (self, appearance) {
             (GlassMode::Solid, _) => 0xFF,
             (GlassMode::Frosted, Appearance::Dark) => 0xE6,
             (GlassMode::Frosted, Appearance::Light) => 0xF0,
-            (GlassMode::Glass, Appearance::Dark) => 0xD2,
-            (GlassMode::Glass, Appearance::Light) => 0xDE,
+            (GlassMode::Glass, Appearance::Dark) => 0xC8,
+            (GlassMode::Glass, Appearance::Light) => 0xD6,
         }
     }
 }
@@ -110,9 +108,17 @@ pub struct Theme {
     pub backdrop: u32,
     pub panel: u32,
     pub panel_border: u32,
-    /// The bright 1px edge along the top of a glass panel. This single line is
-    /// most of what separates "frosted" from "looks like glass".
+    /// The bright edge along the top of a glass panel. L3 makes this 2px and
+    /// brighter than L2's 1px.
     pub panel_highlight: u32,
+    /// White wash fading downward from the top — simulates light hitting the
+    /// glass surface. Five steps from ~12% to ~0%.
+    pub glass_top_glow: u32,
+    /// Dark wash rising from the bottom — simulates the refraction shadow.
+    /// Five steps from ~0% to ~8%.
+    pub glass_bottom_shadow: u32,
+    /// Subtle bright border on left/right edges — light catching the glass side.
+    pub glass_inner_glow: u32,
     pub input_text: u32,
     pub input_placeholder: u32,
     pub caret: u32,
@@ -152,12 +158,28 @@ impl Theme {
                 panel_border: if glass == GlassMode::Solid {
                     0xFFFFFF1A
                 } else {
-                    0xFFFFFF2E
+                    0xFFFFFF38
                 },
                 panel_highlight: if glass == GlassMode::Glass {
-                    0xFFFFFF5C
+                    0xFFFFFF80
                 } else {
                     0xFFFFFF14
+                },
+                // L3 overlays: white wash for top glow, dark for bottom shadow.
+                glass_top_glow: if glass == GlassMode::Glass {
+                    0xFFFFFF30
+                } else {
+                    0x00000000
+                },
+                glass_bottom_shadow: if glass == GlassMode::Glass {
+                    0x00000020
+                } else {
+                    0x00000000
+                },
+                glass_inner_glow: if glass == GlassMode::Glass {
+                    0xFFFFFF18
+                } else {
+                    0x00000000
                 },
                 input_text: 0xF5F5F7FF,
                 input_placeholder: 0x98989DFF,
@@ -183,12 +205,27 @@ impl Theme {
                 panel_border: if glass == GlassMode::Solid {
                     0x0000001A
                 } else {
-                    0x00000026
+                    0x00000038
                 },
                 panel_highlight: if glass == GlassMode::Glass {
-                    0xFFFFFFB0
+                    0xFFFFFFD0
                 } else {
                     0xFFFFFF80
+                },
+                glass_top_glow: if glass == GlassMode::Glass {
+                    0xFFFFFFFF
+                } else {
+                    0x00000000
+                },
+                glass_bottom_shadow: if glass == GlassMode::Glass {
+                    0x1C1C1E18
+                } else {
+                    0x00000000
+                },
+                glass_inner_glow: if glass == GlassMode::Glass {
+                    0xFFFFFFB0
+                } else {
+                    0x00000000
                 },
                 input_text: 0x1C1C1EFF,
                 input_placeholder: 0x8A8A90FF,
