@@ -17,19 +17,28 @@ use flint_protocol::Query;
 ///
 /// The tag keeps tests isolated: they run in parallel inside one process, so a
 /// pid-only directory would have them deleting each other's plugin mid-test.
+/// The staged binary's file name; it carries the .exe suffix on Windows,
+/// where the host appends the suffix to a suffix-less manifest entry, so
+/// the staged file and the spawn lookup must agree on the name.
+fn staged_binary() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "flint-plugin-example.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "flint-plugin-example"
+    }
+}
+
 fn plugin_dir(tag: &str) -> PathBuf {
+    let plugin_binary = staged_binary();
     let dir = std::env::temp_dir().join(format!("flint-e2e-plugin-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // The host appends .exe when the manifest entry has no suffix (Windows
-    // does not match a bare name to a file), so the copy must carry it too.
-    #[cfg(target_os = "windows")]
-    let plugin_binary = "flint-plugin-example.exe";
-    #[cfg(not(target_os = "windows"))]
-    let plugin_binary = "flint-plugin-example";
     std::fs::copy(
         env!("CARGO_BIN_EXE_flint-plugin-example"),
-        dir.join(plugin_binary),
+        dir.join(staged_binary()),
     )
     .unwrap();
     std::fs::copy(
@@ -226,8 +235,8 @@ fn a_plugin_without_ui_window_cannot_open_one() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(root.join("plugin.toml"), dir.join("plugin.toml")).unwrap();
     std::fs::copy(
-        root.join("flint-plugin-example"),
-        dir.join("flint-plugin-example"),
+        env!("CARGO_BIN_EXE_flint-plugin-example"),
+        dir.join(staged_binary()),
     )
     .unwrap();
 
@@ -281,11 +290,7 @@ fn a_declared_plugin_still_gets_its_window() {
     let nested = root.join("example");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::copy(dir.join("plugin.toml"), nested.join("plugin.toml")).unwrap();
-    std::fs::copy(
-        dir.join("flint-plugin-example"),
-        nested.join("flint-plugin-example"),
-    )
-    .unwrap();
+    std::fs::copy(root.join(staged_binary()), dir.join(staged_binary())).unwrap();
 
     let host = flint_host::Host::new(Some(root.clone()), None);
     host.discover();
