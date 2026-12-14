@@ -23,7 +23,7 @@ tracing.workspace = true
 # In 0.3.0 it is in default features, but we keep default-features = false
 # to avoid pulling in wayland/x11 on macOS.
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"], optional = true }
-gpui_platform = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", features = ["font-kit"], optional = true }
 global-hotkey = { workspace = true, optional = true }
 tray-icon = { version = "0.24", optional = true }
 # Needed by both native-window modules: macOS reads the NSView, Windows reads
