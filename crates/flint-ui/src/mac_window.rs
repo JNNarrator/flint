@@ -164,6 +164,25 @@ pub fn set_accessory_policy() -> bool {
     }
 }
 
+/// Keep AppKit's NSTouchBarFinder out of the way.
+///
+/// macOS 27's touch bar finder registers KVO on the app's window state and
+/// crashes (`_NSTouchBarFinderObservation invalidate` → removeObserver on an
+/// unregistered path → abort) when a window activation churns that state -
+/// every summon of the launcher was a coin flip on this system bug. An
+/// accessory launcher has no touch bar by construction, so the app states
+/// that plainly and the finder has nothing to observe.
+pub fn disable_touch_bar() -> bool {
+    unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return false;
+        }
+        let _: () = msg_send![app, setTouchBar: std::ptr::null_mut::<AnyObject>()];
+        true
+    }
+}
+
 /// Convenience for call sites that hold a `&Window` outside a borrow.
 pub fn hide(window: &Window) -> bool {
     hide_raw(native_handle(window))

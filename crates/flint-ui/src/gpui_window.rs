@@ -3310,6 +3310,9 @@ pub fn run(
         // GPUI sets a Regular activation policy during startup, which puts the
         // launcher in the Dock. Re-apply the accessory policy afterwards.
         crate::mac_window::set_accessory_policy();
+        // Keep AppKit's touch bar finder away: it crashes on window-activation
+        // churn (macOS 27 bug). An accessory launcher has no touch bar.
+        crate::mac_window::disable_touch_bar();
 
         // Carries the NSWindow handle out of the window-creation closure, which
         // runs before the controller loop is set up.
