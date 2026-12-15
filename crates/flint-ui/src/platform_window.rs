@@ -34,6 +34,9 @@ unsafe extern "system" {
     ) -> i32;
     fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+    fn GetCursorPos(lp_point: *mut POINT) -> i32;
+    fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut RECT) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
 }
 
 const SW_HIDE: i32 = 0;
@@ -49,6 +52,30 @@ const GWL_EXSTYLE: i32 = -20;
 /// to the same process as the launcher. Without this, all windows of the
 /// process share one taskbar button.
 const WS_EX_APPWINDOW: isize = 0x00040000;
+/// Left mouse button virtual key code.
+const VK_LBUTTON: i32 = 0x01;
+
+/// A POINT structure for GetCursorPos.
+#[repr(C)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+/// A RECT structure for GetWindowRect.
+#[repr(C)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Tracks whether the last tick saw a click outside the window. The macOS
+/// version uses a global event monitor; on Windows we poll in the tick
+/// instead: GetAsyncKeyState + GetCursorPos is cheaper than a low-level
+/// mouse hook and good enough for a launcher that hides on click-away.
+static CLICK_AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The HWND behind a GPUI window.
 fn hwnd(window: &Window) -> *mut c_void {
@@ -221,16 +248,54 @@ pub fn disable_touch_bar() -> bool {
 // thread. Windows has no global-click dismissal and no GCD, so the stubs
 // keep the build green while changing nothing about Windows behavior.
 
-/// Windows has no global NSEvent monitor equivalent wired up; dismissal on
-/// Windows keeps working through whatever the platform already does. Reports
-/// "not installed" rather than pretending.
+/// Windows has no global NSEvent monitor; we poll in the tick instead.
+/// Returns true: the polling path is always available.
 pub fn arm_global_click_monitor() -> bool {
-    false
+    true
 }
 
-/// No monitor is armed, so no click-away flag can ever be set.
+/// Cache the launcher's HWND for click-away polling. Called once on the main
+/// thread, before the controller loop starts ticking.
+pub fn arm_click_away_for_window(window: &Window) {
+    CLICK_AWAY_HWND.store(hwnd(window) as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The cached HWND for click-away polling.
+static CLICK_AWAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Consume the "the user clicked outside the launcher" flag.
+///
+/// On Windows: checks if the left mouse button is currently pressed AND
+/// the cursor is outside the cached window bounds. Both conditions must
+/// hold — a click inside the launcher is not a dismissal.
 pub fn take_click_away() -> bool {
-    false
+    let hwnd_val = CLICK_AWAY_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    if hwnd_val == 0 {
+        return false;
+    }
+    let handle = hwnd_val as *mut c_void;
+    unsafe {
+        // Is the left mouse button currently pressed?
+        let pressed = ((GetAsyncKeyState(VK_LBUTTON) as i32) & 0x8000) != 0;
+        if !pressed {
+            return false;
+        }
+        // Is the cursor outside the window?
+        let mut point = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        GetWindowRect(handle, &mut rect);
+        let inside = point.x >= rect.left
+            && point.x < rect.right
+            && point.y >= rect.top
+            && point.y < rect.bottom;
+        !inside
+    }
 }
 
 /// Non-activating panels are a macOS concept; a Windows popup reports itself

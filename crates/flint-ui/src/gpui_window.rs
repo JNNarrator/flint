@@ -3471,6 +3471,10 @@ pub fn run(
                     if !crate::mac_window::arm_global_click_monitor() {
                         tracing::warn!(target: "flint", "click-away monitor unavailable");
                     }
+                    #[cfg(target_os = "windows")]
+                    {
+                        crate::mac_window::arm_click_away_for_window(window);
+                    }
 
                     // No first tick here: running entity updates inside the
                     // build callback holds borrows that AppKit's keyboard

@@ -12,6 +12,8 @@ license = "MIT"
 maintainer = "JNNarrator"
 # 这是真实清单里声明的全部能力。少报比多报危险，所以照抄。
 capabilities = ["ui.window", "fs.read"]
+# 在 Windows 任务栏 / macOS 程序坞单独占一项，可独立关闭。
+standalone = true
 
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]
