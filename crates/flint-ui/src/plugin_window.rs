@@ -730,6 +730,8 @@ impl PluginWindowView {
                                     String::new(),
                                     0,
                                     theme.input_text,
+                                    0,
+                                    true,
                                 )),
                         )
                 });
@@ -906,6 +908,8 @@ impl PluginWindowView {
                                     line.clone(),
                                     offset,
                                     theme.input_text,
+                                    text.chars().count(),
+                                    i + 1 == lines.len(),
                                 )),
                         );
                     out.push(row);
@@ -1448,6 +1452,13 @@ fn caret_overlay(
     line: String,
     offset: usize,
     input_ink: u32,
+    // The document's character count: the caret can sit one past the last
+    // row's slice (a trailing newline puts it on an empty line the rows do
+    // not own), and the last row draws it at its own end then.
+    doc_len: usize,
+    // Whether this row is the document's last: only it may draw the
+    // end-of-document caret.
+    is_last: bool,
 ) -> gpui::Canvas<Option<gpui::Bounds<gpui::Pixels>>> {
     gpui::canvas(
         move |bounds, window, cx: &mut gpui::App| {
@@ -1462,7 +1473,13 @@ fn caret_overlay(
                     }
                     let display = view.caret_display.round() as usize;
                     let line_len = line.chars().count();
-                    if display < offset || display > offset + line_len {
+                    // The caret one past the last row's slice (the trailing
+                    // newline's empty line) belongs to the last row: it
+                    // draws at the row's end. Without this, Enter at the
+                    // end of the document leaves the caret invisible.
+                    let at_doc_end = is_last && display == doc_len;
+                    if !at_doc_end && (display < offset || display > offset + line_len)
+                    {
                         return None;
                     }
                     // Blink off-beat: no quad at all. An overlay quad costs
@@ -1471,7 +1488,7 @@ fn caret_overlay(
                         return None;
                     }
                     Some((
-                        display - offset,
+                        if at_doc_end { line_len } else { display - offset },
                         view.editor_origin_x,
                         view.editor_font_size as f32,
                     ))
