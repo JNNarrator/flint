@@ -1458,16 +1458,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flint-plugin-jsonfmt"
-version = "1.3.5"
-dependencies = [
- "flint-host",
- "flint-protocol",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "flint-protocol"
 version = "1.3.5"
 dependencies = [
