@@ -10,6 +10,18 @@
 2. 复制 [模板](plugins/TEMPLATE.toml)，填好字段。
 3. 提交 PR。合并后 CI 会重新生成 `index.json`，用户输入插件名即可安装。
 
+## 插件仓库约定
+
+每个插件一个独立仓库（jsonfmt 的实例：
+[JNNarrator/flint-plugin-jsonfmt](https://github.com/JNNarrator/flint-plugin-jsonfmt)），
+宿主仓库只当宿主和索引。仓库内保持统一结构，降低第三方接入成本：
+
+- `README.md` 三段式：安装（`flint plugin install <id>`）、开发（指向
+  `docs/插件开发.md`，只依赖 Spark Protocol 不链接宿主代码）、发布（打 tag →
+  上传 `.flintplugin` → 回宿主仓库登记条目）
+- `plugin.toml` 清单：id 全局唯一，capabilities 少报比多报危险
+- release 产物：`<id>-<版本>-<平台>.flintplugin`，随 `SHA256SUMS` 一起上传
+
 ## 为什么只存指针
 
 - **只有一种更新方式。** 插件在谁的仓库，更新就在谁的仓库；索引永远只是指向。

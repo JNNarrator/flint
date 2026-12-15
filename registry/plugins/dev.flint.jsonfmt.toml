@@ -6,7 +6,7 @@ repo = "https://github.com/JNNarrator/flint-plugin-jsonfmt"
 version = "0.1.0"
 # 插件版本和发版 tag 是两件事：这个产物挂在插件自己的 release 上。
 release = "v0.1.0"
-commit = "0fcd590"
+commit = "242ac69"
 protocol = 1
 license = "MIT"
 maintainer = "JNNarrator"
