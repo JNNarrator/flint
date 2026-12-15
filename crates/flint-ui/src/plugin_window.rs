@@ -815,7 +815,14 @@ impl PluginWindowView {
                     // in window coordinates, and this origin is what turns
                     // them into columns.
                     let is_first = i == range.start;
-                    let mut row = div().flex().h(px(row_h)).overflow_hidden();
+                    // Full width, not content width: a content-sized row
+                    // shrinks an empty line to gutter + caret width, and the
+                    // row's overflow mask then clips the caret off at the
+                    // gutter's edge - the "caret disappears after Enter" the
+                    // screenshot kept showing. Full-width rows also give the
+                    // selection highlight and the click hit area the entire
+                    // line, which is what a real editor draws.
+                    let mut row = div().flex().h(px(row_h)).overflow_hidden().w_full();
                     if is_first {
                         let entity = entity.clone();
                         row = row.child(
@@ -1477,9 +1484,10 @@ fn caret_overlay(
             // caret is placed against is the same one the text was drawn in.
             let target: Option<(usize, f32, f32)> =
                 entity.update(cx, |view: &mut PluginWindowView, _| {
-                    if view.editor.is_select_all() {
-                        return None;
-                    }
+                    // During select-all the caret stays drawn - it sits at
+                    // the selection's end, where the model parked it. A
+                    // caret that vanishes on ⌘A reads as the editor having
+                    // lost it.
                     let display = view.caret_display.round() as usize;
                     let line_len = line.chars().count();
                     // The caret one past the last row's slice (the trailing

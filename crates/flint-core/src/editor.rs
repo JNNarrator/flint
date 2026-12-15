@@ -124,10 +124,15 @@ impl EditorModel {
         self.anchor = None;
     }
 
-    /// `⌘A`: everything selected until the next edit or motion.
+    /// `⌘A`: everything selected until the next edit or motion. The
+    /// caret head sits at the selection's end, where every real editor
+    /// parks it - hiding the caret during select-all reads as the editor
+    /// having lost it.
     pub fn select_all(&mut self) {
         self.select_all = true;
         self.anchor = None;
+        self.caret = self.text.chars().count();
+        self.goal_column = None;
     }
 
     /// A mouse-down at a document offset: the caret moves there and a
@@ -416,6 +421,11 @@ impl EditorModel {
     /// keeps the text is not an editor.
     fn delete_selection(&mut self) -> bool {
         let Some((lo, hi)) = self.selection_range() else {
+            // A click parks the anchor on the caret for a drag that may
+            // never come; an edit is the proof it never did. Leave the
+            // anchor parked and the caret's next move turns it into a
+            // phantom range the following keystroke deletes.
+            self.anchor = None;
             return false;
         };
         self.splice(lo, hi, "");
@@ -593,6 +603,42 @@ mod tests {
         editor.click(5);
         editor.type_char('!');
         assert_eq!(editor.text(), "hello! world");
+    }
+
+    #[test]
+    fn newline_after_a_click_leaves_no_phantom_selection() {
+        // The parked anchor plus Enter's caret move must not become a
+        // selection: the next keystroke would delete the range and merge
+        // the lines the user just split.
+        let mut editor = EditorModel::new("hello world");
+        editor.click(5);
+        editor.newline();
+        assert_eq!(editor.selection_range(), None);
+        assert_eq!(editor.text(), "hello\n world");
+        editor.type_char('x');
+        assert_eq!(editor.text(), "hello\nx world");
+    }
+
+    #[test]
+    fn backspace_after_a_click_leaves_no_phantom_selection() {
+        let mut editor = EditorModel::new("hello");
+        editor.click(3);
+        editor.backspace();
+        assert_eq!(editor.selection_range(), None);
+        editor.type_char('x');
+        assert_eq!(editor.text(), "hexlo");
+    }
+
+    #[test]
+    fn select_all_parks_the_caret_at_the_documents_end() {
+        let mut editor = EditorModel::new("{\n  \"a\": 1\n}");
+        editor.click(2);
+        editor.select_all();
+        assert_eq!(editor.selection_range(), Some((0, 12)));
+        assert_eq!(editor.caret(), 12);
+        // The next edit still replaces the whole document.
+        editor.type_char('x');
+        assert_eq!(editor.text(), "x");
     }
 
     #[test]
