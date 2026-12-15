@@ -39,6 +39,16 @@ pub struct Manifest {
     /// it; the host does not override the choice.
     #[serde(default)]
     pub window: flint_protocol::WindowMode,
+    /// Whether this plugin wants its own taskbar (Windows) or Dock (macOS)
+    /// entry, independent of the launcher. A standalone plugin window can be
+    /// closed from the taskbar without hiding the launcher.
+    #[serde(default)]
+    pub standalone: bool,
+    /// Path to the plugin's icon, relative to the plugin directory. Used for
+    /// the taskbar/Dock entry when `standalone` is true. If absent, the
+    /// launcher's icon is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

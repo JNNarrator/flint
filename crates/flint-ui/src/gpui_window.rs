@@ -2241,12 +2241,12 @@ impl LauncherView {
         // Where the window lives is the plugin's declaration, not a host-wide
         // setting: a window whose UI does not fit the launcher's page cannot be
         // forced into it, and only the plugin knows which those are.
-        let detached = self
-            .host
-            .plugins()
-            .iter()
-            .find(|info| info.id == owner)
+        let plugins = self.host.plugins();
+        let plugin_info = plugins.iter().find(|info| info.id == owner);
+        let detached = plugin_info
             .is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
+        let standalone = plugin_info.is_some_and(|info| info.standalone);
+        let icon = plugin_info.and_then(|info| info.icon.clone());
 
         // Detached mode hands the content to its own OS window. The launcher
         // keeps its search box and its page stack untouched.
@@ -2287,6 +2287,8 @@ impl LauncherView {
                             editor_font_size: self.editor_font_size,
                             tree_font_size: self.tree_font_size,
                             alive: alive.clone(),
+                            standalone,
+                            icon,
                         });
             let _ = cx;
             // Fire-and-forget: `open` consumes the async open task itself.

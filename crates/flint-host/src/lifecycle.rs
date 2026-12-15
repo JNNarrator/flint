@@ -57,6 +57,10 @@ pub struct PluginInfo {
     pub dir: PathBuf,
     /// Where this plugin's window lives, declared by its manifest.
     pub window: flint_protocol::WindowMode,
+    /// Whether this plugin wants its own taskbar/Dock entry.
+    pub standalone: bool,
+    /// The plugin's icon path, if declared.
+    pub icon: Option<PathBuf>,
 }
 
 struct Loaded {
@@ -179,6 +183,8 @@ impl PluginManager {
             state: PluginState::Enabled,
             dir: dir.to_path_buf(),
             window: manifest.window,
+            standalone: manifest.standalone,
+            icon: manifest.icon.as_ref().map(|p| dir.join(p)),
         };
         self.plugins
             .lock()
@@ -206,6 +212,8 @@ impl PluginManager {
             state: PluginState::Failed(error.to_string()),
             dir: dir.to_path_buf(),
             window: manifest.window,
+            standalone: manifest.standalone,
+            icon: manifest.icon.as_ref().map(|p| dir.join(p)),
         };
         self.plugins
             .lock()

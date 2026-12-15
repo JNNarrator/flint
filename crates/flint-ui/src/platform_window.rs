@@ -32,6 +32,8 @@ unsafe extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
+    fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
 }
 
 const SW_HIDE: i32 = 0;
@@ -41,6 +43,12 @@ const HWND_NOTOPMOST: *mut c_void = -2isize as *mut c_void;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
+/// Extended window style index.
+const GWL_EXSTYLE: i32 = -20;
+/// Makes the window appear as a separate taskbar button, even if it belongs
+/// to the same process as the launcher. Without this, all windows of the
+/// process share one taskbar button.
+const WS_EX_APPWINDOW: isize = 0x00040000;
 
 /// The HWND behind a GPUI window.
 fn hwnd(window: &Window) -> *mut c_void {
@@ -184,6 +192,23 @@ pub fn lower_below_input_method(_window: &Window) -> bool {
 /// application-wide setting.
 pub fn set_accessory_policy() -> bool {
     false
+}
+
+/// Make a window appear as its own taskbar entry, independent of the launcher.
+///
+/// Sets `WS_EX_APPWINDOW` on the window's extended style. Without this, all
+/// windows of the process share one taskbar button; with it, the window gets
+/// its own button that can be closed independently.
+pub fn set_standalone_taskbar(window: &Window) -> bool {
+    let handle = hwnd(window);
+    if handle.is_null() {
+        return false;
+    }
+    unsafe {
+        let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style | WS_EX_APPWINDOW);
+    }
+    true
 }
 
 /// Windows has no touch bar to keep AppKit's finder away from.

@@ -19,7 +19,8 @@
 - `README.md` 三段式：安装（`flint plugin install <id>`）、开发（指向
   `docs/插件开发.md`，只依赖 Spark Protocol 不链接宿主代码）、发布（打 tag →
   上传 `.flintplugin` → 回宿主仓库登记条目）
-- `plugin.toml` 清单：id 全局唯一，capabilities 少报比多报危险
+- `plugin.toml` 清单：id 全局唯一，capabilities 少报比多报危险。
+  新增字段：`standalone`（是否在任务栏/程序坞单独占一项）、`icon`（插件图标路径）。
 - release 产物：`<id>-<版本>-<平台>.flintplugin`，随 `SHA256SUMS` 一起上传
 
 ## 为什么只存指针

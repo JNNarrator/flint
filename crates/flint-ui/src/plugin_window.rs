@@ -50,11 +50,11 @@ pub struct WindowSpec {
     /// Font size for the tree pane.
     pub tree_font_size: u32,
     /// Set to false when the window goes away.
-    ///
-    /// The launcher keeps a handle to every detached window so the strip can
-    /// list them. Without a flag it would keep offering windows that no longer
-    /// exist, because GPUI gives no "this handle is dead" query.
     pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this plugin wants its own taskbar/Dock entry.
+    pub standalone: bool,
+    /// The plugin's icon path, if declared.
+    pub icon: Option<std::path::PathBuf>,
 }
 
 pub struct PluginWindowView {
@@ -134,6 +134,10 @@ pub struct PluginWindowView {
     close_requested: bool,
     /// Flipped off in `Drop`, which is what tells the launcher to forget it.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this plugin wants its own taskbar/Dock entry.
+    standalone: bool,
+    /// The plugin's icon path, if declared.
+    icon: Option<std::path::PathBuf>,
 }
 
 impl PluginWindowView {
@@ -153,6 +157,8 @@ impl PluginWindowView {
             editor_font_size,
             tree_font_size,
             alive,
+            standalone,
+            icon,
         } = spec;
         let _ = appearance;
         let (tx, request_rx) = std::sync::mpsc::channel::<String>();
@@ -240,6 +246,8 @@ impl PluginWindowView {
             rx,
             close_requested: false,
             alive,
+            standalone,
+            icon,
         };
 
         view.start_timers(cx);
@@ -2083,6 +2091,13 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         },
         move |window, cx| {
             window.activate_window();
+            // A standalone plugin gets its own taskbar entry on Windows.
+            if spec.standalone {
+                #[cfg(target_os = "windows")]
+                {
+                    crate::mac_window::set_standalone_taskbar(window);
+                }
+            }
             let view = cx.new(|cx| PluginWindowView::new(engine, spec_for_view, cx));
             // A window you have to click into before typing is a window that
             // feels broken. Focus the input the moment it appears.

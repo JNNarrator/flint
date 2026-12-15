@@ -1,5 +1,14 @@
 # 变更日志
 
+## Unreleased
+
+**插件独立任务栏条目。**
+
+- `plugin.toml` 新增 `standalone`（bool）和 `icon`（路径）两个字段
+- 声明 `standalone = true` 的插件在 Windows 任务栏 / macOS 程序坞单独占一项，可独立关闭
+- 宿主退出时插件窗口随之退出（宿主仍是父进程）
+- jsonfmt 插件应声明 `standalone = true` 以获得独立任务栏条目
+
 ## 1.3.6 · 2026-12-15
 
 **插件独立建仓，宿主只做索引。**
