@@ -186,6 +186,11 @@ pub fn set_accessory_policy() -> bool {
     false
 }
 
+/// Windows has no touch bar to keep AppKit's finder away from.
+pub fn disable_touch_bar() -> bool {
+    false
+}
+
 // --- watcher-thread surface -------------------------------------------------
 // These mirror the macOS functions the summon path calls from the watcher
 // thread. Windows has no global-click dismissal and no GCD, so the stubs
