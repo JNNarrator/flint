@@ -167,10 +167,12 @@ pub struct LauncherView {
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
     /// Detached-window opens requested by plugins, deferred to the next
-    /// controller tick. Tasks spawned from event callbacks never run in
-    /// this gpui build; spawned from the frame tick they do - so the open
-    /// must happen there.
+    /// controller tick (opening from an event callback spawns a task that
+    /// never runs in this gpui build).
     pending_plugin_open: Vec<crate::plugin_window::WindowSpec>,
+    /// The registry index, fetched when the user asks for updates. `None`
+    /// means "not fetched yet" or "fetch failed".
+    registry_index: Option<flint_host::registry::Index>,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
     /// Plugin windows that live in their own OS window.
@@ -324,6 +326,7 @@ impl LauncherView {
             tree_font_size: settings.tree_font_size,
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
+            registry_index: None,
             notice_until: None,
             focus_prompt: false,
             prompts,
@@ -891,8 +894,9 @@ impl Render for LauncherView {
                     .find(|(id, _)| *id == info.id)
                     .map(|(_, list)| list.clone())
                     .unwrap_or_default();
+                let new_version = self.update_available(info);
                 body = body.child(
-                    plugin_row(info, &allowed, index == selected, theme, index, cx)
+                    plugin_row(info, &allowed, index == selected, theme, index, new_version, cx)
                         .id(("plugin", index))
                         .cursor_pointer(),
                 );
@@ -1526,6 +1530,13 @@ fn glass_overlay(theme: Theme) -> impl IntoElement {
     overlay.child(left_glow).child(right_glow).child(top_highlight)
 }
 
+/// A staging directory for plugin downloads, cleaned up on next launch.
+fn data_dir_tmp() -> std::path::PathBuf {
+    let dir = flint_platform::data_dir().join("staging");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// The strip of open pages under the search box.
 ///
 /// Deliberately thin: it is orientation, not content. Only the pages other than
@@ -1658,6 +1669,7 @@ fn plugin_row(
     selected: bool,
     theme: Theme,
     index: usize,
+    new_version: Option<String>,
     cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
     let state = match info.state {
@@ -1734,7 +1746,11 @@ fn plugin_row(
                                 } else {
                                     theme.item_text
                                 }))
-                                .child(format!("{}  {}", info.name, info.version).to_string()),
+                                .child(if let Some(new_ver) = &new_version {
+                                    format!("{}  {} → {}", info.name, info.version, new_ver).to_string()
+                                } else {
+                                    format!("{}  {}", info.name, info.version).to_string()
+                                }),
                         )
                         .child(
                             div()
@@ -2536,6 +2552,79 @@ impl LauncherView {
         }
     }
 
+    /// Fetch the registry index from the main repo. Called when the user
+    /// presses "u" on the plugin page. Cached in `registry_index` so the
+    /// plugin rows can show which plugins have updates available.
+    fn fetch_registry_index(&mut self) {
+        let data_dir = flint_platform::data_dir();
+        match flint_host::registry_client::index(&data_dir, true) {
+            Ok(index) => {
+                self.registry_index = Some(index);
+                self.notify("已拉取最新插件列表");
+            }
+            Err(error) => {
+                self.notify(format!("拉取失败: {error}"));
+            }
+        }
+    }
+
+    /// Update the plugin at `index` to the version in the registry index.
+    /// Fetches the index first if not already cached, then installs.
+    fn update_plugin_at(&mut self, index: usize) {
+        let Some(info) = self.host.plugins().get(index).cloned() else {
+            return;
+        };
+        self.state.pages.active_mut().state.selection = index;
+
+        // Ensure we have the index.
+        if self.registry_index.is_none() {
+            self.fetch_registry_index();
+        }
+        let Some(index) = self.registry_index.as_ref() else {
+            self.notify("请先拉取插件列表（按 U）");
+            return;
+        };
+        let Some(entry) = index.get(&info.id) else {
+            self.notify("索引里没有这个插件");
+            return;
+        };
+        if entry.version == info.version {
+            self.notify(format!("{} 已是最新", info.name));
+            return;
+        }
+
+        // Install the update.
+        let plugins_dir = flint_platform::plugins_dir();
+        let staging = data_dir_tmp();
+        match flint_host::registry_client::install(
+            entry,
+            flint_platform::platform_key(),
+            &plugins_dir,
+            &staging,
+            true,
+        ) {
+            Ok(_manifest) => {
+                self.notify(format!("{} 已更新到 {}", info.name, entry.version));
+                // Reload plugins so the new version is picked up.
+                self.host.discover();
+            }
+            Err(error) => {
+                self.notify(format!("更新失败: {error}"));
+            }
+        }
+    }
+
+    /// Check if a plugin has an update available in the registry index.
+    fn update_available(&self, info: &flint_host::PluginInfo) -> Option<String> {
+        let index = self.registry_index.as_ref()?;
+        let entry = index.get(&info.id)?;
+        if entry.version != info.version {
+            Some(entry.version.clone())
+        } else {
+            None
+        }
+    }
+
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
         // Cloned because opening a window mutates the page stack while the
         // item is still in use.
@@ -2853,19 +2942,29 @@ impl LauncherView {
                     cx.notify();
                     return;
                 }
-                "enter" => {
-                    let selected = self.state.pages.active().state.selection;
-                    self.toggle_plugin_at(selected);
-                    cx.notify();
-                    return;
-                }
-                // Delete removes the selected plugin entirely. It is destructive,
-                // but so is the "移除" button beside it: both are deliberate,
-                // and a plugin the user wants gone must be removable from the
-                // page that lists it.
                 "delete" => {
                     let selected = self.state.pages.active().state.selection;
                     self.remove_plugin_at(selected);
+                    cx.notify();
+                    return;
+                }
+                "u" => {
+                    self.fetch_registry_index();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    let selected = self.state.pages.active().state.selection;
+                    // If the selected plugin has an update available, Enter updates
+                    // it instead of toggling. Otherwise Enter toggles as before.
+                    let plugins = self.host.plugins();
+                    if let Some(info) = plugins.get(selected)
+                        && self.update_available(info).is_some()
+                    {
+                        self.update_plugin_at(selected);
+                    } else {
+                        self.toggle_plugin_at(selected);
+                    }
                     cx.notify();
                     return;
                 }
@@ -3169,7 +3268,7 @@ fn footer(
     };
     let text = if plugins {
         format!(
-            "{} 选择 · {} 启停 · Del 移除 · {} 返回",
+            "{} 选择 · {} 启停/更新 · Del 移除 · U 拉取列表 · {} 返回",
             hint(Action::MoveDown, "↓"),
             hint(Action::Open, "⏎"),
             hint(Action::Dismiss, "Esc"),
@@ -3830,11 +3929,12 @@ fn controller_tick(
     }
 
     // Re-arm for the next frame.
-    // The caret blinks on the frame clock: one toggle per ~31 frames.
+    // The caret blinks on the frame clock: one toggle per ~60 frames
+    // (about 1 second at 60fps). 31 was too fast and read as "always on".
     if state
         .ticks
         .load(std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(31)
+        .is_multiple_of(60)
     {
         state.view.update(cx, |view, cx| {
             view.caret_on = !view.caret_on;
