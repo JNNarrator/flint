@@ -1411,6 +1411,7 @@ impl Render for LauncherView {
             .border_color(color(theme.panel_border))
             .shadow_2xl()
             .overflow_hidden()
+            .child(glass_overlay(theme))
             .child(body_row)
             .child(footer(
                 theme,
@@ -1423,6 +1424,106 @@ impl Render for LauncherView {
             ))
             .into_any_element()
     }
+}
+
+/// L3 liquid-glass overlay: layered semi-transparent divs that simulate the
+/// visual cues of real glass without a shader.
+///
+/// Real refraction needs a custom shader, which GPUI's paint pipeline does not
+/// expose. What this does instead is stack the cues that make glass *read* as
+/// glass:
+///
+/// 1. **Top light gradient** — a white wash fading downward (5 steps), as if
+///    light is hitting the glass surface from above.
+/// 2. **Bottom shadow gradient** — a dark wash rising from the bottom edge
+///    (5 steps), simulating the refraction shadow glass casts on itself.
+/// 3. **Inner glow** — a subtle bright border on the left and right edges,
+///    catching light that passes through the glass side.
+/// 4. **Thick highlight** — a 2px bright line at the very top (thicker than
+///    L2's 1px), the strongest single cue.
+///
+/// The overlay is absolutely positioned to cover the full panel, rendered
+/// behind the content (it is the first child), and clipped by the panel's
+/// `overflow_hidden` + `rounded` corners.
+fn glass_overlay(theme: Theme) -> impl IntoElement {
+    if theme.glass != crate::theme::GlassMode::Glass {
+        return div();
+    }
+
+    let top_glow = theme.glass_top_glow;
+    let bottom_shadow = theme.glass_bottom_shadow;
+    let inner_glow = theme.glass_inner_glow;
+    let highlight = theme.panel_highlight;
+
+    // Top glow gradient: 5 thin horizontal bands, each 4px tall, fading
+    // downward from ~30% to ~0% of the base glow colour.
+    let top_bands: Vec<gpui::Div> = (0..5u32).map(|i| {
+        let opacity = 1.0 - (i as f32 / 5.0) * 0.85;
+        let alpha = ((top_glow & 0xFF) as f32 * opacity / 255.0) as u8;
+        let c = (top_glow & 0xFFFFFF00) | alpha as u32;
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w_full()
+            .h(px(4.0))
+            .bg(color(c))
+    }).collect();
+
+    // Bottom shadow gradient: 5 thin horizontal bands, each 4px tall, rising
+    // from ~0% to ~100% of the base shadow colour.
+    let bottom_bands: Vec<gpui::Div> = (0..5u32).map(|i| {
+        let opacity = (i as f32 / 5.0) * 0.85;
+        let alpha = ((bottom_shadow & 0xFF) as f32 * opacity / 255.0) as u8;
+        let c = (bottom_shadow & 0xFFFFFF00) | alpha as u32;
+        div()
+            .absolute()
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .w_full()
+            .h(px(4.0))
+            .bg(color(c))
+    }).collect();
+
+    // Inner glow: 1px bright strips on left and right edges.
+    let left_glow = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .h_full()
+        .w(px(1.0))
+        .bg(color(inner_glow));
+    let right_glow = div()
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .h_full()
+        .w(px(1.0))
+        .bg(color(inner_glow));
+
+    // Thick highlight: 2px bright line at the very top.
+    let top_highlight = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h(px(2.0))
+        .bg(color(highlight));
+
+    let mut overlay = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .w_full()
+        .h_full()
+        .overflow_hidden();
+    for band in top_bands {
+        overlay = overlay.child(band);
+    }
+    for band in bottom_bands {
+        overlay = overlay.child(band);
+    }
+    overlay.child(left_glow).child(right_glow).child(top_highlight)
 }
 
 /// The strip of open pages under the search box.
