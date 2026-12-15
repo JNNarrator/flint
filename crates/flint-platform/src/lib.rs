@@ -323,9 +323,11 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "windows")]
 pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .status()
         .map(|_| ())
 }
@@ -370,10 +372,12 @@ pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
 #[cfg(target_os = "windows")]
 pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::windows::process::CommandExt;
     // `clip` ships with Windows; passing stdin avoids quoting the text into a
     // command line, where a quote or newline would corrupt it.
     let mut child = std::process::Command::new("clip")
         .stdin(std::process::Stdio::piped())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .spawn()?;
     if let Some(stdin) = child.stdin.as_mut() {
         stdin.write_all(text.as_bytes())?;
@@ -398,8 +402,10 @@ pub fn clipboard_text() -> std::io::Result<String> {
 
 #[cfg(target_os = "windows")]
 pub fn clipboard_text() -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .output()?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -533,8 +539,10 @@ pub fn list_processes() -> std::io::Result<Vec<ProcessInfo>> {
 
 #[cfg(windows)]
 pub fn list_processes() -> std::io::Result<Vec<ProcessInfo>> {
+    use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("tasklist")
         .args(["/fo", "csv", "/nh"])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(parse_process_list(&text))
@@ -595,8 +603,10 @@ pub fn kill_process(pid: u32) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn kill_process(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
     let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string()])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
         .status()?;
     if status.success() {
         Ok(())

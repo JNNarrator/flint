@@ -213,12 +213,16 @@ impl Sidecar {
             // Plugin stderr goes to the host's stderr: a plugin that fails to
             // start should be diagnosable, not silent.
             .stderr(Stdio::inherit());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
 
         let mut child = command.spawn().map_err(|source| SidecarError::Spawn {
             entry: entry.display().to_string(),
             source,
         })?;
-
         let stdin = child.stdin.take().ok_or(SidecarError::Closed)?;
         let stdout = child.stdout.take().ok_or(SidecarError::Closed)?;
 
@@ -322,6 +326,11 @@ impl Sidecar {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
 
         let mut child = command.spawn().map_err(|source| SidecarError::Spawn {
             entry: entry.display().to_string(),
