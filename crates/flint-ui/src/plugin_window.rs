@@ -270,6 +270,14 @@ impl PluginWindowView {
                         if (caret - view.caret_display).abs() > 0.5 {
                             view.caret_display += (caret - view.caret_display) * 0.3;
                             dirty = true;
+                        } else if (caret - view.caret_display).abs() > 0.01 {
+                            // Snap when close: the easing asymptotes, and a
+                            // caret_display that never lands exactly on the
+                            // caret makes the overlay draw nothing at rest -
+                            // Enter at the end of the document parked the caret
+                            // one past the last row's slice and it vanished.
+                            view.caret_display = caret;
+                            dirty = true;
                         }
                         if let Some((at, _)) = &view.pending
                             && at.elapsed() >= DEBOUNCE
@@ -782,6 +790,7 @@ impl PluginWindowView {
                 for &i in &visible[range.clone()] {
                     let line = &lines[i];
                     let offset = starts[i];
+                    let row_i = i;
                     let is_current = i == caret_row;
                     // A selection covers the rows between its ends; a caret
                     // alone covers its own row.
