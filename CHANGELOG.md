@@ -1,5 +1,22 @@
 # 变更日志
 
+## 1.3.6 · 2026-12-15
+
+**插件独立建仓，宿主只做索引。**
+
+- jsonfmt 从宿主仓库剥离，独立仓库
+  [JNNarrator/flint-plugin-jsonfmt](https://github.com/JNNarrator/flint-plugin-jsonfmt)，
+  自己的 release（v0.1.0）和版本号；registry 条目改为指向插件仓库。
+- registry/README.md 写明插件仓库约定（三段式 README / plugin.toml /
+  release 产物），第三方开发者照做即可接入。
+- 编辑器 caret 线收尾：调试探针清除，文档补齐（虚拟化滚动、左右栏同步、
+  JSON 窗口搜索、caret 修复系列）。
+
+## 1.3.5 · 2026-12-14
+
+**L3 液态玻璃。** 顶部光源渐变、底部阴影渐变、内侧辉光、加粗高光——
+在 GPUI 的 div 管线内模拟玻璃视觉线索（macOS 系统毛玻璃失效的弥补）。
+
 ## 1.3.4 · 2026-12-09
 
 **插件可按显示名搜索，且能被移除。**
