@@ -3,10 +3,10 @@ id = "dev.flint.jsonfmt"
 name = "JSON 格式化器"
 summary = "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。独立窗口运行，左右分栏编辑 + 树。"
 repo = "https://github.com/JNNarrator/flint-plugin-jsonfmt"
-version = "0.1.0"
+version = "0.2.0"
 # 插件版本和发版 tag 是两件事：这个产物挂在插件自己的 release 上。
-release = "v0.1.0"
-commit = "242ac69"
+release = "v0.2.0"
+commit = "8b1a127"
 protocol = 1
 license = "MIT"
 maintainer = "JNNarrator"
@@ -18,10 +18,10 @@ standalone = true
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]
 platform = "macos-aarch64"
-file = "jsonfmt-0.1.0-macos-universal.flintplugin"
-sha256 = "54bf817fc92f5064153afd1adda0a21b48b778e21480d025f67fc538e925faeb"
+file = "jsonfmt-0.2.0-macos-universal.flintplugin"
+sha256 = "b490012ebad5223c4b80af72037b4d49a806f31129b4e9550b55dbd5d95fc5f9"
 
 [[assets]]
 platform = "macos-x86_64"
-file = "jsonfmt-0.1.0-macos-universal.flintplugin"
-sha256 = "54bf817fc92f5064153afd1adda0a21b48b778e21480d025f67fc538e925faeb"
+file = "jsonfmt-0.2.0-macos-universal.flintplugin"
+sha256 = "b490012ebad5223c4b80af72037b4d49a806f31129b4e9550b55dbd5d95fc5f9"
