@@ -183,8 +183,7 @@ fn set_activation_policy(policy: isize) -> bool {
 /// accessory. Both ways of getting this wrong are user-visible: switching too
 /// early leaves a plugin window in the Dock with nothing pointing at it,
 /// switching too late leaves the launcher in the Dock for good.
-static STANDALONE_WINDOWS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static STANDALONE_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Give the process a Dock entry for a standalone plugin window that is
 /// opening.
@@ -217,10 +216,10 @@ pub fn acquire_standalone_entry(_window: &Window) -> bool {
 /// The standalone window is gone. Drop the Dock entry when it was the last
 /// one.
 pub fn release_standalone_entry() -> bool {
-    // `fetch_update` returns the value it replaced, so a window that never
+    // `try_update` returns the value it replaced, so a window that never
     // took an entry cannot take one away from another window.
     let previous = STANDALONE_WINDOWS
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |count| count.checked_sub(1),

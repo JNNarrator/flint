@@ -184,9 +184,8 @@ pub struct LauncherView {
     registry_index: Option<flint_host::registry::Index>,
     /// A registry fetch running off the main thread. `manual` marks a `U`
     /// press, which reports success; an automatic refresh stays quiet.
-    registry_rx: Option<
-        std::sync::mpsc::Receiver<(bool, Result<flint_host::registry::Index, String>)>,
-    >,
+    registry_rx:
+        Option<std::sync::mpsc::Receiver<(bool, Result<flint_host::registry::Index, String>)>>,
     /// When the last registry fetch finished, for the refresh throttle.
     registry_fetched_at: Option<std::time::Instant>,
     /// An install or update running off the main thread.
@@ -441,7 +440,8 @@ impl LauncherView {
     /// refresh it from GitHub in the background.
     fn enter_plugins_page(&mut self) {
         if self.registry_index.is_none()
-            && let Ok(index) = flint_host::registry_client::index(&flint_platform::data_dir(), false)
+            && let Ok(index) =
+                flint_host::registry_client::index(&flint_platform::data_dir(), false)
         {
             self.registry_index = Some(index);
         }
@@ -1151,8 +1151,7 @@ impl Render for LauncherView {
                             selectable_index += 1;
                         }
                         PluginListRow::Available(entry) => {
-                            let installing =
-                                self.installing.as_deref() == Some(entry.id.as_str());
+                            let installing = self.installing.as_deref() == Some(entry.id.as_str());
                             body = body.child(
                                 available_plugin_row(
                                     entry,
@@ -1730,33 +1729,37 @@ fn glass_overlay(theme: Theme) -> impl IntoElement {
 
     // Top glow gradient: 5 thin horizontal bands, each 4px tall, fading
     // downward from ~30% to ~0% of the base glow colour.
-    let top_bands: Vec<gpui::Div> = (0..5u32).map(|i| {
-        let opacity = 1.0 - (i as f32 / 5.0) * 0.85;
-        let alpha = ((top_glow & 0xFF) as f32 * opacity / 255.0) as u8;
-        let c = (top_glow & 0xFFFFFF00) | alpha as u32;
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .w_full()
-            .h(px(4.0))
-            .bg(color(c))
-    }).collect();
+    let top_bands: Vec<gpui::Div> = (0..5u32)
+        .map(|i| {
+            let opacity = 1.0 - (i as f32 / 5.0) * 0.85;
+            let alpha = ((top_glow & 0xFF) as f32 * opacity / 255.0) as u8;
+            let c = (top_glow & 0xFFFFFF00) | alpha as u32;
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .h(px(4.0))
+                .bg(color(c))
+        })
+        .collect();
 
     // Bottom shadow gradient: 5 thin horizontal bands, each 4px tall, rising
     // from ~0% to ~100% of the base shadow colour.
-    let bottom_bands: Vec<gpui::Div> = (0..5u32).map(|i| {
-        let opacity = (i as f32 / 5.0) * 0.85;
-        let alpha = ((bottom_shadow & 0xFF) as f32 * opacity / 255.0) as u8;
-        let c = (bottom_shadow & 0xFFFFFF00) | alpha as u32;
-        div()
-            .absolute()
-            .bottom(px(0.0))
-            .left(px(0.0))
-            .w_full()
-            .h(px(4.0))
-            .bg(color(c))
-    }).collect();
+    let bottom_bands: Vec<gpui::Div> = (0..5u32)
+        .map(|i| {
+            let opacity = (i as f32 / 5.0) * 0.85;
+            let alpha = ((bottom_shadow & 0xFF) as f32 * opacity / 255.0) as u8;
+            let c = (bottom_shadow & 0xFFFFFF00) | alpha as u32;
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .h(px(4.0))
+                .bg(color(c))
+        })
+        .collect();
 
     // Inner glow: 1px bright strips on left and right edges.
     let left_glow = div()
@@ -1796,7 +1799,10 @@ fn glass_overlay(theme: Theme) -> impl IntoElement {
     for band in bottom_bands {
         overlay = overlay.child(band);
     }
-    overlay.child(left_glow).child(right_glow).child(top_highlight)
+    overlay
+        .child(left_glow)
+        .child(right_glow)
+        .child(top_highlight)
 }
 
 /// A staging directory for plugin downloads, cleaned up on next launch.
@@ -2071,7 +2077,8 @@ fn plugin_row(
                                     theme.item_text
                                 }))
                                 .child(if let Some(new_ver) = &new_version {
-                                    format!("{}  {} → {}", info.name, info.version, new_ver).to_string()
+                                    format!("{}  {} → {}", info.name, info.version, new_ver)
+                                        .to_string()
                                 } else {
                                     format!("{}  {}", info.name, info.version).to_string()
                                 }),
@@ -2208,9 +2215,7 @@ fn available_plugin_row(
     theme: Theme,
     cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
-    let supported = entry
-        .asset_for(flint_platform::platform_key())
-        .is_some();
+    let supported = entry.asset_for(flint_platform::platform_key()).is_some();
     let action_label = if installing {
         "安装中…"
     } else if supported {
@@ -2900,8 +2905,8 @@ impl LauncherView {
         // forced into it, and only the plugin knows which those are.
         let plugins = self.host.plugins();
         let plugin_info = plugins.iter().find(|info| info.id == owner);
-        let detached = plugin_info
-            .is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
+        let detached =
+            plugin_info.is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
         let standalone = plugin_info.is_some_and(|info| info.standalone);
         let icon = plugin_info.and_then(|info| info.icon.clone());
 
@@ -2913,8 +2918,7 @@ impl LauncherView {
             // identical window". Two entries with the same title in the
             // strip read as a bug because they are one.
             if let Some(existing) = self.detached.iter().find(|window| {
-                window.source == owner
-                    && window.alive.load(std::sync::atomic::Ordering::Relaxed)
+                window.source == owner && window.alive.load(std::sync::atomic::Ordering::Relaxed)
             }) {
                 let handle = existing.handle;
                 if let Some(handle) = handle {
@@ -2931,22 +2935,22 @@ impl LauncherView {
             // callback spawns a task that never runs in this gpui build,
             // and the window would never appear. From the frame tick the
             // same spawn does run.
-                    self.pending_plugin_open
-                        .push(crate::plugin_window::WindowSpec {
-                            source: owner.clone(),
-                            window: window_id,
-                            title: request.title,
-                            input_label: request.input_label,
-                            input: request.input,
-                            view: request.view,
-                            size_hint: request.size_hint,
-                            appearance: self.state.appearance,
-                            editor_font_size: self.editor_font_size,
-                            tree_font_size: self.tree_font_size,
-                            alive: alive.clone(),
-                            standalone,
-                            icon,
-                        });
+            self.pending_plugin_open
+                .push(crate::plugin_window::WindowSpec {
+                    source: owner.clone(),
+                    window: window_id,
+                    title: request.title,
+                    input_label: request.input_label,
+                    input: request.input,
+                    view: request.view,
+                    size_hint: request.size_hint,
+                    appearance: self.state.appearance,
+                    editor_font_size: self.editor_font_size,
+                    tree_font_size: self.tree_font_size,
+                    alive: alive.clone(),
+                    standalone,
+                    icon,
+                });
             let _ = cx;
             // Fire-and-forget: `open` consumes the async open task itself.
             // Listed in the same strip as pages: to the user it is one
@@ -4462,7 +4466,9 @@ fn controller_tick(
     // a click that happened before the launcher appeared is still ignored.
     let has_been_active = state.view.read(cx).has_been_active;
     if !has_been_active && crate::mac_window::is_visible(window) {
-        state.view.update(cx, |view, _cx| view.has_been_active = true);
+        state
+            .view
+            .update(cx, |view, _cx| view.has_been_active = true);
     }
 
     // Click-away dismissal: the global monitor saw a mouse-down outside the
@@ -4571,20 +4577,18 @@ fn controller_tick(
             state.view.update(cx, |_, cx| cx.notify());
         }
 
-        let registry_result = state.view.update(cx, |view, _cx| match view
-            .registry_rx
-            .as_ref()
-            .map(|rx| rx.try_recv())
-        {
-            Some(Ok(value)) => {
-                view.registry_rx = None;
-                Some(value)
+        let registry_result = state.view.update(cx, |view, _cx| {
+            match view.registry_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(value)) => {
+                    view.registry_rx = None;
+                    Some(value)
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    view.registry_rx = None;
+                    Some((false, Err("后台线程异常退出".to_string())))
+                }
+                _ => None,
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                view.registry_rx = None;
-                Some((false, Err("后台线程异常退出".to_string())))
-            }
-            _ => None,
         });
         if let Some((manual, result)) = registry_result {
             state.view.update(cx, |view, cx| {
@@ -4604,20 +4608,18 @@ fn controller_tick(
             });
         }
 
-        let install_result = state.view.update(cx, |view, _cx| match view
-            .install_rx
-            .as_ref()
-            .map(|rx| rx.try_recv())
-        {
-            Some(Ok(outcome)) => {
-                view.install_rx = None;
-                Some(Ok(outcome))
+        let install_result = state.view.update(cx, |view, _cx| {
+            match view.install_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(outcome)) => {
+                    view.install_rx = None;
+                    Some(Ok(outcome))
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    view.install_rx = None;
+                    Some(Err(()))
+                }
+                _ => None,
             }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                view.install_rx = None;
-                Some(Err(()))
-            }
-            _ => None,
         });
         if let Some(result) = install_result {
             state.view.update(cx, |view, cx| {
@@ -4631,7 +4633,11 @@ fn controller_tick(
                             view.notify(format!(
                                 "{} 已{}到 {}",
                                 outcome.name,
-                                if outcome.is_update { "更新" } else { "安装" },
+                                if outcome.is_update {
+                                    "更新"
+                                } else {
+                                    "安装"
+                                },
                                 outcome.version
                             ));
                         }
@@ -4758,7 +4764,10 @@ mod tests {
     fn merge_filters_both_groups() {
         let installed = vec![info("dev.a", "Alpha"), info("dev.json", "JSON 格式化器")];
         let index = flint_host::registry::Index {
-            entries: vec![entry("dev.jsonfmt", "JSON 格式化器"), entry("dev.b", "Beta")],
+            entries: vec![
+                entry("dev.jsonfmt", "JSON 格式化器"),
+                entry("dev.b", "Beta"),
+            ],
         };
         let rows = merge_plugin_rows(&installed, Some(&index), "json");
         let names: Vec<String> = rows
@@ -4785,7 +4794,11 @@ mod tests {
         let (start, end) = plugin_window(&rows, count - 1, 0);
         assert!(end - start <= MAX_PLUGIN_VISIBLE_ROWS);
         assert!(start < rows.len() && end == rows.len());
-        assert!(rows[start..end].iter().any(|row| matches!(row, PluginListRow::Installed(info) if info.id == "dev.p11")));
+        assert!(
+            rows[start..end]
+                .iter()
+                .any(|row| matches!(row, PluginListRow::Installed(info) if info.id == "dev.p11"))
+        );
         // Selecting the first row scrolls back to the top.
         let (start, end) = plugin_window(&rows, 0, 5);
         assert_eq!(start, 0);
@@ -4800,8 +4813,12 @@ mod tests {
             PluginListRow::Header("可安装"),
             PluginListRow::Available(entry("dev.b", "Beta")),
         ];
-        assert!(matches!(plugin_row_at(&rows, 0), Some(PluginListRow::Installed(info)) if info.id == "dev.a"));
-        assert!(matches!(plugin_row_at(&rows, 1), Some(PluginListRow::Available(entry)) if entry.id == "dev.b"));
+        assert!(
+            matches!(plugin_row_at(&rows, 0), Some(PluginListRow::Installed(info)) if info.id == "dev.a")
+        );
+        assert!(
+            matches!(plugin_row_at(&rows, 1), Some(PluginListRow::Available(entry)) if entry.id == "dev.b")
+        );
         assert!(plugin_row_at(&rows, 2).is_none());
     }
 }

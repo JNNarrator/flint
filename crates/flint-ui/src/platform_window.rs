@@ -34,8 +34,8 @@ unsafe extern "system" {
     ) -> i32;
     fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
-    fn GetCursorPos(lp_point: *mut POINT) -> i32;
-    fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut RECT) -> i32;
+    fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
     fn GetAsyncKeyState(vkey: i32) -> i16;
 }
 
@@ -57,25 +57,19 @@ const VK_LBUTTON: i32 = 0x01;
 
 /// A POINT structure for GetCursorPos.
 #[repr(C)]
-struct POINT {
+struct Point {
     x: i32,
     y: i32,
 }
 
 /// A RECT structure for GetWindowRect.
 #[repr(C)]
-struct RECT {
+struct Rect {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
 }
-
-/// Tracks whether the last tick saw a click outside the window. The macOS
-/// version uses a global event monitor; on Windows we poll in the tick
-/// instead: GetAsyncKeyState + GetCursorPos is cheaper than a low-level
-/// mouse hook and good enough for a launcher that hides on click-away.
-static CLICK_AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The HWND behind a GPUI window.
 fn hwnd(window: &Window) -> *mut c_void {
@@ -301,9 +295,9 @@ pub fn take_click_away() -> bool {
             return false;
         }
         // Is the cursor outside the window?
-        let mut point = POINT { x: 0, y: 0 };
+        let mut point = Point { x: 0, y: 0 };
         GetCursorPos(&mut point);
-        let mut rect = RECT {
+        let mut rect = Rect {
             left: 0,
             top: 0,
             right: 0,

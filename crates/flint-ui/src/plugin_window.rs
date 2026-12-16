@@ -170,12 +170,8 @@ impl PluginWindowView {
         let _ = appearance;
         // Read and decode once. A malformed icon is not worth refusing the
         // window over: the plugin still works, its title bar is just plainer.
-        let icon_png = icon
-            .as_deref()
-            .and_then(crate::icons::png_bytes_from_path);
-        let icon = icon_png
-            .as_deref()
-            .and_then(crate::icons::image_from_png);
+        let icon_png = icon.as_deref().and_then(crate::icons::png_bytes_from_path);
+        let icon = icon_png.as_deref().and_then(crate::icons::image_from_png);
         let (tx, request_rx) = std::sync::mpsc::channel::<String>();
         let (result_tx, rx) = std::sync::mpsc::channel::<View>();
 
@@ -612,7 +608,7 @@ impl PluginWindowView {
             return;
         }
         let text = self.editor.text().to_string();
-        let mut occurrences = match_occurrences(&text, &self.search_query);
+        let occurrences = match_occurrences(&text, &self.search_query);
         if occurrences.is_empty() {
             return;
         }
@@ -635,8 +631,7 @@ impl PluginWindowView {
     /// negated: a positive offset would clamp to zero and the pane would
     /// never move.
     fn sync_scrolling(&mut self) -> bool {
-        let editor_off =
-            -self.editor_scroll.0.borrow().base_handle.offset().y / px(1.0);
+        let editor_off = -self.editor_scroll.0.borrow().base_handle.offset().y / px(1.0);
         let tree_off = -self.tree_scroll.offset().y / px(1.0);
         let editor_moved = (editor_off - self.sync_editor_scroll).abs() > 0.5;
         let tree_moved = (tree_off - self.sync_tree_scroll).abs() > 0.5;
@@ -746,12 +741,12 @@ impl PluginWindowView {
                                 // row leaves it 0 - the bar vanished in the
                                 // empty editor.
                                 .h(px(editor_row_height(self.editor_font_size)))
-                        .child(
-                            div()
-                                .text_size(px(self.editor_font_size as f32))
-                                .text_color(color(theme.hint_text))
-                                .child("输入 JSON…".to_string()),
-                        )
+                                .child(
+                                    div()
+                                        .text_size(px(self.editor_font_size as f32))
+                                        .text_color(color(theme.hint_text))
+                                        .child("输入 JSON…".to_string()),
+                                )
                                 // Last child, so the caret paints OVER the
                                 // placeholder glyph it sits at - the first
                                 // column is exactly where that glyph begins,
@@ -801,160 +796,143 @@ impl PluginWindowView {
         let entity_fill = entity.clone();
         let entity_drag_end = entity.clone();
         let entity_up = entity.clone();
-        let list = uniform_list("editor-lines", visible.len(), {
-            let lines = lines;
-            let visible = visible;
-            let starts = starts;
-            let entity = entity;
-            let query = query;
-            move |range, _window, _cx| {
-                let range_start = range.start;
-                let mut out = Vec::with_capacity(range.len());
-                for &i in &visible[range.clone()] {
-                    let line = &lines[i];
-                    let offset = starts[i];
-                    let row_i = i;
-                    let is_current = i == caret_row;
-                    // A selection covers the rows between its ends; a caret
-                    // alone covers its own row.
-                    let in_selection = sel
-                        .map(|(lo, hi)| {
-                            let row_lo = caret_line(&text, lo);
-                            let row_hi = caret_line(&text, hi);
-                            i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
-                        })
-                        .unwrap_or(false)
-                        || is_current;
-                    // Owned copies: the closures below outlive this loop
-                    // iteration, and borrowing would dangle with it.
-                    let line_text = line.clone();
-                    let line_text2 = line.clone();
-                    let entity_click = entity.clone();
-                    let entity_drag = entity.clone();
-                    let entity_overlay = entity.clone();
+        let list = uniform_list("editor-lines", visible.len(), move |range, _window, _cx| {
+            let mut out = Vec::with_capacity(range.len());
+            for &i in &visible[range.clone()] {
+                let line = &lines[i];
+                let offset = starts[i];
+                let is_current = i == caret_row;
+                // A selection covers the rows between its ends; a caret
+                // alone covers its own row.
+                let in_selection = sel
+                    .map(|(lo, hi)| {
+                        let row_lo = caret_line(&text, lo);
+                        let row_hi = caret_line(&text, hi);
+                        i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
+                    })
+                    .unwrap_or(false)
+                    || is_current;
+                // Owned copies: the closures below outlive this loop
+                // iteration, and borrowing would dangle with it.
+                let line_text = line.clone();
+                let line_text2 = line.clone();
+                let entity_click = entity.clone();
+                let entity_drag = entity.clone();
+                let entity_overlay = entity.clone();
 
-                    // The first visible row measures the text column's true
-                    // left edge with a zero-size canvas: mouse events arrive
-                    // in window coordinates, and this origin is what turns
-                    // them into columns.
-                    let is_first = i == range.start;
-                    // Full width, not content width: a content-sized row
-                    // shrinks an empty line to gutter + caret width, and the
-                    // row's overflow mask then clips the caret off at the
-                    // gutter's edge - the "caret disappears after Enter" the
-                    // screenshot kept showing. Full-width rows also give the
-                    // selection highlight and the click hit area the entire
-                    // line, which is what a real editor draws.
-                    let mut row = div().flex().h(px(row_h)).overflow_hidden().w_full();
-                    if is_first {
-                        let entity = entity.clone();
-                        row = row.child(
-                            gpui::canvas(
-                                |_, _, _| (),
-                                move |bounds, _t, _window, cx: &mut gpui::App| {
-                                    let origin =
-                                        bounds.origin.x / px(1.0) + GUTTER_W;
-                                    entity.update(cx, |view, _| {
-                                        if view.editor_origin_x != origin {
-                                            view.editor_origin_x = origin;
-                                        }
-                                    });
-                                },
-                            )
-                            .w(px(0.0))
-                            .h(px(0.0)),
-                        );
-                    }
-                    row = row
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            move |event: &gpui::MouseDownEvent, window, cx| {
-                                let (origin_x, font_size) = entity_click
-                                    .update(cx, |view, _| {
-                                        (view.editor_origin_x, view.editor_font_size as f32)
-                                    });
-                                let x = event.position.x / px(1.0) - origin_x;
-                                let column = click_column(window, &line_text, x, font_size);
-                                entity_click.update(cx, |view, cx| {
-                                    view.editor
-                                        .click(offset + column.min(line_text.chars().count()));
-                                    // A click is a jump, not a glide: the bar
-                                    // lands where the pointer did, immediately.
-                                    view.caret_display = view.editor.caret() as f32;
-                                    view.dragging = true;
-                                    cx.notify();
+                // The first visible row measures the text column's true
+                // left edge with a zero-size canvas: mouse events arrive
+                // in window coordinates, and this origin is what turns
+                // them into columns.
+                let is_first = i == range.start;
+                // Full width, not content width: a content-sized row
+                // shrinks an empty line to gutter + caret width, and the
+                // row's overflow mask then clips the caret off at the
+                // gutter's edge - the "caret disappears after Enter" the
+                // screenshot kept showing. Full-width rows also give the
+                // selection highlight and the click hit area the entire
+                // line, which is what a real editor draws.
+                let mut row = div().flex().h(px(row_h)).overflow_hidden().w_full();
+                if is_first {
+                    let entity = entity.clone();
+                    row = row.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |bounds, _t, _window, cx: &mut gpui::App| {
+                                let origin = bounds.origin.x / px(1.0) + GUTTER_W;
+                                entity.update(cx, |view, _| {
+                                    if view.editor_origin_x != origin {
+                                        view.editor_origin_x = origin;
+                                    }
                                 });
-                                // The row handled it: the list's own
-                                // click-to-end listener must not fire too.
-                                cx.stop_propagation();
                             },
                         )
-                        .on_mouse_move(
-                            move |event: &gpui::MouseMoveEvent, window, cx| {
-                                let dragging =
-                                    entity_drag.update(cx, |view, _| view.dragging);
-                                if !dragging {
-                                    return;
-                                }
-                                let (origin_x, font_size) = entity_drag
-                                    .update(cx, |view, _| {
-                                        (view.editor_origin_x, view.editor_font_size as f32)
-                                    });
-                                let x = event.position.x / px(1.0) - origin_x;
-                                let column = click_column(window, &line_text2, x, font_size);
-                                entity_drag.update(cx, |view, cx| {
-                                    view.editor
-                                        .drag(offset + column.min(line_text2.chars().count()));
-                                    view.caret_display = view.editor.caret() as f32;
-                                    cx.notify();
-                                });
-                                cx.stop_propagation();
-                            },
-                        )
-                        .child(
-                            div()
-                                .w(px(GUTTER_W))
-                                .h(px(row_h))
-                                .flex_none()
-                                .text_right()
-                                .pr(px(6.0))
-                                .border_r_1()
-                                .border_color(color(theme.separator))
-                                .text_size(px(font_size - 1.5))
-                                .text_color(color(theme.hint_text))
-                                .child(SharedString::from((i + 1).to_string())),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .text_size(px(font_size))
-                                .when(in_selection, |el| {
-                                    el.bg(color(theme.item_selected_bg))
-                                })
-                                .child(
-                                    highlighted_line(line, &query, theme)
-                                        .font_family(SharedString::from("Menlo")),
-                                )
-                                // The caret is an overlay painted over the
-                                // text (last child, so it lands on top),
-                                // never an inline element: a bar that takes
-                                // layout space shoves the characters after
-                                // it sideways.
-                                .child(caret_overlay(
-                                    entity_overlay,
-                                    line.clone(),
-                                    offset,
-                                    theme.input_text,
-                                    text.chars().count(),
-                                    i + 1 == lines.len(),
-                                )),
-                        );
-                    out.push(row);
+                        .w(px(0.0))
+                        .h(px(0.0)),
+                    );
                 }
-                out
+                row = row
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        move |event: &gpui::MouseDownEvent, window, cx| {
+                            let (origin_x, font_size) = entity_click.update(cx, |view, _| {
+                                (view.editor_origin_x, view.editor_font_size as f32)
+                            });
+                            let x = event.position.x / px(1.0) - origin_x;
+                            let column = click_column(window, &line_text, x, font_size);
+                            entity_click.update(cx, |view, cx| {
+                                view.editor
+                                    .click(offset + column.min(line_text.chars().count()));
+                                // A click is a jump, not a glide: the bar
+                                // lands where the pointer did, immediately.
+                                view.caret_display = view.editor.caret() as f32;
+                                view.dragging = true;
+                                cx.notify();
+                            });
+                            // The row handled it: the list's own
+                            // click-to-end listener must not fire too.
+                            cx.stop_propagation();
+                        },
+                    )
+                    .on_mouse_move(move |event: &gpui::MouseMoveEvent, window, cx| {
+                        let dragging = entity_drag.update(cx, |view, _| view.dragging);
+                        if !dragging {
+                            return;
+                        }
+                        let (origin_x, font_size) = entity_drag.update(cx, |view, _| {
+                            (view.editor_origin_x, view.editor_font_size as f32)
+                        });
+                        let x = event.position.x / px(1.0) - origin_x;
+                        let column = click_column(window, &line_text2, x, font_size);
+                        entity_drag.update(cx, |view, cx| {
+                            view.editor
+                                .drag(offset + column.min(line_text2.chars().count()));
+                            view.caret_display = view.editor.caret() as f32;
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w(px(GUTTER_W))
+                            .h(px(row_h))
+                            .flex_none()
+                            .text_right()
+                            .pr(px(6.0))
+                            .border_r_1()
+                            .border_color(color(theme.separator))
+                            .text_size(px(font_size - 1.5))
+                            .text_color(color(theme.hint_text))
+                            .child(SharedString::from((i + 1).to_string())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .text_size(px(font_size))
+                            .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
+                            .child(
+                                highlighted_line(line, &query, theme)
+                                    .font_family(SharedString::from("Menlo")),
+                            )
+                            // The caret is an overlay painted over the
+                            // text (last child, so it lands on top),
+                            // never an inline element: a bar that takes
+                            // layout space shoves the characters after
+                            // it sideways.
+                            .child(caret_overlay(
+                                entity_overlay,
+                                line.clone(),
+                                offset,
+                                theme.input_text,
+                                text.chars().count(),
+                                i + 1 == lines.len(),
+                            )),
+                    );
+                out.push(row);
             }
+            out
         })
         .track_scroll(&self.editor_scroll)
         .flex_1()
@@ -967,18 +945,15 @@ impl PluginWindowView {
         // black area is the imprecise way to say "go to the end of what is
         // written", so that is where it must land. Rows stop propagation, so
         // this fires only on the blank space under the text.
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            move |_event, _window, cx| {
-                entity_fill.update(cx, |view, cx| {
-                    let end = last_line_end(view.editor.text());
-                    view.editor.click(end);
-                    view.caret_display = end as f32;
-                    view.dragging = true;
-                    cx.notify();
-                });
-            },
-        )
+        .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, cx| {
+            entity_fill.update(cx, |view, cx| {
+                let end = last_line_end(view.editor.text());
+                view.editor.click(end);
+                view.caret_display = end as f32;
+                view.dragging = true;
+                cx.notify();
+            });
+        })
         .on_mouse_move(move |_event, _window, cx| {
             entity_drag_end.update(cx, |view, cx| {
                 if view.dragging {
@@ -1161,8 +1136,10 @@ impl PluginWindowView {
                         0,
                         &self.tree_expanded,
                         &query,
-                        theme,
-                        self.tree_font_size,
+                        TreeStyle {
+                            theme,
+                            font_size: self.tree_font_size,
+                        },
                         cx,
                     )),
             );
@@ -1269,11 +1246,7 @@ fn caret_line(input: &str, caret: usize) -> usize {
 /// and where a click into the blank area below the text should land.
 fn last_line_end(text: &str) -> usize {
     let end = text.chars().count();
-    if text.ends_with('\n') {
-        end - 1
-    } else {
-        end
-    }
+    if text.ends_with('\n') { end - 1 } else { end }
 }
 
 /// One editor row's height for a font size: room for the glyphs plus the
@@ -1334,13 +1307,11 @@ fn json_tokens(line: &str) -> Vec<(String, TokenKind)> {
             continue;
         }
         // A number: digits, with the sign/point/exponent pieces JSON allows.
-        if c.is_ascii_digit()
-            || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
         {
             let start = i;
             while i < chars.len()
-                && (chars[i].is_ascii_digit()
-                    || matches!(chars[i], '.' | '-' | '+' | 'e' | 'E'))
+                && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | '-' | '+' | 'e' | 'E'))
             {
                 i += 1;
             }
@@ -1360,8 +1331,7 @@ fn json_tokens(line: &str) -> Vec<(String, TokenKind)> {
         while i < chars.len()
             && !matches!(chars[i], '"' | ':' | ',' | '{' | '}' | '[' | ']')
             && !chars[i].is_ascii_digit()
-            && !(chars[i] == '-'
-                && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+            && !(chars[i] == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
         {
             i += 1;
         }
@@ -1518,8 +1488,7 @@ fn caret_overlay(
                     // draws at the row's end. Without this, Enter at the
                     // end of the document leaves the caret invisible.
                     let at_doc_end = is_last && display == doc_len;
-                    if !at_doc_end && (display < offset || display > offset + line_len)
-                    {
+                    if !at_doc_end && (display < offset || display > offset + line_len) {
                         return None;
                     }
                     // Blink off-beat: no quad at all. An overlay quad costs
@@ -1528,7 +1497,11 @@ fn caret_overlay(
                         return None;
                     }
                     Some((
-                        if at_doc_end { line_len } else { display - offset },
+                        if at_doc_end {
+                            line_len
+                        } else {
+                            display - offset
+                        },
                         view.editor_origin_x,
                         view.editor_font_size as f32,
                     ))
@@ -1883,6 +1856,14 @@ fn tool_button(
         )
 }
 
+/// Tree row styling: theme and font size, bundled so the recursive row
+/// renderer keeps a manageable parameter list.
+#[derive(Clone, Copy)]
+struct TreeStyle {
+    theme: Theme,
+    font_size: u32,
+}
+
 /// One node of the tree, rendered with its children when expanded.
 ///
 /// The path is the dotted key of this node from the root ("a.b.c"), which is
@@ -1895,10 +1876,11 @@ fn tree_node_row(
     depth: usize,
     expanded: &HashSet<String>,
     query: &str,
-    theme: Theme,
-    font_size: u32,
+    style: TreeStyle,
     cx: &mut Context<PluginWindowView>,
 ) -> gpui::Div {
+    let theme = style.theme;
+    let font_size = style.font_size;
     let self_path = if path.is_empty() {
         node.key.clone()
     } else {
@@ -1933,8 +1915,7 @@ fn tree_node_row(
                 depth,
                 expanded,
                 query,
-                theme,
-                font_size,
+                style,
                 cx,
             ));
         }
@@ -2067,8 +2048,7 @@ fn tree_node_row(
                 depth + 1,
                 expanded,
                 query,
-                theme,
-                font_size,
+                style,
                 cx,
             ));
         }

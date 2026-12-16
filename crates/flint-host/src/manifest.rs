@@ -266,10 +266,7 @@ capabilities = ["fs.read"]
             let text = format!("{VALID}\nicon = \"{icon}\"\n");
             let (path, _dir) = write(&text);
             assert!(
-                matches!(
-                    Manifest::load(&path),
-                    Err(ManifestError::BadIconPath(_))
-                ),
+                matches!(Manifest::load(&path), Err(ManifestError::BadIconPath(_))),
                 "{icon} should not be accepted"
             );
         }

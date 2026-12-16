@@ -2,7 +2,9 @@
 name = "flint-host"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
