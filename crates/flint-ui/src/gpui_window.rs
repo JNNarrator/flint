@@ -1917,15 +1917,14 @@ fn page_strip(
                             .child(title.to_string()),
                     ),
             );
-        if active {
-            tab = tab.child(
-                div()
-                    .h(px(2.0))
-                    .w_full()
-                    .rounded(px(1.0))
-                    .bg(color(theme.accent)),
-            );
-        }
+        // The underline always occupies its 2px of layout and only its colour
+        // changes. Adding it only for the active tab made that tab taller, so
+        // `items_end` shoved its icon and label up by 2px when selected.
+        tab = tab.child(div().h(px(2.0)).w_full().rounded(px(1.0)).bg(if active {
+            color(theme.accent)
+        } else {
+            gpui::rgba(0x00000000)
+        }));
         strip = strip.child(tab);
     }
     strip
