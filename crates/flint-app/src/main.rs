@@ -374,38 +374,23 @@ fn cmd_update(download: bool) -> Result<()> {
         return Ok(());
     }
 
-    let target = flint_platform::downloads_dir().join(&asset.name);
     println!("\n下载 {} …", asset.name);
-    flint_platform::fetch::to_file(&asset.browser_download_url, &target)?;
-
+    let downloaded = flint_host::update::download_installer(
+        &release,
+        platform,
+        &flint_platform::downloads_dir(),
+    )?;
     // Verify against the release checksums when they exist. Without them the
     // only guarantee is HTTPS, which is worth saying out loud.
-    match release.checksums() {
-        Some(checksums) => {
-            let text = flint_platform::fetch::text(&checksums.browser_download_url)?;
-            let expected = text.lines().find_map(|line| {
-                let mut parts = line.split_whitespace();
-                let hash = parts.next()?;
-                let name = parts.next()?.trim_start_matches("*");
-                (name == asset.name).then(|| hash.to_lowercase())
-            });
-            match expected {
-                Some(expected) => {
-                    let bytes = std::fs::read(&target)?;
-                    let actual = flint_host::sha256::hex_digest(&bytes);
-                    if actual != expected {
-                        let _ = std::fs::remove_file(&target);
-                        anyhow::bail!("校验失败：期望 {expected}，实际 {actual}。文件已删除。");
-                    }
-                    println!("校验通过（sha256 {actual}）");
-                }
-                None => println!("SHA256SUMS 里没有 {}，跳过校验", asset.name),
-            }
-        }
-        None => println!("这个 release 没有 SHA256SUMS，只能依赖 HTTPS 传输安全"),
+    if downloaded.verified {
+        let bytes = std::fs::read(&downloaded.path)?;
+        let actual = flint_host::sha256::hex_digest(&bytes);
+        println!("校验通过（sha256 {actual}）");
+    } else {
+        println!("这个 release 没有该文件的校验和，只能依赖 HTTPS 传输安全");
     }
 
-    println!("已保存到 {}", target.display());
+    println!("已保存到 {}", downloaded.path.display());
     if cfg!(target_os = "macos") {
         println!("打开 dmg，把 Flint 拖进「应用程序」即可完成升级。");
     } else {

@@ -53,17 +53,23 @@ impl Setting {
         match json {
             Ok(serde_json::Value::String(text)) => text,
             Ok(serde_json::Value::Number(number)) => number.to_string(),
+            // A bare bool serialises as `true`/`false`, not a quoted string -
+            // serde_json's Bool arm was missing here, so `check_updates` wrote
+            // `""` and the next launch failed to parse its own config.
+            Ok(serde_json::Value::Bool(value)) => value.to_string(),
             _ => String::new(),
         }
     }
-    /// The TOML item form: a quoted string for the enum and bool settings,
-    /// a bare integer for the font sizes - the shape the reader's `u32`
-    /// fields expect, or the file it just wrote would not parse back.
+    /// The TOML item form: a quoted string for the enum settings, a bare
+    /// boolean for the toggle, and a bare integer for the font sizes - the
+    /// shape the reader's fields expect, or the file it just wrote would not
+    /// parse back.
     fn toml_item(self) -> toml_edit::Item {
         match self {
             Setting::EditorFontSize(size) | Setting::TreeFontSize(size) => {
                 toml_edit::value(i64::from(size))
             }
+            Setting::CheckUpdates(value) => toml_edit::value(value),
             _ => toml_edit::value(self.value()),
         }
     }
@@ -178,6 +184,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bool_toggle_writes_a_bare_boolean_and_reads_back() {
+        let path = temp("check-updates");
+        save(&path, Setting::CheckUpdates(false)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("check_updates = false"),
+            "a bool must be written as a bare boolean, not a string:\n{text}"
+        );
+        let (config, problem) = crate::Config::load_or_default(&path);
+        assert_eq!(problem, None, "the file the writer produced must parse");
+        assert!(!config.check_updates);
+
+        save(&path, Setting::CheckUpdates(true)).unwrap();
+        let (config, _problem) = crate::Config::load_or_default(&path);
+        assert!(config.check_updates);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn every_setting_serialises_to_something_the_reader_accepts() {
         for setting in [
             Setting::Appearance(AppearancePref::Auto),
@@ -188,6 +213,8 @@ mod tests {
             Setting::Glass(GlassPref::Glass),
             Setting::PluginWindows(PluginWindowMode::Attached),
             Setting::PluginWindows(PluginWindowMode::Detached),
+            Setting::CheckUpdates(false),
+            Setting::CheckUpdates(true),
             Setting::EditorFontSize(14),
             Setting::TreeFontSize(13),
         ] {

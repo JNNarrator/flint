@@ -60,6 +60,9 @@ const MAX_PLUGIN_VISIBLE_ROWS: usize = 9;
 const REGISTRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Install-confirmation panel: chrome plus one line per capability.
 const INSTALL_PROMPT_BASE_HEIGHT: f32 = 150.0;
+/// New-release prompt: chrome plus up to three lines of notes.
+const UPDATE_PROMPT_BASE_HEIGHT: f32 = 190.0;
+const UPDATE_PROMPT_LINE_HEIGHT: f32 = 20.0;
 const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -200,6 +203,13 @@ pub struct LauncherView {
     /// Whether the plugin manager was the active page on the previous tick,
     /// so entering it can refresh the registry.
     plugins_page_active: bool,
+    /// Outcome of the background release check, drained by the controller.
+    update_rx: Option<std::sync::mpsc::Receiver<flint_host::update::Outcome>>,
+    /// A newer Flint release asking whether to download its installer.
+    update_prompt: Option<UpdatePrompt>,
+    /// A downloaded installer being fetched/verified off the main thread.
+    update_download_rx:
+        Option<std::sync::mpsc::Receiver<Result<flint_host::update::Downloaded, String>>>,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
     /// Plugin windows that live in their own OS window.
@@ -261,6 +271,13 @@ struct InstallPrompt {
     is_update: bool,
 }
 
+/// A published Flint release asking the user whether to download its installer.
+struct UpdatePrompt {
+    current: flint_host::update::Version,
+    latest: flint_host::update::Version,
+    release: flint_host::update::Release,
+}
+
 /// The result of a background install or update.
 struct InstallOutcome {
     name: String,
@@ -312,8 +329,10 @@ impl LauncherView {
             ));
         }
         // At most once a day, off the main thread. A launcher must open fast
-        // even when the network is slow or absent, so this never blocks. The
-        // outcome goes to the log: a silent update check is invisible.
+        // even when the network is slow or absent, so this never blocks. An
+        // available update is handed to the controller, which asks the user
+        // whether to download the installer.
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
         if settings.check_updates {
             let data_dir = flint_platform::data_dir();
             std::thread::spawn(move || {
@@ -322,10 +341,17 @@ impl LauncherView {
                 }
                 if let Ok(release) = flint_host::update::fetch_latest() {
                     let _ = flint_host::update::record_check(&data_dir);
-                    if let Ok(flint_host::update::Outcome::Available { latest, .. }) =
-                        flint_host::update::compare(env!("CARGO_PKG_VERSION"), &release)
-                    {
-                        tracing::info!(target: "flint", %latest, "update available");
+                    match flint_host::update::compare(env!("CARGO_PKG_VERSION"), &release) {
+                        Ok(outcome) => {
+                            if let flint_host::update::Outcome::Available { latest, .. } = &outcome
+                            {
+                                tracing::info!(target: "flint", %latest, "update available");
+                            }
+                            let _ = update_tx.send(outcome);
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "flint", %error, "update check failed");
+                        }
                     }
                 }
             });
@@ -385,6 +411,9 @@ impl LauncherView {
             installing: None,
             install_prompt: None,
             plugins_page_active: false,
+            update_rx: Some(update_rx),
+            update_prompt: None,
+            update_download_rx: None,
             notice_until: None,
             focus_prompt: false,
             prompts,
@@ -530,7 +559,179 @@ impl LauncherView {
     ) -> Option<flint_host::registry::Entry> {
         let index = self.registry_index.as_ref()?;
         let entry = index.get(&info.id)?;
-        (entry.version != info.version).then(|| entry.clone())
+        version_is_newer(&entry.version, &info.version).then(|| entry.clone())
+    }
+
+    /// Fetch the new release's installer in the background, verify it and
+    /// show it in the file manager. The launcher never replaces its own
+    /// bundle: an ad-hoc signed app swapping itself can leave no way back.
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.update_prompt.take() else {
+            return;
+        };
+        if self.update_download_rx.is_some() {
+            self.notify("更新正在下载…");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_download_rx = Some(rx);
+        self.notify(format!("正在下载 Flint {}…", prompt.latest));
+        let platform = flint_platform::platform_key();
+        std::thread::spawn(move || {
+            let result = flint_host::update::download_installer(
+                &prompt.release,
+                platform,
+                &flint_platform::downloads_dir(),
+            )
+            .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        cx.notify();
+    }
+
+    /// The new-release prompt: version, release notes, and two answers.
+    fn update_prompt_panel(
+        &self,
+        prompt: &UpdatePrompt,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let notes = update_notes(&prompt.release);
+        let note_count = notes.len();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(INPUT_PADDING_X))
+            .py(px(12.0));
+        for line in notes {
+            body = body.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.item_subtitle))
+                    .child(line),
+            );
+        }
+        body = body.child(
+            div()
+                .mt(px(2.0))
+                .text_size(px(11.0))
+                .text_color(color(theme.hint_text))
+                .child(
+                    "下载到「下载」文件夹并校验，随后手动安装；Flint 不会替换自身。".to_string(),
+                ),
+        );
+
+        let mut choices = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(INPUT_PADDING_X))
+            .pb(px(10.0));
+        choices = choices.child(
+            div()
+                .id("update-download")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(color(theme.accent))
+                .text_size(px(11.0))
+                .text_color(color(theme.item_selected_text))
+                .child("下载安装包".to_string())
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _event, window, cx| {
+                        view.start_update_download(cx);
+                        view.sync_window_size(window);
+                        cx.notify();
+                    }),
+                ),
+        );
+        choices = choices.child(
+            div()
+                .id("update-later")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(color(theme.separator))
+                .text_size(px(11.0))
+                .text_color(color(theme.item_subtitle))
+                .child("稍后".to_string())
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _event, window, cx| {
+                        view.update_prompt = None;
+                        view.sync_window_size(window);
+                        cx.notify();
+                    }),
+                ),
+        );
+
+        div()
+            .id("update-prompt")
+            .track_focus(&self.focus_handle)
+            .on_key_down(
+                cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                    view.on_key(&event.keystroke, window, cx);
+                }),
+            )
+            .flex()
+            .flex_col()
+            .w(px(PANEL_WIDTH))
+            .h(px(
+                UPDATE_PROMPT_BASE_HEIGHT + note_count as f32 * UPDATE_PROMPT_LINE_HEIGHT
+            ))
+            .bg(color(theme.panel))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(color(theme.accent))
+            .shadow_2xl()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(INPUT_HEIGHT))
+                    .px(px(INPUT_PADDING_X))
+                    .gap_3()
+                    .child(
+                        gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
+                            theme.appearance,
+                        )))
+                        .w(px(19.0))
+                        .h(px(19.0))
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .text_color(color(theme.accent))
+                            .child("发现新版本".to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(theme.hint_text))
+                            .child(format!("{} → {}", prompt.current, prompt.latest)),
+                    ),
+            )
+            .child(div().h(px(1.0)).bg(color(theme.separator)))
+            .child(body)
+            .child(choices)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(FOOTER_HEIGHT))
+                    .px(px(INPUT_PADDING_X))
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child("⏎ 下载安装包 · Esc 稍后".to_string())
+                    .child(concat!("Flint ", env!("CARGO_PKG_VERSION")).to_string()),
+            )
     }
 
     /// Ask for confirmation to update an installed plugin. Shared by the
@@ -724,6 +925,11 @@ impl LauncherView {
             // shown, so the panel must always have room for it.
             return PROMPT_BASE_HEIGHT + (shown + 1) as f32 * PROMPT_LINE_HEIGHT;
         }
+        // A newer-release prompt covers the panel and sizes to its notes.
+        if let Some(prompt) = &self.update_prompt {
+            return UPDATE_PROMPT_BASE_HEIGHT
+                + update_notes(&prompt.release).len() as f32 * UPDATE_PROMPT_LINE_HEIGHT;
+        }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
             return self.settings_height(SETTINGS_ROWS);
@@ -898,6 +1104,16 @@ impl Render for LauncherView {
             gpui::ElementInputHandler::new(input_bounds, cx.entity()),
             cx,
         );
+
+        // A newer-release prompt covers the panel, like a permission prompt:
+        // it asks a question that comes before any search.
+        if let Some(prompt) = &self.update_prompt
+            && !self.state.prompt_open()
+        {
+            return self
+                .update_prompt_panel(prompt, theme, cx)
+                .into_any_element();
+        }
 
         // The search row is now the topmost element of the panel - there is no
         // titlebar above it any more - so it carries the visual weight: more
@@ -1849,6 +2065,39 @@ fn data_dir_tmp() -> std::path::PathBuf {
 ///
 /// Deliberately thin: it is orientation, not content. Only the pages other than
 /// home appear, because home is where you already are.
+/// First few non-empty lines of the release notes, shortened so the prompt
+/// stays a fixed, readable height.
+fn update_notes(release: &flint_host::update::Release) -> Vec<String> {
+    release
+        .body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(3)
+        .map(|line| {
+            let mut short: String = line.chars().take(56).collect();
+            if line.chars().count() > 56 {
+                short.push('…');
+            }
+            short
+        })
+        .collect()
+}
+
+/// Whether the registry version is a newer plugin than the installed one.
+///
+/// Uses real version ordering so a newer local/dev build is never told to
+/// "update" backwards; unparseable versions fall back to plain inequality.
+fn version_is_newer(candidate: &str, installed: &str) -> bool {
+    match (
+        flint_host::update::Version::parse(candidate),
+        flint_host::update::Version::parse(installed),
+    ) {
+        (Some(candidate), Some(installed)) => candidate > installed,
+        _ => candidate != installed,
+    }
+}
+
 fn page_strip(
     entries: &[StripEntry],
     active_slot: Option<usize>,
@@ -3237,11 +3486,7 @@ impl LauncherView {
     fn update_available(&self, info: &flint_host::PluginInfo) -> Option<String> {
         let index = self.registry_index.as_ref()?;
         let entry = index.get(&info.id)?;
-        if entry.version != info.version {
-            Some(entry.version.clone())
-        } else {
-            None
-        }
+        version_is_newer(&entry.version, &info.version).then(|| entry.version.clone())
     }
 
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
@@ -3477,6 +3722,24 @@ impl LauncherView {
                 "escape" => {
                     self.state
                         .answer_prompt(flint_host::confirm::Decision::Deny);
+                    self.sync_window_size(window);
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        // A newer-release prompt is modal too: Enter downloads the installer,
+        // Esc postpones it (the daily check asks again tomorrow).
+        if self.update_prompt.is_some() {
+            match keystroke.key.as_str() {
+                "enter" => {
+                    self.start_update_download(cx);
+                    self.sync_window_size(window);
+                }
+                "escape" => {
+                    self.update_prompt = None;
                     self.sync_window_size(window);
                 }
                 _ => {}
@@ -4692,6 +4955,76 @@ fn controller_tick(
         }
     }
 
+    // Host release check and download: both run off the main thread, their
+    // results land here. An available release raises the prompt once.
+    {
+        let update_result = state.view.update(cx, |view, _cx| {
+            match view.update_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(outcome)) => {
+                    view.update_rx = None;
+                    Some(outcome)
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    view.update_rx = None;
+                    None
+                }
+                _ => None,
+            }
+        });
+        if let Some(flint_host::update::Outcome::Available {
+            current,
+            latest,
+            release,
+        }) = update_result
+        {
+            state.view.update(cx, |view, cx| {
+                if view.update_prompt.is_none() {
+                    view.update_prompt = Some(UpdatePrompt {
+                        current,
+                        latest,
+                        release,
+                    });
+                    cx.notify();
+                }
+            });
+        }
+
+        let download_result = state.view.update(cx, |view, _cx| {
+            match view.update_download_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(result)) => {
+                    view.update_download_rx = None;
+                    Some(result)
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    view.update_download_rx = None;
+                    Some(Err("下载线程异常退出".to_string()))
+                }
+                _ => None,
+            }
+        });
+        if let Some(result) = download_result {
+            state.view.update(cx, |view, cx| {
+                match result {
+                    Ok(downloaded) => {
+                        let _ = flint_platform::reveal_path(&downloaded.path);
+                        let name = downloaded
+                            .path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        view.notify(if downloaded.verified {
+                            format!("已下载并校验：{name}，已打开所在文件夹")
+                        } else {
+                            format!("已下载：{name}（无校验文件，仅靠 HTTPS）")
+                        });
+                    }
+                    Err(error) => view.notify(format!("更新下载失败：{error}")),
+                }
+                cx.notify();
+            });
+        }
+    }
+
     let (show, hide) = state.view.update(cx, |view, _cx| {
         let show = std::mem::take(&mut view.pending_show);
         let hide = std::mem::take(&mut view.pending_hide);
@@ -4862,5 +5195,17 @@ mod tests {
             matches!(plugin_row_at(&rows, 1), Some(PluginListRow::Available(entry)) if entry.id == "dev.b")
         );
         assert!(plugin_row_at(&rows, 2).is_none());
+    }
+    #[test]
+    fn plugin_updates_only_go_forward_in_version_order() {
+        assert!(version_is_newer("0.2.0", "0.1.0"));
+        assert!(version_is_newer("0.10.0", "0.9.0"));
+        assert!(version_is_newer("1.0.0", "0.99.99"));
+        assert!(!version_is_newer("0.2.0", "0.2.0"));
+        // A newer local/dev build must not be "updated" backwards.
+        assert!(!version_is_newer("0.1.0", "0.2.0"));
+        // Non-semver labels still fall back to inequality.
+        assert!(version_is_newer("nightly", "0.2.0"));
+        assert!(!version_is_newer("nightly", "nightly"));
     }
 }

@@ -29,6 +29,10 @@ pub enum UpdateError {
     Network(#[from] flint_platform::fetch::FetchError),
     #[error("the release feed could not be read: {0}")]
     Parse(String),
+    #[error("this release has no installer for {0}")]
+    NoAsset(String),
+    #[error("checksum mismatch: expected {expected}, got {actual}")]
+    Checksum { expected: String, actual: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -165,6 +169,55 @@ pub fn fetch_latest() -> Result<Release, UpdateError> {
     let url = std::env::var("FLINT_RELEASE_FEED").unwrap_or_else(|_| LATEST_URL.to_string());
     let text = flint_platform::fetch::text(&url)?;
     serde_json::from_str(&text).map_err(|error| UpdateError::Parse(error.to_string()))
+}
+
+/// What one downloaded installer produced.
+#[derive(Debug)]
+pub struct Downloaded {
+    pub path: std::path::PathBuf,
+    /// Whether a `SHA256SUMS` entry matched the file. False means the only
+    /// guarantee is HTTPS; the caller should say so instead of implying more.
+    pub verified: bool,
+}
+
+/// Download this platform's installer into `dest_dir` and verify it against
+/// the release's `SHA256SUMS` when one is published.
+///
+/// The hash is checked **after** the download and before returning the path:
+/// a mismatched file is deleted rather than handed to the user as an
+/// installer. A release without checksums still downloads - HTTPS is the fallback.
+pub fn download_installer(
+    release: &Release,
+    platform: &str,
+    dest_dir: &std::path::Path,
+) -> Result<Downloaded, UpdateError> {
+    let asset = release
+        .asset_for(platform)
+        .ok_or_else(|| UpdateError::NoAsset(platform.to_string()))?;
+    std::fs::create_dir_all(dest_dir)?;
+    let path = dest_dir.join(&asset.name);
+    flint_platform::fetch::to_file(&asset.browser_download_url, &path)?;
+
+    let mut verified = false;
+    if let Some(checksums) = release.checksums() {
+        let text = flint_platform::fetch::text(&checksums.browser_download_url)?;
+        let expected = text.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == asset.name).then(|| hash.to_lowercase())
+        });
+        if let Some(expected) = expected {
+            let bytes = std::fs::read(&path)?;
+            let actual = crate::sha256::hex_digest(&bytes);
+            if actual != expected {
+                let _ = std::fs::remove_file(&path);
+                return Err(UpdateError::Checksum { expected, actual });
+            }
+            verified = true;
+        }
+    }
+    Ok(Downloaded { path, verified })
 }
 
 fn stamp_path(data_dir: &std::path::Path) -> std::path::PathBuf {
@@ -324,6 +377,64 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("update-check.json"), b"not json").unwrap();
         assert!(is_due(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_installer_verifies_and_saves() {
+        let dir = std::env::temp_dir().join(format!("flint-update-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = b"installer bytes";
+        let installer = dir.join("Flint-1.4.0.dmg");
+        std::fs::write(&installer, payload).unwrap();
+        let hash = crate::sha256::hex_digest(payload);
+        let sums = dir.join("SHA256SUMS");
+        std::fs::write(&sums, format!("{hash}  Flint-1.4.0.dmg\n")).unwrap();
+
+        let release = release(
+            "v1.4.0",
+            &[
+                (
+                    "Flint-1.4.0.dmg",
+                    &format!("file://{}", installer.display()),
+                ),
+                ("SHA256SUMS", &format!("file://{}", sums.display())),
+            ],
+        );
+        let out = dir.join("out");
+        let downloaded = download_installer(&release, "macos-aarch64", &out).unwrap();
+        assert!(downloaded.verified);
+        assert_eq!(downloaded.path, out.join("Flint-1.4.0.dmg"));
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mismatched_installer_is_deleted_and_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("flint-update-mismatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = dir.join("Flint-1.4.0.dmg");
+        std::fs::write(&installer, b"installer bytes").unwrap();
+        let sums = dir.join("SHA256SUMS");
+        std::fs::write(&sums, format!("{}  Flint-1.4.0.dmg\n", "0".repeat(64))).unwrap();
+
+        let release = release(
+            "v1.4.0",
+            &[
+                (
+                    "Flint-1.4.0.dmg",
+                    &format!("file://{}", installer.display()),
+                ),
+                ("SHA256SUMS", &format!("file://{}", sums.display())),
+            ],
+        );
+        let out = dir.join("out");
+        let error = download_installer(&release, "macos-aarch64", &out).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert!(!out.join("Flint-1.4.0.dmg").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
