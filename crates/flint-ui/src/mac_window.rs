@@ -216,15 +216,25 @@ pub fn acquire_standalone_entry(_window: &Window) -> bool {
 /// The standalone window is gone. Drop the Dock entry when it was the last
 /// one.
 pub fn release_standalone_entry() -> bool {
-    // `try_update` returns the value it replaced, so a window that never
-    // took an entry cannot take one away from another window.
-    let previous = STANDALONE_WINDOWS
-        .try_update(
+    // Decrement with a compare-exchange loop: `fetch_update` is deprecated on
+    // newer Rust and `try_update` is newer than the workspace's 1.90 MSRV.
+    // The loop observes the replaced value, so a window that never took an
+    // entry cannot take one away from another window.
+    let mut previous = STANDALONE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if previous == 0 {
+            return false;
+        }
+        match STANDALONE_WINDOWS.compare_exchange_weak(
+            previous,
+            previous - 1,
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
-            |count| count.checked_sub(1),
-        )
-        .unwrap_or(0);
+        ) {
+            Ok(_) => break,
+            Err(actual) => previous = actual,
+        }
+    }
     if previous != 1 {
         return false;
     }
