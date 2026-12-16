@@ -52,6 +52,15 @@ const PROMPT_BASE_HEIGHT: f32 = 210.0;
 const PROMPT_LINE_HEIGHT: f32 = 16.0;
 /// A plugin row: name, version, state, permissions.
 const PLUGIN_ROW_HEIGHT: f32 = 58.0;
+/// Most rows the plugin manager shows at once. The rest scrolls: the registry
+/// can grow without the panel growing off the screen.
+const MAX_PLUGIN_VISIBLE_ROWS: usize = 9;
+/// How long a registry refresh is considered fresh. Opening the plugin page
+/// triggers a fetch, but flipping between pages should not hammer GitHub.
+const REGISTRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Install-confirmation panel: chrome plus one line per capability.
+const INSTALL_PROMPT_BASE_HEIGHT: f32 = 150.0;
+const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, plugin window mode, font sizes.
@@ -173,6 +182,22 @@ pub struct LauncherView {
     /// The registry index, fetched when the user asks for updates. `None`
     /// means "not fetched yet" or "fetch failed".
     registry_index: Option<flint_host::registry::Index>,
+    /// A registry fetch running off the main thread. `manual` marks a `U`
+    /// press, which reports success; an automatic refresh stays quiet.
+    registry_rx: Option<
+        std::sync::mpsc::Receiver<(bool, Result<flint_host::registry::Index, String>)>,
+    >,
+    /// When the last registry fetch finished, for the refresh throttle.
+    registry_fetched_at: Option<std::time::Instant>,
+    /// An install or update running off the main thread.
+    install_rx: Option<std::sync::mpsc::Receiver<InstallOutcome>>,
+    /// Id of the plugin currently being downloaded, shown as "安装中…".
+    installing: Option<String>,
+    /// A plugin whose permissions are on screen waiting for a yes.
+    install_prompt: Option<InstallPrompt>,
+    /// Whether the plugin manager was the active page on the previous tick,
+    /// so entering it can refresh the registry.
+    plugins_page_active: bool,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
     /// Plugin windows that live in their own OS window.
@@ -216,6 +241,30 @@ struct DetachedWindow {
 enum StripEntry {
     Page { title: String },
     Detached { title: String },
+}
+
+/// One row in the plugin manager: installed plugins first, then what the
+/// registry offers but is not installed yet.
+#[derive(Debug, Clone)]
+enum PluginListRow {
+    Header(&'static str),
+    Installed(flint_host::PluginInfo),
+    Available(flint_host::registry::Entry),
+}
+
+/// A plugin waiting for the user to accept its permissions before download.
+struct InstallPrompt {
+    entry: flint_host::registry::Entry,
+    /// Updating an installed plugin rather than installing a new one.
+    is_update: bool,
+}
+
+/// The result of a background install or update.
+struct InstallOutcome {
+    name: String,
+    version: String,
+    is_update: bool,
+    result: Result<(), String>,
 }
 
 /// One event on its way to a plugin.
@@ -327,6 +376,12 @@ impl LauncherView {
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
             registry_index: None,
+            registry_rx: None,
+            registry_fetched_at: None,
+            install_rx: None,
+            installing: None,
+            install_prompt: None,
+            plugins_page_active: false,
             notice_until: None,
             focus_prompt: false,
             prompts,
@@ -356,6 +411,122 @@ impl LauncherView {
         self.state.apply(result);
         self.refresh_icons();
         cx.notify();
+    }
+
+    /// The plugin manager uses the search box as a filter for its own list.
+    /// Returns true (and resets the selection) when that page is active, so
+    /// callers skip the file query and start from the first row again.
+    fn reset_plugin_filter(&mut self) -> bool {
+        if self.state.active_body() == &crate::page::PageBody::Plugins {
+            self.state.pages.active_mut().state.selection = 0;
+            self.state.pages.active_mut().state.scroll = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rows of the plugin manager: installed plugins, then registry entries
+    /// that are not installed, both filtered by the search box.
+    fn plugin_rows(&self) -> Vec<PluginListRow> {
+        let installed = self.host.plugins();
+        merge_plugin_rows(
+            &installed,
+            self.registry_index.as_ref(),
+            &self.state.display_text(),
+        )
+    }
+
+    /// Entering the plugin manager: show the cached registry at once, then
+    /// refresh it from GitHub in the background.
+    fn enter_plugins_page(&mut self) {
+        if self.registry_index.is_none()
+            && let Ok(index) = flint_host::registry_client::index(&flint_platform::data_dir(), false)
+        {
+            self.registry_index = Some(index);
+        }
+        self.refresh_registry(false);
+    }
+
+    /// Fetch the registry index off the main thread. Automatic refreshes are
+    /// throttled so flipping between pages does not hammer GitHub; `manual`
+    /// (the `U` key) always goes out.
+    fn refresh_registry(&mut self, manual: bool) {
+        if self.registry_rx.is_some() {
+            return;
+        }
+        if !manual
+            && self
+                .registry_fetched_at
+                .is_some_and(|at| at.elapsed() < REGISTRY_REFRESH_INTERVAL)
+        {
+            return;
+        }
+        let data_dir = flint_platform::data_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.registry_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = flint_host::registry_client::index(&data_dir, true)
+                .map_err(|error| error.to_string());
+            let _ = tx.send((manual, result));
+        });
+    }
+
+    /// Show the install/update confirmation: the permissions are read before
+    /// anything is downloaded, not after.
+    fn prompt_install(&mut self, entry: flint_host::registry::Entry, is_update: bool) {
+        self.install_prompt = Some(InstallPrompt { entry, is_update });
+    }
+
+    /// Install the plugin the user just confirmed, off the main thread: a
+    /// release asset is megabytes, and a frozen panel while it downloads is
+    /// worse than a short wait.
+    fn start_install(&mut self, prompt: InstallPrompt) {
+        if self.installing.is_some() {
+            self.notify("有插件正在安装，请稍候");
+            return;
+        }
+        let InstallPrompt { entry, is_update } = prompt;
+        self.installing = Some(entry.id.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.install_rx = Some(rx);
+        let plugins_dir = flint_platform::plugins_dir();
+        let staging = data_dir_tmp();
+        let platform = flint_platform::platform_key();
+        std::thread::spawn(move || {
+            let result = flint_host::registry_client::install(
+                &entry,
+                platform,
+                &plugins_dir,
+                &staging,
+                true,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            let _ = tx.send(InstallOutcome {
+                name: entry.name,
+                version: entry.version,
+                is_update,
+                result,
+            });
+        });
+    }
+
+    fn confirm_install(&mut self) {
+        let Some(prompt) = self.install_prompt.take() else {
+            return;
+        };
+        self.start_install(prompt);
+    }
+
+    /// The registry entry to update to, when the installed copy is behind.
+    fn update_entry_for(
+        &self,
+        info: &flint_host::PluginInfo,
+    ) -> Option<flint_host::registry::Entry> {
+        let index = self.registry_index.as_ref()?;
+        let entry = index.get(&info.id)?;
+        (entry.version != info.version).then(|| entry.clone())
     }
 
     fn source_label(&self, source: &str) -> String {
@@ -471,17 +642,33 @@ impl LauncherView {
         }
     }
 
-    /// Plugins page height: input, strip, one row per plugin, footer.
-    fn plugins_height(&self, rows: usize) -> f32 {
+    /// Plugins page height: input, strip, the visible rows (group headers
+    /// included), footer. When the install confirmation is open, its own
+    /// content replaces the list.
+    fn plugins_height(&self) -> f32 {
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
             PAGE_STRIP_HEIGHT + 1.0
         };
-        let body = if rows == 0 {
+        if let Some(prompt) = &self.install_prompt {
+            let lines = prompt.entry.capabilities.len() as f32;
+            return INPUT_HEIGHT
+                + 1.0
+                + strip
+                + 12.0
+                + INSTALL_PROMPT_BASE_HEIGHT
+                + lines * INSTALL_PROMPT_LINE_HEIGHT
+                + FOOTER_HEIGHT;
+        }
+        let rows = self.plugin_rows();
+        let selection = self.state.pages.active().state.selection;
+        let scroll = self.state.pages.active().state.scroll;
+        let (start, end) = plugin_window(&rows, selection, scroll);
+        let body = if rows.is_empty() {
             ROW_HEIGHT
         } else {
-            rows as f32 * PLUGIN_ROW_HEIGHT
+            rows[start..end].iter().map(plugin_row_height).sum()
         };
         INPUT_HEIGHT + 1.0 + strip + 12.0 + body + FOOTER_HEIGHT
     }
@@ -517,7 +704,7 @@ impl LauncherView {
             return self.settings_height(SETTINGS_ROWS);
         }
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            return self.plugins_height(self.host.plugins().len());
+            return self.plugins_height();
         }
         if self.state.page_owns_input() {
             let strip = if self.state.strip_pages().is_empty() {
@@ -610,7 +797,7 @@ impl gpui::EntityInputHandler for LauncherView {
             // Text is on screen immediately; the plugin is asked after the
             // debounce window.
             self.queue_page_event();
-        } else {
+        } else if !self.reset_plugin_filter() {
             // Without this the characters appear and nothing is searched: the
             // panel shows the query next to "no matches" until the next
             // keystroke that happens to be a bound action.
@@ -715,7 +902,11 @@ impl Render for LauncherView {
                 // user sees the pinyin they are still choosing from.
                 let search = self.state.display_text();
                 let empty = search.is_empty();
-                let on_home = self.state.is_home();
+                // The search box takes typing on the home page and on the
+                // plugin manager (where it filters the list), so both get the
+                // blinking caret. Other host pages have no editable input.
+                let on_home = self.state.is_home()
+                    || self.state.active_body() == &crate::page::PageBody::Plugins;
                 // The caret always occupies its 2px of layout and only its
                 // colour changes. Appearing and disappearing would shove the
                 // text sideways twice a second, which is far more distracting
@@ -862,45 +1053,105 @@ impl Render for LauncherView {
             }
         }
 
-        // The plugin manager: what is installed, whether it is on, and what it
-        // was allowed to do.
+        // The plugin manager: installed plugins, what the registry offers, and
+        // what each one was allowed to do.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            let plugins = self.host.plugins();
-            let selected = self.state.pages.active().state.selection;
-            let rows = plugins.len();
+            let rows = self.plugin_rows();
+            let selectable = plugin_selectable_count(&rows);
+            let selection = self
+                .state
+                .pages
+                .active()
+                .state
+                .selection
+                .min(selectable.saturating_sub(1));
+            let scroll = self.state.pages.active().state.scroll;
+            let (start, end) = plugin_window(&rows, selection, scroll);
+            self.state.pages.active_mut().state.selection = selection;
+            self.state.pages.active_mut().state.scroll = start;
 
-            let mut body = div().flex().flex_col().py(px(6.0));
-            if plugins.is_empty() {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(ROW_HEIGHT))
-                        .px(px(INPUT_PADDING_X))
-                        .text_size(px(12.0))
-                        .text_color(color(theme.hint_text))
-                        .child("还没有安装插件：放进插件目录即可，无需重启".to_string()),
-                );
-            }
             let permanent: Vec<(String, Vec<flint_protocol::Capability>)> = self
                 .host
                 .gate()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .always_all();
-            for (index, info) in plugins.iter().enumerate() {
-                let allowed = permanent
+
+            let body = if let Some(prompt) = &self.install_prompt {
+                install_prompt_body(prompt, theme, cx)
+            } else {
+                let mut body = div().flex().flex_col().py(px(6.0));
+                if rows.is_empty() {
+                    let message = if self.registry_rx.is_some() && self.registry_index.is_none() {
+                        "正在获取插件列表…"
+                    } else if self.registry_index.is_none() {
+                        "还没有安装插件：放进插件目录即可，无需重启"
+                    } else {
+                        "没有匹配的插件"
+                    };
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(ROW_HEIGHT))
+                            .px(px(INPUT_PADDING_X))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.hint_text))
+                            .child(message.to_string()),
+                    );
+                }
+                // The selectable index is global to the list, not to the
+                // visible slice: rows above the window still count.
+                let mut selectable_index = rows[..start]
                     .iter()
-                    .find(|(id, _)| *id == info.id)
-                    .map(|(_, list)| list.clone())
-                    .unwrap_or_default();
-                let new_version = self.update_available(info);
-                body = body.child(
-                    plugin_row(info, &allowed, index == selected, theme, index, new_version, cx)
-                        .id(("plugin", index))
-                        .cursor_pointer(),
-                );
-            }
+                    .filter(|row| !matches!(row, PluginListRow::Header(_)))
+                    .count();
+                for row in &rows[start..end] {
+                    match row {
+                        PluginListRow::Header(label) => {
+                            body = body.child(section_header(label.to_string(), theme));
+                        }
+                        PluginListRow::Installed(info) => {
+                            let allowed = permanent
+                                .iter()
+                                .find(|(id, _)| *id == info.id)
+                                .map(|(_, list)| list.clone())
+                                .unwrap_or_default();
+                            let new_version = self.update_available(info);
+                            body = body.child(
+                                plugin_row(
+                                    info,
+                                    &allowed,
+                                    selectable_index == selection,
+                                    theme,
+                                    new_version,
+                                    cx,
+                                )
+                                .id(("plugin", selectable_index))
+                                .cursor_pointer(),
+                            );
+                            selectable_index += 1;
+                        }
+                        PluginListRow::Available(entry) => {
+                            let installing =
+                                self.installing.as_deref() == Some(entry.id.as_str());
+                            body = body.child(
+                                available_plugin_row(
+                                    entry,
+                                    selectable_index == selection,
+                                    installing,
+                                    theme,
+                                    cx,
+                                )
+                                .id(("available", selectable_index))
+                                .cursor_pointer(),
+                            );
+                            selectable_index += 1;
+                        }
+                    }
+                }
+                body
+            };
 
             return div()
                 .id("plugins")
@@ -913,7 +1164,7 @@ impl Render for LauncherView {
                 .flex()
                 .flex_col()
                 .w(px(PANEL_WIDTH))
-                .h(px(self.plugins_height(rows)))
+                .h(px(self.plugins_height()))
                 .bg(color(theme.panel))
                 .rounded(px(14.0))
                 .border_1()
@@ -1668,7 +1919,6 @@ fn plugin_row(
     permanent: &[flint_protocol::Capability],
     selected: bool,
     theme: Theme,
-    index: usize,
     new_version: Option<String>,
     cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
@@ -1700,6 +1950,8 @@ fn plugin_row(
 
     // The main area is the toggle target; the remove button sits beside it so
     // a click on "移除" cannot also toggle the plugin it is removing.
+    let toggle_id = info.id.clone();
+    let remove_id = info.id.clone();
     div()
         .flex()
         .flex_col()
@@ -1726,7 +1978,7 @@ fn plugin_row(
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.toggle_plugin_at(index);
+                                view.toggle_plugin(&toggle_id);
                                 view.sync_window_size(window);
                                 cx.notify();
                             }),
@@ -1777,7 +2029,7 @@ fn plugin_row(
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.remove_plugin_at(index);
+                                view.remove_plugin(&remove_id);
                                 view.sync_window_size(window);
                                 cx.notify();
                             }),
@@ -1790,6 +2042,346 @@ fn plugin_row(
                 .text_color(color(theme.item_subtitle))
                 .child(permissions.to_string()),
         )
+}
+
+/// Merge installed plugins with the registry index into one filtered list.
+///
+/// Installed plugins come first: what is on the machine is what the user
+/// came to manage. Registry entries that are already installed are not
+/// repeated in the second group.
+fn merge_plugin_rows(
+    installed: &[flint_host::PluginInfo],
+    registry: Option<&flint_host::registry::Index>,
+    filter: &str,
+) -> Vec<PluginListRow> {
+    let filter = filter.trim().to_lowercase();
+    let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(&filter);
+
+    let installed_rows: Vec<PluginListRow> = installed
+        .iter()
+        .filter(|info| matches(&info.name) || matches(&info.id) || matches(&info.description))
+        .cloned()
+        .map(PluginListRow::Installed)
+        .collect();
+
+    let installed_ids: std::collections::HashSet<&str> =
+        installed.iter().map(|info| info.id.as_str()).collect();
+    let mut available: Vec<flint_host::registry::Entry> = registry
+        .map(|index| {
+            index
+                .entries
+                .iter()
+                .filter(|entry| !installed_ids.contains(entry.id.as_str()))
+                .filter(|entry| entry.matches(&filter))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    available.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut rows = Vec::new();
+    if !installed_rows.is_empty() {
+        rows.push(PluginListRow::Header("已安装"));
+        rows.extend(installed_rows);
+    }
+    if !available.is_empty() {
+        rows.push(PluginListRow::Header("可安装"));
+        rows.extend(available.into_iter().map(PluginListRow::Available));
+    }
+    rows
+}
+
+/// A row's height in the plugin manager.
+fn plugin_row_height(row: &PluginListRow) -> f32 {
+    match row {
+        PluginListRow::Header(_) => SECTION_HEADER_HEIGHT,
+        _ => PLUGIN_ROW_HEIGHT,
+    }
+}
+
+/// The selectable (non-header) row at `selection`.
+fn plugin_row_at(rows: &[PluginListRow], selection: usize) -> Option<&PluginListRow> {
+    rows.iter()
+        .filter(|row| !matches!(row, PluginListRow::Header(_)))
+        .nth(selection)
+}
+
+/// How many selectable rows the list has.
+fn plugin_selectable_count(rows: &[PluginListRow]) -> usize {
+    rows.iter()
+        .filter(|row| !matches!(row, PluginListRow::Header(_)))
+        .count()
+}
+
+/// The visible slice of the plugin list, scrolled so the selected row stays in
+/// view. Pure, so the window height and the renderer agree on the same rows.
+fn plugin_window(rows: &[PluginListRow], selection: usize, scroll: usize) -> (usize, usize) {
+    if rows.is_empty() {
+        return (0, 0);
+    }
+    // Map the selection (a selectable-row index) to its row index, headers
+    // included.
+    let mut sel_row = rows.len() - 1;
+    let mut seen = 0;
+    for (index, row) in rows.iter().enumerate() {
+        if matches!(row, PluginListRow::Header(_)) {
+            continue;
+        }
+        if seen == selection {
+            sel_row = index;
+            break;
+        }
+        seen += 1;
+    }
+    let mut start = scroll.min(rows.len() - 1);
+    if sel_row < start {
+        start = sel_row;
+        // Keep the group header above the selected row visible with it: a
+        // row scrolled in alone loses the label that says what group it is.
+        if start > 0 && matches!(rows[start - 1], PluginListRow::Header(_)) {
+            start -= 1;
+        }
+    }
+    if sel_row >= start + MAX_PLUGIN_VISIBLE_ROWS {
+        start = sel_row + 1 - MAX_PLUGIN_VISIBLE_ROWS;
+    }
+    start = start.min(rows.len().saturating_sub(MAX_PLUGIN_VISIBLE_ROWS));
+    let end = (start + MAX_PLUGIN_VISIBLE_ROWS).min(rows.len());
+    (start, end)
+}
+
+/// A registry plugin that is not installed yet: name, summary and an install
+/// action. Unsupported platforms are listed but cannot be installed.
+fn available_plugin_row(
+    entry: &flint_host::registry::Entry,
+    selected: bool,
+    installing: bool,
+    theme: Theme,
+    cx: &mut Context<LauncherView>,
+) -> gpui::Div {
+    let supported = entry
+        .asset_for(flint_platform::platform_key())
+        .is_some();
+    let action_label = if installing {
+        "安装中…"
+    } else if supported {
+        "安装"
+    } else {
+        "不支持此平台"
+    };
+    let action_color = if supported || installing {
+        theme.accent
+    } else {
+        theme.hint_text
+    };
+    let entry_for_main = entry.clone();
+    let entry_for_button = entry.clone();
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(3.0))
+        .h(px(PLUGIN_ROW_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .when(!selected, |el| {
+            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.prompt_install(entry_for_main.clone(), false);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        )
+                        .when_some(
+                            crate::ui_icons::icon(
+                                "plugin",
+                                crate::brand::Artwork::for_appearance(theme.appearance),
+                            ),
+                            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .text_color(color(if selected {
+                                    theme.item_selected_text
+                                } else {
+                                    theme.item_text
+                                }))
+                                .child(format!("{}  {}", entry.name, entry.version)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(color(action_color))
+                        .hover(move |style| style.bg(color(theme.item_selected_bg)))
+                        .child(action_label.to_string())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                                view.prompt_install(entry_for_button.clone(), false);
+                                view.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(color(theme.item_subtitle))
+                .child(entry.summary.clone()),
+        )
+}
+
+/// The install/update confirmation: who it is, what it wants, and the two
+/// answers. The permissions are the point of this panel - a download should
+/// never start before the user has seen them.
+fn install_prompt_body(
+    prompt: &InstallPrompt,
+    theme: Theme,
+    cx: &mut Context<LauncherView>,
+) -> gpui::Div {
+    let entry = &prompt.entry;
+    let is_update = prompt.is_update;
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .px(px(INPUT_PADDING_X))
+        .py(px(12.0));
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .text_color(color(theme.item_text))
+                    .child(format!(
+                        "{} {} {}",
+                        if is_update { "更新" } else { "安装" },
+                        entry.name,
+                        entry.version
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(entry.id.clone()),
+            ),
+    );
+    if !entry.summary.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(color(theme.item_subtitle))
+                .child(entry.summary.clone()),
+        );
+    }
+    if entry.capabilities.is_empty() {
+        body = body.child(
+            div()
+                .mt(px(4.0))
+                .text_size(px(11.0))
+                .text_color(color(theme.hint_text))
+                .child("它不申请任何权限。".to_string()),
+        );
+    } else {
+        body = body.child(
+            div()
+                .mt(px(4.0))
+                .text_size(px(11.0))
+                .text_color(color(theme.hint_text))
+                .child("它会申请这些权限：".to_string()),
+        );
+        for capability in &entry.capabilities {
+            let high = capability.needs_confirmation();
+            body = body.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(if high {
+                        theme.accent
+                    } else {
+                        theme.item_subtitle
+                    }))
+                    .child(capability.disclosure()),
+            );
+        }
+    }
+    if entry.has_high_risk() {
+        body = body.child(
+            div()
+                .mt(px(2.0))
+                .text_size(px(11.0))
+                .text_color(color(theme.accent))
+                .child("⚠ 含高风险权限，每次使用都需要你确认。".to_string()),
+        );
+    }
+    let mut actions = div().flex().items_center().gap_2().mt(px(6.0));
+    actions = actions.child(
+        div()
+            .id("install-confirm")
+            .cursor_pointer()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(color(theme.accent))
+            .text_size(px(11.0))
+            .text_color(color(theme.item_selected_text))
+            .child(if is_update { "更新" } else { "安装" }.to_string())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view: &mut LauncherView, _event, window, cx| {
+                    view.confirm_install();
+                    view.sync_window_size(window);
+                    cx.notify();
+                }),
+            ),
+    );
+    actions = actions.child(
+        div()
+            .id("install-cancel")
+            .cursor_pointer()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(color(theme.separator))
+            .text_size(px(11.0))
+            .text_color(color(theme.item_text))
+            .child("取消".to_string())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view: &mut LauncherView, _event, window, cx| {
+                    view.install_prompt = None;
+                    view.sync_window_size(window);
+                    cx.notify();
+                }),
+            ),
+    );
+    body = body.child(actions);
+    body
 }
 
 /// One line of feedback for an action that did not happen.
@@ -2516,15 +3108,12 @@ impl LauncherView {
             .collect()
     }
 
-    /// Run an action against the selected row. `Open` falls back to the item's
-    /// own primary action so a plugin can define what Enter means for it.
-    /// Turn the plugin at `index` on or off. Shared by the keyboard and the
-    /// pointer so the two can never drift apart.
-    fn toggle_plugin_at(&mut self, index: usize) {
-        let Some(info) = self.host.plugins().get(index).cloned() else {
+    /// Turn the plugin on or off. Shared by the keyboard and the pointer so
+    /// the two can never drift apart.
+    fn toggle_plugin(&mut self, id: &str) {
+        let Some(info) = self.host.plugins().into_iter().find(|info| info.id == id) else {
             return;
         };
-        self.state.pages.active_mut().state.selection = index;
         let wanted = !info.state.is_enabled();
         if self.host.set_plugin_enabled(&info.id, wanted) {
             self.notify(format!(
@@ -2537,80 +3126,17 @@ impl LauncherView {
         }
     }
 
-    /// Remove the plugin at `index` entirely: its directory is deleted and it is
-    /// unloaded, so it stays gone rather than coming back disabled. Shared by
-    /// the pointer and the keyboard for the same reason as toggling.
-    fn remove_plugin_at(&mut self, index: usize) {
-        let Some(info) = self.host.plugins().get(index).cloned() else {
+    /// Remove the plugin entirely: its directory is deleted and it is unloaded,
+    /// so it stays gone rather than coming back disabled. Shared by the
+    /// pointer and the keyboard for the same reason as toggling.
+    fn remove_plugin(&mut self, id: &str) {
+        let Some(info) = self.host.plugins().into_iter().find(|info| info.id == id) else {
             return;
         };
-        self.state.pages.active_mut().state.selection = index;
         if self.host.remove_plugin(&info.id).is_ok() {
             self.notify(format!("{} 已移除", info.name));
         } else {
             self.notify("移除失败，看日志");
-        }
-    }
-
-    /// Fetch the registry index from the main repo. Called when the user
-    /// presses "u" on the plugin page. Cached in `registry_index` so the
-    /// plugin rows can show which plugins have updates available.
-    fn fetch_registry_index(&mut self) {
-        let data_dir = flint_platform::data_dir();
-        match flint_host::registry_client::index(&data_dir, true) {
-            Ok(index) => {
-                self.registry_index = Some(index);
-                self.notify("已拉取最新插件列表");
-            }
-            Err(error) => {
-                self.notify(format!("拉取失败: {error}"));
-            }
-        }
-    }
-
-    /// Update the plugin at `index` to the version in the registry index.
-    /// Fetches the index first if not already cached, then installs.
-    fn update_plugin_at(&mut self, index: usize) {
-        let Some(info) = self.host.plugins().get(index).cloned() else {
-            return;
-        };
-        self.state.pages.active_mut().state.selection = index;
-
-        // Ensure we have the index.
-        if self.registry_index.is_none() {
-            self.fetch_registry_index();
-        }
-        let Some(index) = self.registry_index.as_ref() else {
-            self.notify("请先拉取插件列表（按 U）");
-            return;
-        };
-        let Some(entry) = index.get(&info.id) else {
-            self.notify("索引里没有这个插件");
-            return;
-        };
-        if entry.version == info.version {
-            self.notify(format!("{} 已是最新", info.name));
-            return;
-        }
-
-        // Install the update.
-        let plugins_dir = flint_platform::plugins_dir();
-        let staging = data_dir_tmp();
-        match flint_host::registry_client::install(
-            entry,
-            flint_platform::platform_key(),
-            &plugins_dir,
-            &staging,
-            true,
-        ) {
-            Ok(_manifest) => {
-                self.notify(format!("{} 已更新到 {}", info.name, entry.version));
-                // Reload plugins so the new version is picked up.
-                self.host.discover();
-            }
-            Err(error) => {
-                self.notify(format!("更新失败: {error}"));
-            }
         }
     }
 
@@ -2924,47 +3450,80 @@ impl LauncherView {
             }
         }
 
-        // The plugin manager: arrows move, Enter turns a plugin on or off.
+        // The plugin manager: arrows move, Enter installs/updates/toggles,
+        // Delete removes, U refreshes the registry.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            let rows = self.host.plugins().len();
+            // The install confirmation is modal: only yes and no get through.
+            if self.install_prompt.is_some() {
+                match keystroke.key.as_str() {
+                    "enter" => {
+                        self.confirm_install();
+                        self.sync_window_size(window);
+                    }
+                    "escape" => {
+                        self.install_prompt = None;
+                        self.sync_window_size(window);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                return;
+            }
+            let rows = self.plugin_rows();
+            let count = plugin_selectable_count(&rows);
             match keystroke.key.as_str() {
                 "up" => {
                     let current = self.state.pages.active().state.selection;
                     let next = current.saturating_sub(1);
                     self.state.pages.active_mut().state.selection = next;
+                    self.sync_window_size(window);
                     cx.notify();
                     return;
                 }
                 "down" => {
                     let current = self.state.pages.active().state.selection;
-                    let next = (current + 1).min(rows.saturating_sub(1));
+                    let next = (current + 1).min(count.saturating_sub(1));
                     self.state.pages.active_mut().state.selection = next;
+                    self.sync_window_size(window);
                     cx.notify();
                     return;
                 }
                 "delete" => {
                     let selected = self.state.pages.active().state.selection;
-                    self.remove_plugin_at(selected);
+                    if let Some(PluginListRow::Installed(info)) = plugin_row_at(&rows, selected) {
+                        self.remove_plugin(&info.id);
+                        self.sync_window_size(window);
+                    }
                     cx.notify();
                     return;
                 }
                 "u" => {
-                    self.fetch_registry_index();
+                    self.refresh_registry(true);
                     cx.notify();
                     return;
                 }
                 "enter" => {
                     let selected = self.state.pages.active().state.selection;
-                    // If the selected plugin has an update available, Enter updates
-                    // it instead of toggling. Otherwise Enter toggles as before.
-                    let plugins = self.host.plugins();
-                    if let Some(info) = plugins.get(selected)
-                        && self.update_available(info).is_some()
-                    {
-                        self.update_plugin_at(selected);
-                    } else {
-                        self.toggle_plugin_at(selected);
+                    match plugin_row_at(&rows, selected).cloned() {
+                        Some(PluginListRow::Installed(info)) => {
+                            if let Some(entry) = self.update_entry_for(&info) {
+                                self.prompt_install(entry, true);
+                            } else {
+                                self.toggle_plugin(&info.id);
+                            }
+                        }
+                        Some(PluginListRow::Available(entry)) => {
+                            if entry.asset_for(flint_platform::platform_key()).is_none() {
+                                self.notify("这个插件不支持这台机器");
+                            } else if self.installing.as_deref() == Some(entry.id.as_str()) {
+                                self.notify("正在安装…");
+                            } else {
+                                self.prompt_install(entry, false);
+                            }
+                        }
+                        _ => {}
                     }
+                    self.sync_window_size(window);
                     cx.notify();
                     return;
                 }
@@ -3039,7 +3598,9 @@ impl LauncherView {
                                 self.queue_page_event();
                             } else {
                                 self.state.input.clear();
-                                self.run_query(cx);
+                                if !self.reset_plugin_filter() {
+                                    self.run_query(cx);
+                                }
                             }
                         }
                         _ => {
@@ -3056,7 +3617,9 @@ impl LauncherView {
                                     self.queue_page_event();
                                 } else {
                                     self.state.input.push_str(&contents);
-                                    self.run_query(cx);
+                                    if !self.reset_plugin_filter() {
+                                        self.run_query(cx);
+                                    }
                                 }
                             }
                         }
@@ -3077,7 +3640,9 @@ impl LauncherView {
                 return;
             }
             self.state.backspace();
-            self.run_query(cx);
+            if !self.reset_plugin_filter() {
+                self.run_query(cx);
+            }
             return;
         }
 
@@ -3085,7 +3650,9 @@ impl LauncherView {
         // when it is also bound to "dismiss" somewhere else.
         if keystroke.key == "backspace" && modifiers == flint_config::Modifiers::NONE {
             self.state.backspace();
-            self.run_query(cx);
+            if !self.reset_plugin_filter() {
+                self.run_query(cx);
+            }
             return;
         }
 
@@ -3268,7 +3835,7 @@ fn footer(
     };
     let text = if plugins {
         format!(
-            "{} 选择 · {} 启停/更新 · Del 移除 · U 拉取列表 · {} 返回",
+            "{} 选择 · {} 安装/启停/更新 · Del 移除 · U 刷新列表 · {} 返回",
             hint(Action::MoveDown, "↓"),
             hint(Action::Open, "⏎"),
             hint(Action::Dismiss, "Esc"),
@@ -3561,6 +4128,7 @@ pub fn run(
                         page_result_rx,
                         page_tx: std::sync::Mutex::new(None),
                         ticks: std::sync::atomic::AtomicU64::new(0),
+                        blink_at: std::cell::Cell::new(std::time::Instant::now()),
                         summon: summon.clone(),
                         summon_plugins: summon_plugins.clone(),
                     });
@@ -3716,6 +4284,9 @@ struct ControllerState {
     /// The plugin worker channel, started on the first tick.
     page_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PageEventRequest>>>,
     ticks: std::sync::atomic::AtomicU64,
+    /// When the caret last changed colour. Wall-clock, not a frame count:
+    /// frames are demand-driven, so a count is not a duration.
+    blink_at: std::cell::Cell<std::time::Instant>,
     /// Set by the watcher thread on a summon; consumed by the next tick,
     /// which then focuses the input and applies the show guard.
     summon: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3734,6 +4305,23 @@ fn controller_tick(
     state
         .ticks
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // The caret blinks on the wall clock, not on the frame counter. Frame
+    // delivery is demand-driven: an idle panel still ticks, but at whatever
+    // rate the display link hands out frames, so "every 60 ticks" measured
+    // nothing. It also used to sit after the show/hide early return below,
+    // which meant it only ran on the rare frame something was shown or
+    // hidden - the caret never changed colour at all.
+    const CARET_BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+    let now = std::time::Instant::now();
+    if now.duration_since(state.blink_at.get()) >= CARET_BLINK {
+        state.blink_at.set(now);
+        state.view.update(cx, |view, cx| {
+            view.caret_on = !view.caret_on;
+            cx.notify();
+        });
+    }
+
     // A prompt that just appeared needs the taller modal window; the flag
     // is set by the prompt drain below, the size applies on this frame.
     let prompt_just_shown = state
@@ -3804,6 +4392,16 @@ fn controller_tick(
                 view.pending_hide = true;
             }
         });
+    }
+
+    // A panel launched visible (app icon, login item) never goes through the
+    // summon path, so nothing set `has_been_active`; click-away then ignored
+    // every click for the life of the process. Seeing the panel on screen is
+    // the condition the flag is meant to record. Hidden panels stay false, so
+    // a click that happened before the launcher appeared is still ignored.
+    let has_been_active = state.view.read(cx).has_been_active;
+    if !has_been_active && crate::mac_window::is_visible(window) {
+        state.view.update(cx, |view, _cx| view.has_been_active = true);
     }
 
     // Click-away dismissal: the global monitor saw a mouse-down outside the
@@ -3895,6 +4493,96 @@ fn controller_tick(
         });
     }
 
+    // The plugin manager refreshes its registry when it becomes the active
+    // page, and drains the background fetch / install results here. All three
+    // steps are non-blocking: network work lives on its own threads.
+    {
+        let entered = state.view.update(cx, |view, _cx| {
+            let is_plugins = view.state.active_body() == &crate::page::PageBody::Plugins;
+            let entered = is_plugins && !view.plugins_page_active;
+            view.plugins_page_active = is_plugins;
+            if entered {
+                view.enter_plugins_page();
+            }
+            entered
+        });
+        if entered {
+            state.view.update(cx, |_, cx| cx.notify());
+        }
+
+        let registry_result = state.view.update(cx, |view, _cx| match view
+            .registry_rx
+            .as_ref()
+            .map(|rx| rx.try_recv())
+        {
+            Some(Ok(value)) => {
+                view.registry_rx = None;
+                Some(value)
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                view.registry_rx = None;
+                Some((false, Err("后台线程异常退出".to_string())))
+            }
+            _ => None,
+        });
+        if let Some((manual, result)) = registry_result {
+            state.view.update(cx, |view, cx| {
+                view.registry_fetched_at = Some(std::time::Instant::now());
+                match result {
+                    Ok(index) => {
+                        view.registry_index = Some(index);
+                        if manual {
+                            view.notify("已拉取最新插件列表");
+                        }
+                    }
+                    Err(error) => {
+                        view.notify(format!("拉取失败: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }
+
+        let install_result = state.view.update(cx, |view, _cx| match view
+            .install_rx
+            .as_ref()
+            .map(|rx| rx.try_recv())
+        {
+            Some(Ok(outcome)) => {
+                view.install_rx = None;
+                Some(Ok(outcome))
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                view.install_rx = None;
+                Some(Err(()))
+            }
+            _ => None,
+        });
+        if let Some(result) = install_result {
+            state.view.update(cx, |view, cx| {
+                view.installing = None;
+                match result {
+                    Ok(outcome) => match outcome.result {
+                        Ok(()) => {
+                            // Load the new plugin immediately; the two-second
+                            // directory poll would get there too, just later.
+                            view.host.discover();
+                            view.notify(format!(
+                                "{} 已{}到 {}",
+                                outcome.name,
+                                if outcome.is_update { "更新" } else { "安装" },
+                                outcome.version
+                            ));
+                        }
+                        Err(error) => view.notify(format!("安装失败: {error}")),
+                    },
+                    Err(()) => view.notify("安装线程异常退出"),
+                }
+                cx.notify();
+            });
+        }
+    }
+
     let (show, hide) = state.view.update(cx, |view, _cx| {
         let show = std::mem::take(&mut view.pending_show);
         let hide = std::mem::take(&mut view.pending_hide);
@@ -3929,18 +4617,6 @@ fn controller_tick(
     }
 
     // Re-arm for the next frame.
-    // The caret blinks on the frame clock: one toggle per ~60 frames
-    // (about 1 second at 60fps). 31 was too fast and read as "always on".
-    if state
-        .ticks
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(60)
-    {
-        state.view.update(cx, |view, cx| {
-            view.caret_on = !view.caret_on;
-            cx.notify();
-        });
-    }
     rearm(state, window);
 }
 
@@ -3948,4 +4624,123 @@ fn controller_tick(
 fn rearm(state: &std::rc::Rc<ControllerState>, window: &mut gpui::Window) {
     let state = std::rc::Rc::clone(state);
     window.on_next_frame(move |w, c| controller_tick(&state, w, c));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flint_protocol::Capability;
+
+    fn info(id: &str, name: &str) -> flint_host::PluginInfo {
+        flint_host::PluginInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            keyword: None,
+            capabilities: vec![],
+            state: flint_host::PluginState::Enabled,
+            dir: std::path::PathBuf::from("/tmp"),
+            window: flint_protocol::WindowMode::Attached,
+            standalone: false,
+            icon: None,
+        }
+    }
+
+    fn entry(id: &str, name: &str) -> flint_host::registry::Entry {
+        flint_host::registry::Entry {
+            schema: flint_host::registry::SCHEMA.to_string(),
+            id: id.to_string(),
+            name: name.to_string(),
+            summary: "does a thing".to_string(),
+            repo: "https://github.com/you/thing".to_string(),
+            version: "1.0.0".to_string(),
+            release: None,
+            commit: "9f2c1a3".to_string(),
+            protocol: flint_host::registry::PROTOCOL,
+            license: "MIT".to_string(),
+            maintainer: "you".to_string(),
+            capabilities: vec![Capability::UiWindow],
+            standalone: false,
+            assets: vec![],
+        }
+    }
+
+    #[test]
+    fn merge_groups_installed_first_then_available() {
+        let installed = vec![info("dev.a", "Alpha")];
+        let index = flint_host::registry::Index {
+            entries: vec![entry("dev.a", "Alpha"), entry("dev.b", "Beta")],
+        };
+        let rows = merge_plugin_rows(&installed, Some(&index), "");
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PluginListRow::Header(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, vec!["已安装", "可安装"]);
+        // The installed plugin is not repeated under 可安装.
+        let available: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PluginListRow::Available(entry) => Some(entry.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(available, vec!["dev.b"]);
+        assert_eq!(plugin_selectable_count(&rows), 2);
+    }
+
+    #[test]
+    fn merge_filters_both_groups() {
+        let installed = vec![info("dev.a", "Alpha"), info("dev.json", "JSON 格式化器")];
+        let index = flint_host::registry::Index {
+            entries: vec![entry("dev.jsonfmt", "JSON 格式化器"), entry("dev.b", "Beta")],
+        };
+        let rows = merge_plugin_rows(&installed, Some(&index), "json");
+        let names: Vec<String> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PluginListRow::Installed(info) => Some(info.name.clone()),
+                PluginListRow::Available(entry) => Some(entry.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["JSON 格式化器", "JSON 格式化器"]);
+        assert_eq!(plugin_selectable_count(&rows), 2);
+    }
+
+    #[test]
+    fn plugin_window_scrolls_to_keep_the_selection_visible() {
+        let mut rows = vec![PluginListRow::Header("已安装")];
+        for i in 0..12 {
+            rows.push(PluginListRow::Installed(info(&format!("dev.p{i}"), "P")));
+        }
+        let count = plugin_selectable_count(&rows);
+        assert_eq!(count, 12);
+        // Selecting the last row scrolls so it lands inside the window.
+        let (start, end) = plugin_window(&rows, count - 1, 0);
+        assert!(end - start <= MAX_PLUGIN_VISIBLE_ROWS);
+        assert!(start < rows.len() && end == rows.len());
+        assert!(rows[start..end].iter().any(|row| matches!(row, PluginListRow::Installed(info) if info.id == "dev.p11")));
+        // Selecting the first row scrolls back to the top.
+        let (start, end) = plugin_window(&rows, 0, 5);
+        assert_eq!(start, 0);
+        assert!(end <= MAX_PLUGIN_VISIBLE_ROWS);
+    }
+
+    #[test]
+    fn plugin_row_at_skips_headers() {
+        let rows = vec![
+            PluginListRow::Header("已安装"),
+            PluginListRow::Installed(info("dev.a", "Alpha")),
+            PluginListRow::Header("可安装"),
+            PluginListRow::Available(entry("dev.b", "Beta")),
+        ];
+        assert!(matches!(plugin_row_at(&rows, 0), Some(PluginListRow::Installed(info)) if info.id == "dev.a"));
+        assert!(matches!(plugin_row_at(&rows, 1), Some(PluginListRow::Available(entry)) if entry.id == "dev.b"));
+        assert!(plugin_row_at(&rows, 2).is_none());
+    }
 }

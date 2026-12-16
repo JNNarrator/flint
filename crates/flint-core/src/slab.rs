@@ -23,10 +23,10 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Bumped to 3 when aliases (localized app names) were added. A v2 index
-/// simply fails to load, which makes the app rebuild rather than silently
-/// ignoring the new names.
-const MAGIC: &[u8; 8] = b"FLNTSLB3";
+/// Bumped to 4 when pinyin aliases (ASCII spellings of Chinese app names) were
+/// added. An older index simply fails to load, which makes the app rebuild
+/// rather than silently lacking the new search terms.
+const MAGIC: &[u8; 8] = b"FLNTSLB4";
 /// One record per entry, written field by field, little-endian.
 const NODE_BYTES: usize = 20;
 
@@ -69,6 +69,26 @@ pub struct SlabStats {
 pub struct Hit {
     pub node: u32,
     pub score: f32,
+}
+
+/// Keep the highest-scoring hit per node, then rank the survivors.
+///
+/// Both query paths can report a node more than once: chunk boundaries overlap,
+/// and one app may match through several aliases (initials and full pinyin) at
+/// different scores. Deduplicating by score alone would leave a lower-scoring
+/// copy behind when another node sits between the two, so group by node first.
+fn rank(hits: &mut Vec<Hit>) {
+    hits.sort_unstable_by(|a, b| {
+        a.node
+            .cmp(&b.node)
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+    hits.dedup_by(|a, b| a.node == b.node);
+    hits.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.node.cmp(&b.node))
+    });
 }
 
 /// How much to distrust a match purely because of where it lives.
@@ -566,7 +586,7 @@ impl SlabIndex {
             }
         }
         self.alias_hits(needle, &mut hits);
-        hits.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+        rank(&mut hits);
         hits.truncate(limit);
         hits
     }
@@ -646,14 +666,11 @@ impl SlabIndex {
 
         // Chunked scanning deliberately overlaps its windows so a name that
         // straddles a boundary is still found, which means two workers can
-        // report the same node. Deduplicate first, then rank and cut: truncating
-        // before removing duplicates returns fewer rows than asked for.
-        hits.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.node.cmp(&b.node))
-        });
-        hits.dedup_by_key(|h| h.node);
+        // report the same node. Aliases make this worse: one app can match
+        // through its initials and its full spelling, at different scores.
+        // Keep the best hit per node, then rank and cut: truncating before
+        // deduplicating returns fewer rows than asked for.
+        rank(&mut hits);
         hits.truncate(limit);
         hits
     }
@@ -872,6 +889,29 @@ mod tests {
         // return the same app twice.
         let hits = index.search("wechat", 10);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn a_pinyin_alias_finds_the_app_from_an_ascii_query() {
+        // 微信 is typed `wei` / `weixin` on an ASCII keyboard; the index stores
+        // those spellings as aliases at scan time.
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/Applications"));
+        index.push(root, Kind::App, "WeChat.app");
+        let node = (index.len() - 1) as u32;
+        index.set_alias(node, "微信");
+        index.set_alias(node, "weixin");
+        index.set_alias(node, "wx");
+        // Build the prefix view: `wx` is short enough to take that path, where
+        // both the initials alias and `weixin` match as a subsequence. The app
+        // must still be one row, not two.
+        index.finalize();
+
+        for query in ["wei", "weixin", "wx"] {
+            let hits = index.search(query, 10);
+            assert_eq!(hits.len(), 1, "query {query}");
+            assert_eq!(index.kind(hits[0].node), Kind::App, "query {query}");
+        }
     }
 
     #[test]

@@ -20,6 +20,10 @@ objc2 = "0.6"
 
 [dependencies]
 notify = "8"
+# Chinese app names are transliterated into search aliases at index time
+# (`微信` -> `weixin` / `wx`). `plain` only: the index compares ASCII, so tones
+# and heteronyms are unused data.
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

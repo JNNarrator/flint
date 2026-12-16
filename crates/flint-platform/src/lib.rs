@@ -174,6 +174,43 @@ fn app_display_names(path: &Path) -> Option<Vec<String>> {
     if names.is_empty() { None } else { Some(names) }
 }
 
+/// ASCII aliases for a Chinese name: the full pinyin (`weixin`) and the
+/// initials (`wx`). Only Han characters are transliterated; ASCII letters and
+/// digits are kept, so `QQ邮箱` also matches `qqyouxiang`. Punctuation and
+/// spaces are dropped.
+///
+/// Returns an empty vector for a name with no Han character: an English name is
+/// already indexed, and transliterating it would only add a lowercase
+/// duplicate.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pinyin_aliases(name: &str) -> Vec<String> {
+    use pinyin::ToPinyin;
+
+    let mut full = String::new();
+    let mut initials = String::new();
+    let mut converted = false;
+    for ch in name.chars() {
+        if let Some(pinyin) = ch.to_pinyin() {
+            full.push_str(pinyin.plain());
+            initials.push_str(pinyin.first_letter());
+            converted = true;
+        } else if ch.is_ascii_alphanumeric() {
+            let lower = ch.to_ascii_lowercase();
+            full.push(lower);
+            initials.push(lower);
+        }
+    }
+
+    if !converted || full.is_empty() {
+        return Vec::new();
+    }
+    let mut aliases = vec![full];
+    if initials != aliases[0] {
+        aliases.push(initials);
+    }
+    aliases
+}
+
 /// The string that follows `<key>name</key>` in an Info.plist.
 #[cfg(target_os = "macos")]
 fn plist_value(text: &str, key: &str) -> Option<String> {
@@ -281,6 +318,15 @@ pub fn scan_into(
                     for alias in aliases {
                         if alias != name {
                             index.set_alias(node, &alias);
+                        }
+                        // A Chinese app name is unreachable from an ASCII
+                        // keyboard (`微信` is typed `weixin`). Both the full
+                        // spelling and the initials are indexed; duplicate
+                        // values are harmless but skipped.
+                        for pinyin in pinyin_aliases(&alias) {
+                            if pinyin != name {
+                                index.set_alias(node, &pinyin);
+                            }
                         }
                     }
                 }
@@ -763,4 +809,26 @@ pub fn which(program: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pinyin_aliases;
+
+    #[test]
+    fn pinyin_aliases_cover_full_spelling_and_initials() {
+        assert_eq!(pinyin_aliases("微信"), vec!["weixin", "wx"]);
+        assert_eq!(pinyin_aliases("支付宝"), vec!["zhifubao", "zfb"]);
+    }
+
+    #[test]
+    fn pinyin_aliases_keep_ascii_parts() {
+        // `QQ邮箱` must answer to `qqyouxiang` as well as its own name.
+        assert_eq!(pinyin_aliases("QQ邮箱"), vec!["qqyouxiang", "qqyx"]);
+    }
+
+    #[test]
+    fn english_names_need_no_pinyin_alias() {
+        assert!(pinyin_aliases("WeChat").is_empty());
+    }
 }
