@@ -529,6 +529,22 @@ impl LauncherView {
         (entry.version != info.version).then(|| entry.clone())
     }
 
+    /// Ask for confirmation to update an installed plugin. Shared by the
+    /// keyboard and the row's "更新" button.
+    fn request_update(&mut self, id: &str) {
+        let Some(info) = self.host.plugins().into_iter().find(|info| info.id == id) else {
+            return;
+        };
+        if self.installing.as_deref() == Some(info.id.as_str()) {
+            self.notify("正在更新…");
+            return;
+        }
+        match self.update_entry_for(&info) {
+            Some(entry) => self.prompt_install(entry, true),
+            None => self.notify(format!("{} 已是最新", info.name)),
+        }
+    }
+
     fn source_label(&self, source: &str) -> String {
         self.engine
             .source_name(source)
@@ -1118,6 +1134,7 @@ impl Render for LauncherView {
                                 .map(|(_, list)| list.clone())
                                 .unwrap_or_default();
                             let new_version = self.update_available(info);
+                            let busy = self.installing.as_deref() == Some(info.id.as_str());
                             body = body.child(
                                 plugin_row(
                                     info,
@@ -1125,6 +1142,7 @@ impl Render for LauncherView {
                                     selectable_index == selection,
                                     theme,
                                     new_version,
+                                    busy,
                                     cx,
                                 )
                                 .id(("plugin", selectable_index))
@@ -1920,6 +1938,7 @@ fn plugin_row(
     selected: bool,
     theme: Theme,
     new_version: Option<String>,
+    busy: bool,
     cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
     let state = match info.state {
@@ -1948,10 +1967,63 @@ fn plugin_row(
             .join(" · ")
     };
 
-    // The main area is the toggle target; the remove button sits beside it so
-    // a click on "移除" cannot also toggle the plugin it is removing.
+    // The main area is the toggle target; the action buttons sit beside it so
+    // a click on "移除" cannot also toggle the plugin it is acting on.
     let toggle_id = info.id.clone();
     let remove_id = info.id.clone();
+    let update_id = info.id.clone();
+    let installing = new_version.is_some() && busy;
+    let mut actions = div().flex().items_center().gap_2();
+    if new_version.is_some() {
+        // An update is the more urgent action, so it gets its own button:
+        // the keyboard already prefers it, and a row that only answers to
+        // Enter hides that from pointer users.
+        actions = actions.child(
+            div()
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(color(theme.accent))
+                .hover(move |style| style.bg(color(theme.item_selected_bg)))
+                .child(if installing { "更新中…" } else { "更新" }.to_string())
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                        view.request_update(&update_id);
+                        view.sync_window_size(window);
+                        cx.notify();
+                    }),
+                ),
+        );
+    }
+    actions = actions.child(
+        // Removal. Destructive but explicit: a plugin the user wants gone
+        // must be removable from the page that lists it, not only from the
+        // CLI.
+        div()
+            .flex()
+            .items_center()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(color(theme.accent))
+            .hover(move |style| style.bg(color(theme.item_selected_bg)))
+            .child("移除".to_string())
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view: &mut LauncherView, _event, window, cx| {
+                    view.remove_plugin(&remove_id);
+                    view.sync_window_size(window);
+                    cx.notify();
+                }),
+            ),
+    );
     div()
         .flex()
         .flex_col()
@@ -2011,30 +2083,7 @@ fn plugin_row(
                                 .child(state.0.to_string()),
                         ),
                 )
-                .child(
-                    // Removal. Destructive but explicit: a plugin the user wants
-                    // gone must be removable from the page that lists it, not
-                    // only from the CLI.
-                    div()
-                        .flex()
-                        .items_center()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.accent))
-                        .hover(move |style| style.bg(color(theme.item_selected_bg)))
-                        .child("移除".to_string())
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.remove_plugin(&remove_id);
-                                view.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ),
-                ),
+                .child(actions),
         )
         .child(
             div()
@@ -3497,6 +3546,18 @@ impl LauncherView {
                     cx.notify();
                     return;
                 }
+                // On a Mac keyboard the Delete key reports as "backspace", and
+                // backspace already edits the filter. ⌘⌫ is the removal key
+                // there, and the same keystroke reads as ⌘Delete on Windows.
+                "backspace" if keystroke.modifiers.platform || keystroke.modifiers.control => {
+                    let selected = self.state.pages.active().state.selection;
+                    if let Some(PluginListRow::Installed(info)) = plugin_row_at(&rows, selected) {
+                        self.remove_plugin(&info.id);
+                        self.sync_window_size(window);
+                    }
+                    cx.notify();
+                    return;
+                }
                 "u" => {
                     self.refresh_registry(true);
                     cx.notify();
@@ -3506,8 +3567,8 @@ impl LauncherView {
                     let selected = self.state.pages.active().state.selection;
                     match plugin_row_at(&rows, selected).cloned() {
                         Some(PluginListRow::Installed(info)) => {
-                            if let Some(entry) = self.update_entry_for(&info) {
-                                self.prompt_install(entry, true);
+                            if self.update_entry_for(&info).is_some() {
+                                self.request_update(&info.id);
                             } else {
                                 self.toggle_plugin(&info.id);
                             }
@@ -3835,7 +3896,7 @@ fn footer(
     };
     let text = if plugins {
         format!(
-            "{} 选择 · {} 安装/启停/更新 · Del 移除 · U 刷新列表 · {} 返回",
+            "{} 选择 · {} 安装/启停/更新 · ⌘⌫ 移除 · U 刷新列表 · {} 返回",
             hint(Action::MoveDown, "↓"),
             hint(Action::Open, "⏎"),
             hint(Action::Dismiss, "Esc"),

@@ -21,12 +21,12 @@
         {
           "platform": "macos-aarch64",
           "file": "jsonfmt-0.2.0-macos-universal.flintplugin",
-          "sha256": "b490012ebad5223c4b80af72037b4d49a806f31129b4e9550b55dbd5d95fc5f9"
+          "sha256": "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
         },
         {
           "platform": "macos-x86_64",
           "file": "jsonfmt-0.2.0-macos-universal.flintplugin",
-          "sha256": "b490012ebad5223c4b80af72037b4d49a806f31129b4e9550b55dbd5d95fc5f9"
+          "sha256": "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
         }
       ]
     }
