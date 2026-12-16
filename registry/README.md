@@ -42,6 +42,7 @@
 | `protocol` | 固定 `1`，宿主协议版本 |
 | `license` / `maintainer` | 许可证、维护者 |
 | `capabilities` | 插件会申请的能力，安装前展示给用户 |
+| `standalone` | 可选。`true` 表示这个插件窗口要独立的程序坞 / 任务栏条目，省略即 `false` |
 | `[[assets]]` | 每个平台一条：`platform` / `file` / `sha256` |
 
 平台名格式：`macos-aarch64`、`macos-x86_64`、`windows-x86_64`。

@@ -15,9 +15,9 @@ use std::time::Instant;
 use flint_host::Engine;
 use flint_protocol::{NoticeLevel, TreeNode, View, WindowEvent, WindowEventKind};
 use gpui::{
-    point, App, Context, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    App, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, div, img,
+    point, prelude::*, px, uniform_list,
 };
 
 use crate::gpui_window::color;
@@ -134,10 +134,17 @@ pub struct PluginWindowView {
     close_requested: bool,
     /// Flipped off in `Drop`, which is what tells the launcher to forget it.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether this plugin wants its own taskbar/Dock entry.
+    /// Whether this plugin wants its own taskbar/Dock entry. Read when the
+    /// window goes away: on macOS that entry belongs to the process, so the
+    /// window has to hand it back.
     standalone: bool,
-    /// The plugin's icon path, if declared.
-    icon: Option<std::path::PathBuf>,
+    /// The plugin's icon, decoded once when the window is built.
+    ///
+    /// Decoded here rather than per frame: the title bar is redrawn on every
+    /// caret blink, and a PNG decode on that clock would be pure waste. `None`
+    /// means the plugin declared no icon, or declared one that is not a usable
+    /// image - the title bar simply shows the name.
+    icon: Option<ImageSource>,
 }
 
 impl PluginWindowView {
@@ -161,6 +168,14 @@ impl PluginWindowView {
             icon,
         } = spec;
         let _ = appearance;
+        // Read and decode once. A malformed icon is not worth refusing the
+        // window over: the plugin still works, its title bar is just plainer.
+        let icon_png = icon
+            .as_deref()
+            .and_then(crate::icons::png_bytes_from_path);
+        let icon = icon_png
+            .as_deref()
+            .and_then(crate::icons::image_from_png);
         let (tx, request_rx) = std::sync::mpsc::channel::<String>();
         let (result_tx, rx) = std::sync::mpsc::channel::<View>();
 
@@ -1557,6 +1572,12 @@ impl Drop for PluginWindowView {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // The window is going away: let the plugin release its per-window state.
         self.engine.close_window(&self.source, self.window);
+        // A standalone window held the process Dock entry (macOS) for as long
+        // as it lived. Releasing here rather than in the close button covers
+        // every way out - the button, Escape, and the OS closing the window.
+        if self.standalone {
+            crate::mac_window::release_standalone_entry();
+        }
     }
 }
 
@@ -1615,6 +1636,13 @@ impl Render for PluginWindowView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    // The plugin's own icon, when it declared one. A plugin
+                    // window without it is one of several identical panels to
+                    // the user; with it, the title bar says whose window this
+                    // is before the title is read.
+                    .when_some(self.icon.clone(), |el, icon| {
+                        el.child(img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0())
+                    })
                     .child(
                         div()
                             .text_size(px(13.0))
@@ -2073,6 +2101,9 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         .unwrap_or((WINDOW_WIDTH as u32, 620.0 as u32));
     let bounds = gpui::Bounds::centered(None, gpui::size(px(w as f32), px(h as f32)), cx);
     let spec_for_view = spec.clone();
+    // Read before `spec` moves into the window closure: the failure path has to
+    // give the Dock entry back, and by then the closure may never have run.
+    let standalone = spec.standalone;
     let open_result = cx.open_window::<PluginWindowView>(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -2091,12 +2122,14 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         },
         move |window, cx| {
             window.activate_window();
-            // A standalone plugin gets its own taskbar entry on Windows.
+            // A standalone plugin gets its own taskbar entry (Windows) or
+            // Dock entry (macOS). On macOS the entry belongs to the process,
+            // so it takes the plugin's icon at the same time - otherwise the
+            // Dock would show a second flame and no way to tell the windows
+            // apart.
             if spec.standalone {
-                #[cfg(target_os = "windows")]
-                {
-                    crate::mac_window::set_standalone_taskbar(window);
-                }
+                crate::mac_window::acquire_standalone_entry(window);
+                crate::mac_window::set_app_icon(spec.icon.as_deref());
             }
             let view = cx.new(|cx| PluginWindowView::new(engine, spec_for_view, cx));
             // A window you have to click into before typing is a window that
@@ -2121,7 +2154,14 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
             });
         }
         Err(error) => {
-            tracing::warn!(target: "flint", %error, "could not open a plugin window")
+            tracing::warn!(target: "flint", %error, "could not open a plugin window");
+            // The window never existed, so no `PluginWindowView` was built and
+            // nothing will `Drop`. Without this the counter stays at one and the
+            // app never goes back to being an accessory - the launcher would sit
+            // in the Dock for the rest of the process's life.
+            if standalone {
+                crate::mac_window::release_standalone_entry();
+            }
         }
     })
     .detach();

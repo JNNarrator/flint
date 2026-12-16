@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{Image, ImageFormat};
+use gpui::{Image, ImageFormat, ImageSource, RenderImage};
+use image::Frame;
 
 /// Cap on cached icons. A few hundred decoded images is a few megabytes.
 const CACHE_CAPACITY: usize = 512;
@@ -64,6 +65,48 @@ impl IconCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// PNG bytes for a plugin's declared icon.
+///
+/// A plugin may ship either a PNG or an `.icns`: a Mac plugin author already
+/// has the latter, and asking them to export a second file for the launcher
+/// is a reason not to bother. Anything else is refused here rather than
+/// handed to the decoder, so a mislabelled file fails once at load time
+/// instead of once per frame.
+pub fn png_bytes_from_path(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > PNG_MAGIC.len() && bytes[..PNG_MAGIC.len()] == PNG_MAGIC {
+        return Some(bytes);
+    }
+    // An `.icns` is a container, not an image: the PNG inside it is what
+    // every renderer in this crate actually wants.
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"))
+    {
+        return largest_png_in_icns(&bytes);
+    }
+    None
+}
+
+/// A PNG as something `gpui::img` can draw.
+///
+/// Same channel swap as the embedded artwork: GPUI uploads **BGRA**. Getting
+/// it wrong does not fail loudly - it draws the plugin icon in the wrong
+/// colours, which is how the brand assets were found to be swapped too.
+pub fn image_from_png(bytes: &[u8]) -> Option<ImageSource> {
+    let mut image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    for pixel in image.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+
+    let mut frames: smallvec::SmallVec<[Frame; 1]> = smallvec::SmallVec::new();
+    frames.push(Frame::new(image));
+    Some(ImageSource::Render(Arc::new(RenderImage::new(frames))))
 }
 
 /// PNG bytes for an app bundle's icon, if it has one.

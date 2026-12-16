@@ -47,6 +47,7 @@
         "ui.window",
         "fs.read"
       ],
+      "standalone": true,
       "assets": [
         {
           "platform": "macos-aarch64",

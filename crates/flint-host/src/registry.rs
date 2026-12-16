@@ -90,6 +90,14 @@ pub struct Entry {
     /// What the plugin will ask for, shown before anything is downloaded.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// Whether the plugin wants its own taskbar/Dock entry.
+    ///
+    /// Copied from the plugin's own manifest here for one reason: it changes
+    /// what installing the plugin does to the user's Dock or taskbar, and that
+    /// is worth saying before the download rather than after. Skipped when
+    /// false so every entry that does not care keeps the shape it had.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub standalone: bool,
     /// At least one, or there is nothing to install.
     #[serde(default)]
     pub assets: Vec<Asset>,
@@ -195,6 +203,15 @@ impl Entry {
             .iter()
             .any(|capability| capability.needs_confirmation())
     }
+}
+
+/// Keeps `standalone` out of the generated index when it is false.
+///
+/// Only the plugins that asked for a taskbar/Dock entry should carry the
+/// field: an index where every entry says `standalone = false` makes the one
+/// that says `true` harder to notice than the absence would.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The downloadable index: every entry in the repository, in one file.
@@ -306,6 +323,7 @@ mod tests {
             license: "MIT".to_string(),
             maintainer: "you".to_string(),
             capabilities: vec![Capability::UiWindow],
+            standalone: false,
             assets: vec![asset()],
         }
     }
@@ -392,6 +410,44 @@ mod tests {
         assert_eq!(index.search("a thing").len(), 1);
         assert_eq!(index.search("you").len(), 1);
         assert_eq!(index.search("nonsense").len(), 0);
+    }
+
+    #[test]
+    fn standalone_survives_a_round_trip_through_the_index() {
+        // The entry is generated from the TOML files and read back by the
+        // launcher: a field that only serializes would silently disappear,
+        // and the install-time notice would stop mentioning it.
+        let mut entry = entry("dev.you.thing");
+        entry.standalone = true;
+        let json = serde_json::to_string(&Index {
+            entries: vec![entry],
+        })
+        .unwrap();
+        assert!(json.contains("\"standalone\":true"));
+        let back: Index = serde_json::from_str(&json).unwrap();
+        assert!(back.entries[0].standalone);
+    }
+
+    #[test]
+    fn an_entry_without_standalone_reads_as_false() {
+        // Entries written before the field existed must still load.
+        let text = r#"
+schema = "flint-plugin/1"
+id = "dev.you.thing"
+name = "Thing"
+repo = "https://github.com/you/plugin"
+version = "0.1.0"
+commit = "9f2c1a3"
+protocol = 1
+license = "MIT"
+
+[[assets]]
+platform = "macos-aarch64"
+file = "thing.flintplugin"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#;
+        let parsed: Entry = toml::from_str(text).unwrap();
+        assert!(!parsed.standalone);
     }
 
     #[test]

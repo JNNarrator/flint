@@ -12,6 +12,10 @@ license = "MIT"
 maintainer = "you"
 # What the plugin asks the host for. Shown before anything is downloaded.
 capabilities = ["ui.window", "storage.kv"]
+# Optional. true = the plugin window gets its own taskbar entry (Windows) or
+# puts the app in the Dock while it is open (macOS). Leave it out unless the
+# plugin's window is something the user switches to like an application.
+# standalone = true
 
 # One entry per platform you actually build for. A plugin is a native binary:
 # do not list a platform you have not built and tested.

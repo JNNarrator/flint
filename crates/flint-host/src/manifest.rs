@@ -72,6 +72,8 @@ pub enum ManifestError {
     BadId(String),
     #[error("plugin id {0:?} is reserved for a built-in plugin")]
     ReservedId(String),
+    #[error("icon path {0:?} must be relative and stay inside the plugin directory")]
+    BadIconPath(String),
 }
 
 /// Ids the host itself uses. A plugin must not be able to impersonate a
@@ -112,6 +114,26 @@ impl Manifest {
         }
         if RESERVED_IDS.contains(&self.id.as_str()) {
             return Err(ManifestError::ReservedId(self.id.clone()));
+        }
+        if let Some(icon) = &self.icon {
+            // The icon is read from disk by the UI, so the manifest is the
+            // only place that can say "this path is allowed to be a path".
+            // `../../.ssh/id_rsa` would otherwise be a file the launcher
+            // opens on behalf of a plugin that never asked for `fs.read`.
+            let path = std::path::Path::new(icon);
+            // `Component::Prefix` is Windows-only, so the drive-letter case
+            // is covered by `is_absolute` rather than by a match arm that
+            // would not compile on the other platform.
+            let escapes = path.is_absolute()
+                || path.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir | std::path::Component::RootDir
+                    )
+                });
+            if icon.is_empty() || escapes {
+                return Err(ManifestError::BadIconPath(icon.clone()));
+            }
         }
         Ok(())
     }
@@ -222,5 +244,42 @@ capabilities = ["fs.read"]
     fn missing_file_is_reported_with_the_path() {
         let err = Manifest::load(Path::new("/nonexistent/plugin.toml")).unwrap_err();
         assert!(err.to_string().contains("/nonexistent/plugin.toml"));
+    }
+
+    #[test]
+    fn accepts_a_relative_icon() {
+        let text = format!("{VALID}\nicon = \"assets/icon.png\"\n");
+        let (path, _dir) = write(&text);
+        let manifest = Manifest::load(&path).unwrap();
+        assert_eq!(manifest.icon.as_deref(), Some("assets/icon.png"));
+    }
+
+    #[test]
+    fn rejects_an_icon_that_escapes_the_plugin_directory() {
+        // The icon is opened by the UI on the plugin's behalf. A path that
+        // climbs out would be a file read the plugin never declared.
+        for icon in [
+            "../../.ssh/id_rsa",
+            "/etc/passwd",
+            "assets/../../secret.png",
+        ] {
+            let text = format!("{VALID}\nicon = \"{icon}\"\n");
+            let (path, _dir) = write(&text);
+            assert!(
+                matches!(
+                    Manifest::load(&path),
+                    Err(ManifestError::BadIconPath(_))
+                ),
+                "{icon} should not be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn standalone_defaults_to_false() {
+        // Most plugins do not want a taskbar entry of their own; the default
+        // has to be the quiet answer.
+        let (path, _dir) = write(VALID);
+        assert!(!Manifest::load(&path).unwrap().standalone);
     }
 }

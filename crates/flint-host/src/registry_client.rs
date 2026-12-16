@@ -176,6 +176,7 @@ mod tests {
             license: "MIT".to_string(),
             maintainer: "you".to_string(),
             capabilities: vec![Capability::UiWindow],
+            standalone: false,
             assets: vec![Asset {
                 platform: platform.to_string(),
                 file: "thing.flintplugin".to_string(),
