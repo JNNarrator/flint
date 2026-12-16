@@ -25,46 +25,52 @@ pub enum FetchError {
     Io(#[from] std::io::Error),
 }
 
+#[cfg(target_os = "windows")]
+fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
+    use std::os::windows::process::CommandExt;
+    Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--connect-timeout",
+            CONNECT_TIMEOUT,
+            "--max-time",
+            MAX_TIME,
+        ])
+        .args(args)
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FetchError::NoCurl,
+            _ => FetchError::Io(error),
+        })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
+    Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--connect-timeout",
+            CONNECT_TIMEOUT,
+            "--max-time",
+            MAX_TIME,
+        ])
+        .args(args)
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => FetchError::NoCurl,
+            _ => FetchError::Io(error),
+        })
+}
+
 fn curl(args: &[&str]) -> Result<std::process::Output, FetchError> {
-    let output = if cfg!(target_os = "windows") {
-        use std::os::windows::process::CommandExt;
-        Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--connect-timeout",
-                CONNECT_TIMEOUT,
-                "--max-time",
-                MAX_TIME,
-            ])
-            .args(args)
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => FetchError::NoCurl,
-                _ => FetchError::Io(error),
-            })?
-    } else {
-        Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--connect-timeout",
-                CONNECT_TIMEOUT,
-                "--max-time",
-                MAX_TIME,
-            ])
-            .args(args)
-            .output()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => FetchError::NoCurl,
-                _ => FetchError::Io(error),
-            })?
-    };
+    let output = curl_command(args)?;
 
     if output.status.success() {
         Ok(output)
