@@ -40,7 +40,35 @@ pub struct EditorModel {
     /// between clamps the caret but must not erase where the user was
     /// heading - the goal column, as every real editor calls it.
     goal_column: Option<usize>,
+    /// Saved states before each edit, newest last.
+    undo_stack: Vec<Snapshot>,
+    /// States undone and waiting to be redone.
+    redo_stack: Vec<Snapshot>,
+    /// Which kind of edit the top undo snapshot belongs to. Consecutive
+    /// edits of the same kind merge into one step until a motion breaks it.
+    undo_group: Option<UndoGroup>,
 }
+
+/// How consecutive edits are grouped into one undo step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UndoGroup {
+    Typing,
+    Deleting,
+}
+
+/// One saved editor state for undo/redo.
+struct Snapshot {
+    text: String,
+    caret: usize,
+    select_all: bool,
+    anchor: Option<usize>,
+}
+
+/// Most undo steps kept. Enough for a long edit, bounded so a huge document
+/// does not multiply itself without limit.
+const UNDO_LIMIT: usize = 200;
+/// Byte budget for all undo snapshots together.
+const UNDO_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 
 impl EditorModel {
     pub fn new(text: impl Into<String>) -> Self {
@@ -50,7 +78,75 @@ impl EditorModel {
             select_all: false,
             anchor: None,
             goal_column: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_group: None,
         }
+    }
+
+    // --- undo / redo ------------------------------------------------------
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.text.clone(),
+            caret: self.caret,
+            select_all: self.select_all,
+            anchor: self.anchor,
+        }
+    }
+
+    /// Record `before` as an undo step unless the edit changed nothing or
+    /// continues the same run of typing or deleting.
+    fn record_edit(&mut self, before: Snapshot, group: Option<UndoGroup>) {
+        if self.text == before.text {
+            self.undo_group = None;
+            return;
+        }
+        self.redo_stack.clear();
+        if group.is_some() && self.undo_group == group {
+            // Same burst as the top snapshot: keep the earlier state, so one
+            // undo takes the whole run back instead of one character.
+            return;
+        }
+        self.undo_stack.push(before);
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > UNDO_LIMIT
+                || self.undo_stack.iter().map(|s| s.text.len()).sum::<usize>() > UNDO_BYTE_LIMIT)
+        {
+            self.undo_stack.remove(0);
+        }
+        self.undo_group = group;
+    }
+
+    /// Undo the last edit. False when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore(previous);
+        true
+    }
+
+    /// Redo the last undone edit. False when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.restore(next);
+        true
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.text = snapshot.text;
+        self.caret = snapshot.caret;
+        self.select_all = snapshot.select_all;
+        self.anchor = snapshot.anchor;
+        self.goal_column = None;
+        self.undo_group = None;
     }
 
     pub fn text(&self) -> &str {
@@ -96,6 +192,13 @@ impl EditorModel {
     /// `⌘X`: the selection, or with nothing selected the whole current
     /// line including its newline - the TextEdit convention.
     pub fn cut_text(&mut self) -> String {
+        let before = self.snapshot();
+        let cut = self.cut_text_inner();
+        self.record_edit(before, None);
+        cut
+    }
+
+    fn cut_text_inner(&mut self) -> String {
         if let Some((lo, hi)) = self.selection_range() {
             let cut = self.slice(lo, hi);
             self.delete_selection();
@@ -118,10 +221,12 @@ impl EditorModel {
     /// Replace the whole text (a format, a file load) and park the caret
     /// at the end, which is what the user just received and now reads.
     pub fn set_text(&mut self, text: impl Into<String>) {
+        let before = self.snapshot();
         self.text = text.into();
         self.caret = self.text.chars().count();
         self.select_all = false;
         self.anchor = None;
+        self.record_edit(before, None);
     }
 
     /// `⌘A`: everything selected until the next edit or motion. The
@@ -133,6 +238,7 @@ impl EditorModel {
         self.anchor = None;
         self.caret = self.text.chars().count();
         self.goal_column = None;
+        self.undo_group = None;
     }
 
     /// A mouse-down at a document offset: the caret moves there and a
@@ -143,6 +249,7 @@ impl EditorModel {
         self.select_all = false;
         self.anchor = Some(self.caret);
         self.goal_column = None;
+        self.undo_group = None;
     }
 
     /// A drag: the caret follows the pointer, the anchor stays put, and
@@ -151,12 +258,15 @@ impl EditorModel {
         let len = self.text.chars().count();
         self.caret = offset.min(len);
         self.goal_column = None;
+        self.undo_group = None;
     }
 
     /// Paste: replace the selection (or insert at the caret) with the text.
     pub fn paste(&mut self, contents: &str) {
+        let before = self.snapshot();
         self.delete_selection();
-        self.insert_raw(contents);
+        self.insert_raw_inner(contents);
+        self.record_edit(before, None);
     }
 
     /// Enter, with Zed's auto-indent. Three rules:
@@ -166,6 +276,12 @@ impl EditorModel {
     ///    three lines, the closer at the outer indent and the caret in the
     ///    middle: `{|}` becomes `{`, `  |`, `}`.
     pub fn newline(&mut self) {
+        let before = self.snapshot();
+        self.newline_inner();
+        self.record_edit(before, None);
+    }
+
+    fn newline_inner(&mut self) {
         self.delete_selection();
         let chars: Vec<char> = self.text.chars().collect();
         let ws = self.leading_whitespace();
@@ -211,6 +327,12 @@ impl EditorModel {
     /// over a twin closer, auto-outdent a closer that starts a line, or
     /// insert plain.
     pub fn type_char(&mut self, ch: char) {
+        let before = self.snapshot();
+        self.type_char_inner(ch);
+        self.record_edit(before, Some(UndoGroup::Typing));
+    }
+
+    fn type_char_inner(&mut self, ch: char) {
         self.delete_selection();
         let chars: Vec<char> = self.text.chars().collect();
         let next = chars.get(self.caret).copied();
@@ -254,6 +376,12 @@ impl EditorModel {
     /// Insert text verbatim (an IME commit, a paste body): over a
     /// selection it replaces, otherwise it inserts at the caret.
     pub fn insert_raw(&mut self, text: &str) {
+        let before = self.snapshot();
+        self.insert_raw_inner(text);
+        self.record_edit(before, Some(UndoGroup::Typing));
+    }
+
+    fn insert_raw_inner(&mut self, text: &str) {
         self.delete_selection();
         let at = self.caret;
         self.splice(at, at, text);
@@ -263,6 +391,12 @@ impl EditorModel {
     /// Backspace: the selection, or an empty pair (both halves), or the
     /// character before the caret.
     pub fn backspace(&mut self) {
+        let before = self.snapshot();
+        self.backspace_inner();
+        self.record_edit(before, Some(UndoGroup::Deleting));
+    }
+
+    fn backspace_inner(&mut self) {
         if self.delete_selection() {
             return;
         }
@@ -289,6 +423,12 @@ impl EditorModel {
 
     /// Forward delete: the selection, or the character after the caret.
     pub fn delete_forward(&mut self) {
+        let before = self.snapshot();
+        self.delete_forward_inner();
+        self.record_edit(before, Some(UndoGroup::Deleting));
+    }
+
+    fn delete_forward_inner(&mut self) {
         if self.delete_selection() {
             return;
         }
@@ -301,8 +441,10 @@ impl EditorModel {
     /// Tab: two spaces, replacing the selection - JSON never uses literal
     /// tabs, and a hard tab in a monospace column misaligns every row.
     pub fn indent(&mut self) {
+        let before = self.snapshot();
         self.delete_selection();
-        self.insert_raw(INDENT);
+        self.insert_raw_inner(INDENT);
+        self.record_edit(before, None);
     }
 
     /// Left, possibly extending the selection.
@@ -405,6 +547,7 @@ impl EditorModel {
     }
 
     fn apply_motion(&mut self, to: usize, extend: bool) {
+        self.undo_group = None;
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.caret);
@@ -756,5 +899,88 @@ mod tests {
         assert_eq!(editor.caret(), 7);
         editor.backspace();
         assert_eq!(editor.text(), "{\n  \"名\": \"值\"\n}");
+    }
+    #[test]
+    fn undo_takes_a_typing_run_back_as_one_step() {
+        let mut editor = EditorModel::new("");
+        for ch in "abc".chars() {
+            editor.type_char(ch);
+        }
+        assert_eq!(editor.text(), "abc");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "");
+        assert_eq!(editor.caret(), 0);
+        assert!(!editor.undo());
+    }
+
+    #[test]
+    fn redo_replays_an_undo_and_new_edits_clear_it() {
+        let mut editor = EditorModel::new("");
+        editor.type_char('a');
+        editor.type_char('b');
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "");
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "ab");
+        assert!(editor.undo());
+        editor.type_char('c');
+        assert_eq!(editor.text(), "c");
+        assert!(!editor.redo());
+    }
+
+    #[test]
+    fn undo_restores_selection_before_replacement() {
+        let mut editor = EditorModel::new("hello");
+        editor.select_all();
+        editor.type_char('x');
+        assert_eq!(editor.text(), "x");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "hello");
+        assert!(editor.is_select_all());
+        assert_eq!(editor.selection_range(), Some((0, 5)));
+    }
+
+    #[test]
+    fn motions_break_a_typing_run_and_discrete_edits_undo_alone() {
+        let mut editor = EditorModel::new("");
+        editor.type_char('a');
+        editor.move_right(false);
+        editor.type_char('b');
+        assert_eq!(editor.text(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "");
+    }
+
+    #[test]
+    fn paste_undoes_in_one_step() {
+        let mut editor = EditorModel::new("ab");
+        editor.click(1);
+        editor.paste("XYZ");
+        assert_eq!(editor.text(), "aXYZb");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "ab");
+        assert_eq!(editor.caret(), 1);
+    }
+
+    #[test]
+    fn backspace_runs_coalesce_and_undo_back_to_start() {
+        let mut editor = EditorModel::new("abc");
+        editor.click(3);
+        editor.backspace();
+        editor.backspace();
+        assert_eq!(editor.text(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "abc");
+    }
+
+    #[test]
+    fn formatting_can_be_undone() {
+        let mut editor = EditorModel::new("{\"a\":1}");
+        editor.set_text("{\n  \"a\": 1\n}");
+        assert_eq!(editor.text(), "{\n  \"a\": 1\n}");
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "{\"a\":1}");
     }
 }

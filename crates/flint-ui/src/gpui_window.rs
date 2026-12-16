@@ -188,6 +188,9 @@ pub struct LauncherView {
         Option<std::sync::mpsc::Receiver<(bool, Result<flint_host::registry::Index, String>)>>,
     /// When the last registry fetch finished, for the refresh throttle.
     registry_fetched_at: Option<std::time::Instant>,
+    /// Message from the last failed registry refresh. Kept on the page (not
+    /// only as a transient notice) so a stale list is visible and U can retry.
+    registry_error: Option<String>,
     /// An install or update running off the main thread.
     install_rx: Option<std::sync::mpsc::Receiver<InstallOutcome>>,
     /// Id of the plugin currently being downloaded, shown as "安装中…".
@@ -377,6 +380,7 @@ impl LauncherView {
             registry_index: None,
             registry_rx: None,
             registry_fetched_at: None,
+            registry_error: None,
             install_rx: None,
             installing: None,
             install_prompt: None,
@@ -686,7 +690,12 @@ impl LauncherView {
         } else {
             rows[start..end].iter().map(plugin_row_height).sum()
         };
-        INPUT_HEIGHT + 1.0 + strip + 12.0 + body + FOOTER_HEIGHT
+        let error_line = if self.registry_error.is_some() {
+            NOTICE_HEIGHT
+        } else {
+            0.0
+        };
+        INPUT_HEIGHT + 1.0 + strip + 12.0 + body + error_line + FOOTER_HEIGHT
     }
 
     /// Settings page height: input, separator, one row per setting, footer.
@@ -953,6 +962,10 @@ impl Render for LauncherView {
                     .child(
                         if self.state.active_body() == &crate::page::PageBody::Settings {
                             "设置".to_string()
+                        } else if empty
+                            && self.state.active_body() == &crate::page::PageBody::Plugins
+                        {
+                            "搜索插件…".to_string()
                         } else if empty {
                             "搜索应用与文件…".to_string()
                         } else {
@@ -1100,6 +1113,8 @@ impl Render for LauncherView {
                 if rows.is_empty() {
                     let message = if self.registry_rx.is_some() && self.registry_index.is_none() {
                         "正在获取插件列表…"
+                    } else if self.registry_index.is_none() && self.registry_error.is_some() {
+                        "无法获取插件列表"
                     } else if self.registry_index.is_none() {
                         "还没有安装插件：放进插件目录即可，无需重启"
                     } else {
@@ -1166,6 +1181,24 @@ impl Render for LauncherView {
                             selectable_index += 1;
                         }
                     }
+                }
+                if let Some(error) = &self.registry_error {
+                    let shown: String = error.chars().take(72).collect();
+                    let ellipsis = if error.chars().count() > 72 {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(NOTICE_HEIGHT))
+                            .px(px(INPUT_PADDING_X))
+                            .text_size(px(10.5))
+                            .text_color(color(theme.accent))
+                            .child(format!("无法获取最新列表：{shown}{ellipsis} · 按 U 重试")),
+                    );
                 }
                 body
             };
@@ -1947,7 +1980,7 @@ fn plugin_row(
     busy: bool,
     cx: &mut Context<LauncherView>,
 ) -> gpui::Div {
-    let state = match info.state {
+    let state = match &info.state {
         flint_host::PluginState::Enabled => ("已启用", theme.accent),
         flint_host::PluginState::Disabled => ("已禁用", theme.hint_text),
         flint_host::PluginState::Failed(_) => ("加载失败", theme.accent),
@@ -1971,6 +2004,14 @@ fn plugin_row(
             })
             .collect::<Vec<_>>()
             .join(" · ")
+    };
+    // A plugin that failed to load says why: "加载失败" alone leaves the user
+    // with a row that looks on but is useless and no way to act on it.
+    let subtitle = match &info.state {
+        flint_host::PluginState::Failed(reason) if !reason.is_empty() => {
+            format!("加载失败：{reason} · {permissions}")
+        }
+        _ => permissions,
     };
 
     // The main area is the toggle target; the action buttons sit beside it so
@@ -2096,7 +2137,7 @@ fn plugin_row(
             div()
                 .text_size(px(10.5))
                 .text_color(color(theme.item_subtitle))
-                .child(permissions.to_string()),
+                .child(subtitle.to_string()),
         )
 }
 
@@ -4596,12 +4637,14 @@ fn controller_tick(
                 match result {
                     Ok(index) => {
                         view.registry_index = Some(index);
+                        view.registry_error = None;
                         if manual {
                             view.notify("已拉取最新插件列表");
                         }
                     }
                     Err(error) => {
                         view.notify(format!("拉取失败: {error}"));
+                        view.registry_error = Some(error);
                     }
                 }
                 cx.notify();

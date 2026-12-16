@@ -432,6 +432,9 @@ impl PluginWindowView {
                     self.editor.move_line_end(extend);
                 }
             }
+            // ⌘↩ runs the primary toolbar action (format the input) - the
+            // shortcut the "执行 ⌘↩" button has always promised.
+            "enter" if command => self.format(cx),
             // Enter with Zed's auto-indent; Backspace collapses an empty
             // pair; forward delete takes the character after the caret.
             "enter" => {
@@ -456,6 +459,24 @@ impl PluginWindowView {
             // ⌘X cuts the selection or the whole current line, the
             // TextEdit convention.
             "a" if command => self.editor.select_all(),
+            // Undo/redo: ⌘Z / ⇧⌘Z on macOS, Ctrl+Z / Ctrl+Y and Ctrl+Shift+Z
+            // elsewhere. The model coalesces typing runs and keeps redo until
+            // a new edit replaces it.
+            "z" if command => {
+                let changed = if extend {
+                    self.editor.redo()
+                } else {
+                    self.editor.undo()
+                };
+                if changed {
+                    self.queue();
+                }
+            }
+            "y" if command => {
+                if self.editor.redo() {
+                    self.queue();
+                }
+            }
             "c" if command => {
                 let text = self.editor.copy_text();
                 if !text.is_empty() {
@@ -1790,8 +1811,15 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                     "复制",
                     theme,
                     cx,
-                    Box::new(|_v: &mut PluginWindowView, _cx| ()),
-                    false,
+                    Box::new(|v: &mut PluginWindowView, _cx| {
+                        let text = v.editor.text().to_string();
+                        if !text.is_empty() {
+                            let _ = flint_platform::copy_to_clipboard(&text);
+                            v.copied_node = Some("全部文本".to_string());
+                            v.copied_at = Some(Instant::now());
+                        }
+                    }),
+                    !empty,
                 ))
                 .child(div().w(px(1.0)).h(px(18.0)).bg(color(theme.separator)))
                 .child(
