@@ -35,9 +35,9 @@
       "name": "JSON 格式化器",
       "summary": "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。独立窗口运行，左右分栏编辑 + 树。",
       "repo": "https://github.com/JNNarrator/flint-plugin-jsonfmt",
-      "version": "0.2.0",
-      "release": "v0.2.0",
-      "commit": "8b1a127",
+      "version": "0.3.0",
+      "release": "v0.3.0",
+      "commit": "7823f1f",
       "protocol": 1,
       "license": "MIT",
       "maintainer": "JNNarrator",
@@ -49,12 +49,12 @@
       "assets": [
         {
           "platform": "macos-aarch64",
-          "file": "jsonfmt-0.2.0-macos-universal.flintplugin",
+          "file": "jsonfmt-0.3.0-macos-universal.flintplugin",
           "sha256": "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
         },
         {
           "platform": "macos-x86_64",
-          "file": "jsonfmt-0.2.0-macos-universal.flintplugin",
+          "file": "jsonfmt-0.3.0-macos-universal.flintplugin",
           "sha256": "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
         }
       ]
