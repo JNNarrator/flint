@@ -60,6 +60,10 @@ pub struct WindowSpec {
     pub standalone: bool,
     /// The plugin's icon path, if declared.
     pub icon: Option<std::path::PathBuf>,
+    /// The plugin declared its input a code editor (wave 4): the window stays
+    /// on the split-editor path even when the plugin answers with a notice,
+    /// and the notice renders beside the editor instead of replacing it.
+    pub editor: bool,
 }
 
 pub struct PluginWindowView {
@@ -127,6 +131,9 @@ pub struct PluginWindowView {
     /// on the pane's first render - the view constructor has no `Window`.
     /// `EditorModel` stays for the generic filter box.
     editor_kit: Option<Entity<EditorState>>,
+    /// The plugin declared its input a code editor (wave 4): the window keeps
+    /// the split-editor layout even when the plugin answers with a notice.
+    spec_editor: bool,
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
@@ -164,6 +171,7 @@ impl PluginWindowView {
             alive,
             standalone,
             icon,
+            editor: spec_editor,
         } = spec;
         let _ = appearance;
         // Read and decode once. A malformed icon is not worth refusing the
@@ -236,6 +244,7 @@ impl PluginWindowView {
             copied_at: None,
             tree_auto_expanded: false,
             editor_kit: None,
+            spec_editor,
             focus_handle: cx.focus_handle(),
             caret_on: true,
             // Empty text has nothing to parse; skip the round-trip.
@@ -329,13 +338,14 @@ impl PluginWindowView {
         let _ = std::fs::write(&path, text);
     }
 
-    /// True when the plugin is driving a plain list/text window rather than
-    /// the JSON split editor.
+    /// True when the plugin declared its input a code editor: the window
+    /// keeps the split-editor layout regardless of what views arrive.
     fn is_generic_view(&self) -> bool {
-        matches!(
-            self.view,
-            Some(View::List { .. }) | Some(View::Text { .. }) | Some(View::Notice { .. })
-        )
+        !self.spec_editor
+            && matches!(
+                self.view,
+                Some(View::List { .. }) | Some(View::Text { .. }) | Some(View::Notice { .. })
+            )
     }
 
     /// The host palette for the list delegate. Detached windows draw solid:
@@ -878,12 +888,26 @@ impl PluginWindowView {
 
         if !has_tree {
             // Nothing parsed yet: say so rather than showing a black rectangle.
+            // A notice (invalid JSON mid-edit) renders its message here, in
+            // the tree pane, beside the still-editable editor — replacing the
+            // editor with it is where typed text gets lost.
+            let (message, ink) = match &self.view {
+                Some(View::Notice { level, message }) => {
+                    let ink = match level {
+                        NoticeLevel::Error => theme.json_string,
+                        NoticeLevel::Warning => theme.accent,
+                        _ => theme.hint_text,
+                    };
+                    (message.clone(), ink)
+                }
+                _ => ("输入 JSON 后在这里展示树形结构".to_string(), theme.hint_text),
+            };
             pane = pane.child(
                 div().flex_1().items_center().child(
                     div()
                         .text_size(px(self.tree_font_size as f32))
-                        .text_color(color(theme.hint_text))
-                        .child(SharedString::from("输入 JSON 后在这里展示树形结构")),
+                        .text_color(color(ink))
+                        .child(SharedString::from(message)),
                 ),
             );
         }

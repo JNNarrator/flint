@@ -220,6 +220,7 @@ mod tests {
                 input_label: "in".into(),
                 input: String::new(),
                 view: View::text("hello"),
+                editor: false,
                 retention: Retention::Session,
                 size_hint: None,
             })

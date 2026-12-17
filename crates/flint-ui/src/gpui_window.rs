@@ -3552,6 +3552,7 @@ impl LauncherView {
                 alive: alive.clone(),
                 standalone,
                 icon,
+                editor: request.editor,
             });
         // Fire-and-forget: `open` consumes the async open task itself.
         // Listed in the same strip as pages: to the user it is one more thing

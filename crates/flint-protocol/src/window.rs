@@ -173,6 +173,12 @@ pub struct WindowRequest {
     #[serde(default)]
     pub input: String,
     pub view: View,
+    /// The window's input is a code editor: the host renders it with line
+    /// numbers and syntax highlighting, and keeps it editable while validation
+    /// notices arrive — a notice renders beside the editor, never over it.
+    /// Without this flag a notice view replaces the window's body.
+    #[serde(default)]
+    pub editor: bool,
     #[serde(default)]
     pub retention: Retention,
     /// The window's initial size in pixels, if the plugin wants a bigger one
@@ -237,6 +243,7 @@ mod tests {
             input_label: "JSON".into(),
             input: "{}".into(),
             view: View::notice(NoticeLevel::Success, "有效"),
+            editor: false,
             retention: Retention::Persistent,
             size_hint: None,
         };
