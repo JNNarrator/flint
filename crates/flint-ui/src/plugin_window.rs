@@ -19,11 +19,11 @@ use flint_protocol::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
-    Render, ScrollHandle, SharedString, Styled, Window, div, img, prelude::*, px,
+    Render, ScrollHandle, SharedString, Styled, Window, div, img, point, prelude::*, px,
 };
 use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{EditorState, InputEvent, set_language_config};
+use gpui_component::input::{EditorState, Escape, InputEditsEvent, InputEvent, Search, set_language_config};
 use gpui_component::list::{List, ListState};
 use gpui_component::{IconName, Sizable};
 use regex::Regex;
@@ -134,6 +134,17 @@ pub struct PluginWindowView {
     /// The plugin declared its input a code editor (wave 4): the window keeps
     /// the split-editor layout even when the plugin answers with a notice.
     spec_editor: bool,
+    /// The gpui window handle, captured each frame so edit-fixup code (the
+    /// closer-outdent) can reach a `Window` outside of render.
+    gpui_handle: Option<gpui::WindowHandle<PluginWindowView>>,
+    /// Last seen scroll offsets of both panes, for synchronized scrolling:
+    /// whichever pane moved maps its progress onto the other. Cached so the
+    /// tick can tell "the user moved this pane" from "we just moved that one".
+    sync_editor_scroll: f64,
+    sync_tree_scroll: f32,
+    /// Guards the closer-outdent fixup against its own edit event: the
+    /// fixup sheds one level per typed `}`, never two.
+    outdenting: bool,
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
@@ -245,6 +256,10 @@ impl PluginWindowView {
             tree_auto_expanded: false,
             editor_kit: None,
             spec_editor,
+            gpui_handle: None,
+            sync_editor_scroll: 0.0,
+            sync_tree_scroll: 0.0,
+            outdenting: false,
             focus_handle: cx.focus_handle(),
             caret_on: true,
             // Empty text has nothing to parse; skip the round-trip.
@@ -284,6 +299,13 @@ impl PluginWindowView {
                         // The kit editor draws its own caret (wave 4) - the
                         // old gliding overlay bar is gone with the hand-drawn
                         // renderer.
+                        // Two-pane scroll follow: whichever pane the user
+                        // moved maps its progress onto the other (the kit
+                        // editor exposes its scroll, so this survives the
+                        // migration).
+                        if view.sync_scrolling(cx) {
+                            dirty = true;
+                        }
                         if let Some((at, _)) = &view.pending
                             && at.elapsed() >= DEBOUNCE
                             && let Some((_, text)) = view.pending.take()
@@ -769,6 +791,86 @@ impl PluginWindowView {
         cx.notify();
     }
 
+    /// Zed's auto-outdent, which the kit editor lacks: a `}` typed on a line
+    /// that is otherwise whitespace sheds one indent level as it lands
+    /// (`{\n  ⎮` + `}` → `{\n}⎮`). The spike (`spikes/editor-kit`) showed the
+    /// kit's decrease-indent rule only applies on Enter, never on typing, so
+    /// this is the behavior as a post-edit fixup: after the kit has inserted
+    /// the brace, remove one INDENT right before it. The caret lands back
+    /// after the brace, exactly where the user was.
+    ///
+    /// Runs only for single-byte inserts (the subscriber filters): a paste or
+    /// an IME burst lands verbatim, matching Flint's `insert_raw`. The
+    /// `outdenting` flag keeps the fixup's own edit from re-triggering it.
+    fn maybe_outdent_closer(&mut self, cx: &mut Context<Self>) {
+        if self.outdenting {
+            return;
+        }
+        let Some(state) = self.editor_kit.as_ref() else {
+            return;
+        };
+        let text = state.read(cx).text().to_string();
+        let caret = state.read(cx).selected_range().end;
+        // Everything between the line start and the shed indent must be
+        // whitespace: the brace is the line's first real character.
+        let Some(range) = outdent_range(&text, caret) else {
+            return;
+        };
+        let Some(handle) = self.gpui_handle.clone() else {
+            return;
+        };
+        let state = state.clone();
+        self.outdenting = true;
+        handle
+            .update(cx, |view: &mut Self, window, cx| {
+                state.update(cx, |state, cx| {
+                    // Select the two spaces before the brace, delete them, and
+                    // park the caret back after the brace (byte offsets: the
+                    // selection API speaks bytes, see `selection.rs`).
+                    state.set_selected_range(range.start..range.end, cx);
+                    state.replace("", window, cx);
+                    state.set_selected_range(range.start + 1..range.start + 1, cx);
+                });
+                view.outdenting = false;
+                cx.notify();
+            })
+            .ok();
+    }
+
+    /// Map whichever pane just scrolled onto the other, proportionally, the
+    /// way the hand-drawn editor used to. The kit editor exposes its own
+    /// scroll (`scroll_y_f64` / `set_scroll_y_f64`), so the two-pane follow
+    /// survives the migration; both offsets are cached so the tick can tell
+    /// "the user moved this pane" from "we just moved that one".
+    fn sync_scrolling(&mut self, cx: &mut App) -> bool {
+        let Some(state) = self.editor_kit.as_ref() else {
+            return false;
+        };
+        let editor_off = -state.read(cx).scroll_y_f64();
+        let tree_off = -f64::from(self.tree_scroll.offset().y / px(1.0));
+        let editor_moved = (editor_off - self.sync_editor_scroll).abs() > 0.5;
+        let tree_moved = (tree_off - f64::from(self.sync_tree_scroll)).abs() > 0.5;
+        self.sync_editor_scroll = editor_off;
+        self.sync_tree_scroll = tree_off as f32;
+
+        let editor_viewport = f64::from(state.read(cx).input_bounds().size.height / px(1.0));
+        let editor_max = (state.read(cx).content_height_f64() - editor_viewport).max(1.0);
+        let tree_max = f64::from(self.tree_scroll.max_offset().y / px(1.0));
+        if editor_moved && !tree_moved && editor_max > 1.0 && tree_max > 1.0 {
+            // The editor scrolled: the tree follows at the same progress.
+            let target = (editor_off / editor_max * tree_max).clamp(0.0, tree_max);
+            self.tree_scroll.set_offset(point(px(0.0), px(-target as f32)));
+            return true;
+        }
+        if tree_moved && !editor_moved && editor_max > 1.0 && tree_max > 1.0 {
+            // The tree scrolled: the editor follows at the same progress.
+            let target = (tree_off / tree_max * editor_max).clamp(0.0, editor_max);
+            state.update(cx, |state, cx| state.set_scroll_y_f64(-target, cx));
+            return true;
+        }
+        false
+    }
+
     /// The window's input editor: gpui-kit's `Editor` (wave 4). The kit owns
     /// text, caret, selection, scrolling, the gutter and highlighting; the
     /// theme bridge keeps its palette on Flint's. Created lazily - the view
@@ -807,6 +909,22 @@ impl PluginWindowView {
                     cx.notify();
                 }
             })
+            .detach();
+            // The edit batch rides alongside the Change event: a typed `}`
+            // (single-byte insert) is what the closer-outdent fixup serves;
+            // pastes and IME bursts insert verbatim, like Flint's insert_raw.
+            cx.subscribe(
+                &state,
+                |this: &mut Self, _state, event: &InputEditsEvent, cx| {
+                    let typed_one = event
+                        .edits()
+                        .last()
+                        .is_some_and(|(edit, _)| edit.new_end_byte == edit.old_end_byte + 1);
+                    if typed_one {
+                        this.maybe_outdent_closer(cx);
+                    }
+                },
+            )
             .detach();
         }
         let state = self.editor_kit.as_ref().expect("editor state just created");
@@ -999,6 +1117,28 @@ fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
 
 /// Every char offset of `query` in `text` (case-insensitive), for the
 /// search box's ↑↓ navigation and the editor's row filter.
+/// The indent to shed when the caret sits right after a `}` that is its
+/// line's first real character and carries at least one full indent level
+/// (Zed's auto-outdent; byte offsets, same unit as the kit's selection).
+/// Pure so the Flint contracts stay tested without a window.
+fn outdent_range(text: &str, caret: usize) -> Option<std::ops::Range<usize>> {
+    let before = &text[..caret.min(text.len())];
+    if !before.ends_with("  }") {
+        return None;
+    }
+    let line_start = before[..before.len() - 3]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if !before[line_start..before.len() - 3]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+    {
+        return None;
+    }
+    Some((caret - 3)..(caret - 1))
+}
+
 fn match_occurrences(text: &str, query: &str) -> Vec<usize> {
     if query.is_empty() {
         return Vec::new();
@@ -1059,6 +1199,10 @@ impl Drop for PluginWindowView {
 
 impl Render for PluginWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Edit-fixup code (the closer outdent) runs outside of render and
+        // needs a `Window`; the handle is the only thing that survives the
+        // frame, so capture it while it is live.
+        self.gpui_handle = window.window_handle().downcast::<PluginWindowView>();
         // While dragging the splitter, capture mouse moves at the window level:
         // the strip is 12px, and a fast drag leaves it - the window listener
         // keeps the ratio following the cursor anywhere on screen. Registered
@@ -1229,6 +1373,23 @@ impl Render for PluginWindowView {
                     view.on_key(event, window, cx);
                 }),
             )
+            // The kit's Input context binds keys to actions instead of raw key
+            // events: with the editor focused, ⌘F arrives as a `Search` action
+            // and Esc as `Escape` — the key-down listener above never sees
+            // them. Handle both here so the window's search and close survive
+            // the editor having focus.
+            .on_action(cx.listener(|view: &mut Self, _: &Search, _window, cx| {
+                view.search_focused = true;
+                view.match_index = 0;
+                cx.notify();
+            }))
+            .on_action(cx.listener(
+                |view: &mut Self, _: &Escape, window: &mut Window, cx| {
+                    view.close_requested = true;
+                    window.remove_window();
+                    cx.notify();
+                },
+            ))
             .flex()
             .flex_col()
             .size_full()
@@ -1780,5 +1941,54 @@ mod search_tests {
         let hay: Vec<char> = "abcABC".chars().collect();
         assert_eq!(find_subsequence(&hay, &['b']), Some(1));
         assert_eq!(find_subsequence(&hay, &['x']), None);
+    }
+}
+
+#[cfg(test)]
+mod outdent_tests {
+    use super::*;
+
+    // Flint contract (`a_closer_starting_a_line_outdents_it`): the caret
+    // right after a typed `}` whose line is otherwise whitespace sheds one
+    // indent level.
+    #[test]
+    fn an_indented_closer_sheds_one_level() {
+        let text = "{\n  }";
+        assert_eq!(outdent_range(text, 5), Some(2..4));
+    }
+
+    // Two levels deep sheds one level per keystroke, like Flint.
+    #[test]
+    fn a_two_level_indent_sheds_one_level() {
+        let text = "{\n    }";
+        assert_eq!(outdent_range(text, 7), Some(4..6));
+    }
+
+    // The shed also works at the very start of the document.
+    #[test]
+    fn a_closer_at_the_document_start_sheds() {
+        assert_eq!(outdent_range("  }", 3), Some(0..2));
+    }
+
+    // The caret after a brace with no indent: nothing to shed.
+    #[test]
+    fn an_unindented_closer_stays_put() {
+        assert_eq!(outdent_range("{\n}", 3), None);
+    }
+
+    // Text before the brace on the same line: not a line-start closer.
+    #[test]
+    fn a_closer_after_content_stays_put() {
+        assert_eq!(outdent_range("{\n  x}", 6), None);
+    }
+
+    // Chinese content before the brace on a previous line must not corrupt
+    // the byte math: the caret is a byte offset, and 键 is three bytes.
+    #[test]
+    fn chinese_content_keeps_byte_offsets_aligned() {
+        let text = "{\n  \"键\": 1\n  }";
+        let caret = text.len(); // the caret parked at the end
+        // The shed range is the two spaces before the brace: caret-3..caret-1.
+        assert_eq!(outdent_range(text, caret), Some(text.len() - 3..text.len() - 1));
     }
 }
