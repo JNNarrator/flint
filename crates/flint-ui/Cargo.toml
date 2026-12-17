@@ -27,9 +27,13 @@ tracing.workspace = true
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"], optional = true }
 gpui_platform = { version = "0.3.0", features = ["font-kit"], optional = true }
 # Pilot: the jsonfmt editor pane. Pinned =0.3.0 in gpui-kit, same as Flint's gpui.
-gpui-component = { version = "1.0.0", optional = true }
+gpui-component = { version = "1.0.0", optional = true, features = ["tree-sitter"] }
 # The default icon bundle kit components load their SVGs from.
 gpui-kit-assets = { version = "1.0.0", optional = true }
+# The kit editor's indent rules are regex patterns (wave 4); gpui-base
+# carries the language config those rules live in.
+gpui-base = "1.0.0"
+regex = "1"
 global-hotkey = { workspace = true, optional = true }
 tray-icon = { version = "0.24", optional = true }
 # Needed by both native-window modules: macOS reads the NSView, Windows reads

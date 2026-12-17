@@ -19,21 +19,20 @@ use flint_protocol::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
-    Render, ScrollHandle, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window,
-    div, img, point, prelude::*, px, uniform_list,
+    Render, ScrollHandle, SharedString, Styled, Window, div, img, prelude::*, px,
 };
+use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{EditorState, InputEvent, set_language_config};
 use gpui_component::list::{List, ListState};
 use gpui_component::{IconName, Sizable};
+use regex::Regex;
 
 use crate::gpui_window::color;
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 const WINDOW_WIDTH: f32 = 960.0;
-/// The line-number column's width. The click mapping adds this to the row's
-/// measured left edge to get the text column's origin, so both must agree.
-const GUTTER_W: f32 = 34.0;
 
 /// Everything a detached window needs to exist.
 ///
@@ -84,27 +83,8 @@ pub struct PluginWindowView {
     /// Editor/tree split ratio, shared with the window-level drag listener
     /// (a 'static closure cannot borrow `self`).
     split_ratio: std::sync::Arc<std::sync::Mutex<f32>>,
-    /// Where the caret bar is drawn, gliding toward the caret each frame. Zed's
-    /// cursor_animation: the bar eases to its new position instead of jumping,
-    /// which is most of what "smooth" feels like.
-    caret_display: f32,
-    /// Whether a mouse drag is selecting text in the editor.
-    dragging: bool,
-    /// The editor column's left edge in window coordinates, measured by the
-    /// canvas at the top of the editor each frame. Mouse events arrive in
-    /// window coordinates; without the true origin every column computation
-    /// drifts by whatever padding, gutter and splitter sit to the left.
-    editor_origin_x: f32,
-    /// The editor line list's scroll handle: the wheel scrolls the pane and
-    /// caret motion scrolls the viewport to keep the caret visible.
-    editor_scroll: UniformListScrollHandle,
     /// The tree pane's scroll handle: the wheel scrolls an overflowing tree.
     tree_scroll: ScrollHandle,
-    /// Last seen scroll offsets of both panes, for synchronized scrolling:
-    /// whichever pane moved maps its progress onto the other. Cached so the
-    /// tick can tell "the user moved this pane" from "we just moved that one".
-    sync_editor_scroll: f32,
-    sync_tree_scroll: f32,
     /// Drag state for the splitter: where it started and what ratio that was.
     drag_start: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
     /// Nodes expanded in a tree view, keyed by their dotted path ("a.b.c"). A
@@ -142,6 +122,11 @@ pub struct PluginWindowView {
     /// The gpui-kit list state for a `View::List` window. Created once; the
     /// delegate snapshots rows into it after every plugin answer.
     list_state: Option<Entity<ListState<crate::list_adapter::PluginListDelegate>>>,
+    /// The gpui-kit editor state for the JSON editor pane (wave 4): the kit
+    /// owns text, caret and selection, and its own rendering. Created lazily
+    /// on the pane's first render - the view constructor has no `Window`.
+    /// `EditorModel` stays for the generic filter box.
+    editor_kit: Option<Entity<EditorState>>,
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
@@ -240,13 +225,7 @@ impl PluginWindowView {
             editor: flint_core::EditorModel::new(loaded),
             view: Some(view),
             split_ratio: std::sync::Arc::new(std::sync::Mutex::new(0.5)),
-            caret_display: 0.0,
-            dragging: false,
-            editor_origin_x: 0.0,
-            editor_scroll: UniformListScrollHandle::new(),
             tree_scroll: ScrollHandle::new(),
-            sync_editor_scroll: 0.0,
-            sync_tree_scroll: 0.0,
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tree_expanded: HashSet::new(),
             tree_search: String::new(),
@@ -256,6 +235,7 @@ impl PluginWindowView {
             copied_node: None,
             copied_at: None,
             tree_auto_expanded: false,
+            editor_kit: None,
             focus_handle: cx.focus_handle(),
             caret_on: true,
             // Empty text has nothing to parse; skip the round-trip.
@@ -292,22 +272,9 @@ impl PluginWindowView {
                             view.caret_on = !view.caret_on;
                             dirty = true;
                         }
-                        // The caret bar glides toward its target each frame:
-                        // easing toward it makes arrow keys feel smooth
-                        // instead of teleporting (Zed's cursor_animation).
-                        let caret = view.editor.caret() as f32;
-                        if (caret - view.caret_display).abs() > 0.5 {
-                            view.caret_display += (caret - view.caret_display) * 0.3;
-                            dirty = true;
-                        } else if (caret - view.caret_display).abs() > 0.01 {
-                            // Snap when close: the easing asymptotes, and a
-                            // caret_display that never lands exactly on the
-                            // caret makes the overlay draw nothing at rest -
-                            // Enter at the end of the document parked the caret
-                            // one past the last row's slice and it vanished.
-                            view.caret_display = caret;
-                            dirty = true;
-                        }
+                        // The kit editor draws its own caret (wave 4) - the
+                        // old gliding overlay bar is gone with the hand-drawn
+                        // renderer.
                         if let Some((at, _)) = &view.pending
                             && at.elapsed() >= DEBOUNCE
                             && let Some((_, text)) = view.pending.take()
@@ -332,14 +299,6 @@ impl PluginWindowView {
                             view.copied_at = None;
                             dirty = true;
                         }
-                        // Synchronized scrolling: whichever pane the user
-                        // just moved maps its progress (0..1 of its own
-                        // scrollable height) onto the other. Comparing both
-                        // panes against the cached offsets is what keeps the
-                        // two mappings from feeding back into each other.
-                        if view.sync_scrolling() {
-                            dirty = true;
-                        }
                         if dirty {
                             cx.notify();
                         }
@@ -354,13 +313,20 @@ impl PluginWindowView {
         .detach();
     }
 
-    fn queue(&mut self) {
-        self.pending = Some((Instant::now(), self.editor.text().to_string()));
+    fn queue(&mut self, cx: &Context<Self>) {
+        // The kit editor owns the JSON pane's text (wave 4); the generic
+        // filter box still lives in `EditorModel`. Whichever surface is
+        // active supplies the text the plugin re-parses.
+        let text = match &self.editor_kit {
+            Some(state) => state.read(cx).text().to_string(),
+            None => self.editor.text().to_string(),
+        };
+        self.pending = Some((Instant::now(), text.clone()));
         // Typing is persisted too, not just toolbar actions: a crash or a
         // close mid-thought should not lose the sentence being written.
         let path = std::path::Path::new("/tmp/flint-plugin-input")
             .join(format!("{}.txt", sanitize(&self.source)));
-        let _ = std::fs::write(&path, self.editor.text());
+        let _ = std::fs::write(&path, text);
     }
 
     /// True when the plugin is driving a plain list/text window rather than
@@ -487,7 +453,7 @@ impl PluginWindowView {
                 "enter" | "tab" => {}
                 "backspace" => {
                     self.editor.backspace();
-                    self.queue();
+                    self.queue(cx);
                 }
                 "v" if command => self.paste(cx),
                 "a" if command => self.editor.select_all(),
@@ -506,12 +472,12 @@ impl PluginWindowView {
                         .collect();
                     if !typed.is_empty() {
                         let chars: Vec<char> = typed.chars().collect();
-                        if let [ch] = chars[..] {
-                            self.editor.type_char(ch);
-                        } else {
-                            self.editor.insert_raw(&typed);
-                        }
-                        self.queue();
+                    if let [ch] = chars[..] {
+                        self.editor.type_char(ch);
+                    } else {
+                        self.editor.insert_raw(&typed);
+                    }
+                    self.queue(cx);
                     }
                 }
             }
@@ -529,137 +495,20 @@ impl PluginWindowView {
             return;
         }
 
-        // The editing grammar lives in `flint_core::EditorModel`; this
-        // handler only maps keystrokes onto it. The model owns text, caret
-        // and selection as one fact, so every edit path replaces what is
-        // selected and every motion doubles as a selection with Shift.
-        let extend = event.keystroke.modifiers.shift;
-        let word = is_word_modifier(&event.keystroke);
+        // The kit editor owns the typing surface (wave 4): with focus it
+        // consumes every editing key - motions, undo, pair handling - through
+        // its own key context, and this handler never sees them. The window
+        // keeps only the shortcuts that must work regardless of focus.
         match key {
             "escape" => {
                 self.close_requested = true;
                 window.remove_window();
-                return;
-            }
-            // Word motion: Option+arrows on macOS, Ctrl+arrows on Windows.
-            _ if word && key == "left" => self.editor.move_word_left(extend),
-            _ if word && key == "right" => self.editor.move_word_right(extend),
-            // Line ends: ⌘←/→ on macOS, Home/End on Windows. ⌘↑/↓ and
-            // Ctrl+Home/End go to the document ends.
-            _ if command && key == "left" => self.editor.move_line_start(extend),
-            _ if command && key == "right" => self.editor.move_line_end(extend),
-            _ if command && matches!(key, "up" | "arrowup") => self.editor.move_doc_start(extend),
-            _ if command && matches!(key, "down" | "arrowdown") => self.editor.move_doc_end(extend),
-            // Arrows, both spellings (gpui names them "left"/"right").
-            "left" | "arrowleft" => self.editor.move_left(extend),
-            "right" | "arrowright" => self.editor.move_right(extend),
-            // Up/down keep the goal column across shorter lines - the
-            // model remembers where a run of presses was heading.
-            "up" | "arrowup" => self.editor.move_up(extend),
-            "down" | "arrowdown" => self.editor.move_down(extend),
-            "home" => {
-                if command {
-                    self.editor.move_doc_start(extend);
-                } else {
-                    self.editor.move_line_start(extend);
-                }
-            }
-            "end" => {
-                if command {
-                    self.editor.move_doc_end(extend);
-                } else {
-                    self.editor.move_line_end(extend);
-                }
             }
             // ⌘↩ runs the primary toolbar action (format the input) - the
             // shortcut the "执行 ⌘↩" button has always promised.
-            "enter" if command => self.format(cx),
-            // Enter with Zed's auto-indent; Backspace collapses an empty
-            // pair; forward delete takes the character after the caret.
-            "enter" => {
-                self.editor.newline();
-                self.queue();
-            }
-            "backspace" => {
-                self.editor.backspace();
-                self.queue();
-            }
-            "delete" => {
-                self.editor.delete_forward();
-                self.queue();
-            }
-            // Tab indents two spaces: JSON never uses literal tabs, and a
-            // hard tab in a hand-drawn editor misaligns every row after it.
-            "tab" => {
-                self.editor.indent();
-                self.queue();
-            }
-            // Clipboard. ⌘C copies the selection or the whole document;
-            // ⌘X cuts the selection or the whole current line, the
-            // TextEdit convention.
-            "a" if command => self.editor.select_all(),
-            // Undo/redo: ⌘Z / ⇧⌘Z on macOS, Ctrl+Z / Ctrl+Y and Ctrl+Shift+Z
-            // elsewhere. The model coalesces typing runs and keeps redo until
-            // a new edit replaces it.
-            "z" if command => {
-                let changed = if extend {
-                    self.editor.redo()
-                } else {
-                    self.editor.undo()
-                };
-                if changed {
-                    self.queue();
-                }
-            }
-            "y" if command => {
-                if self.editor.redo() {
-                    self.queue();
-                }
-            }
-            "c" if command => {
-                let text = self.editor.copy_text();
-                if !text.is_empty() {
-                    let _ = flint_platform::copy_to_clipboard(&text);
-                }
-            }
-            "x" if command => {
-                let cut = self.editor.cut_text();
-                if !cut.is_empty() {
-                    let _ = flint_platform::copy_to_clipboard(&cut);
-                }
-                self.queue();
-            }
-            "v" if command => self.paste(cx),
-            _ => {
-                let typed: String = event
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .unwrap_or_default()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                if !typed.is_empty() {
-                    // One plain character goes through Zed's rules:
-                    // auto-close a pair, step over a twin closer,
-                    // auto-outdent a closer that starts a line. A burst
-                    // (an IME commit) inserts as-is.
-                    let chars: Vec<char> = typed.chars().collect();
-                    if let [ch] = chars[..] {
-                        self.editor.type_char(ch);
-                    } else {
-                        self.editor.insert_raw(&typed);
-                    }
-                    self.queue();
-                }
-            }
+            "enter" if command => self.format(window, cx),
+            _ => {}
         }
-        // Keep the caret row in view: arrows, Home/End and edits all land on
-        // some line, and the viewport follows at Nearest distance.
-        let line = caret_line(self.editor.text(), self.editor.caret());
-        self.editor_scroll
-            .scroll_to_item(line, ScrollStrategy::Nearest);
-        cx.notify();
     }
 
     /// The generic list view: filter chips, toolbar actions, and rows that
@@ -769,7 +618,12 @@ impl PluginWindowView {
     /// The split body: editor on the left, tree on the right. The right pane
     /// shows a notice until the JSON is valid, but the two are always side by
     /// side - hiding the editor until then is where typed text gets lost.
-    fn editor_pane(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn editor_pane(
+        &mut self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         // The split is draggable: a grab strip between the two panes, like any
         // real tool's splitter. The ratio is clamped so neither pane can vanish.
         // The row width comes from the live window, never a constant: the
@@ -782,7 +636,7 @@ impl PluginWindowView {
             .flex()
             .flex_row()
             .size_full()
-            .child(self.input_editor(theme, cx).w(editor_w))
+            .child(self.input_editor(window, cx).w(editor_w))
             .child(
                 div()
                     .w(px(12.0))
@@ -806,37 +660,49 @@ impl PluginWindowView {
     }
 
     /// Pretty-print the input, push it back, and let the plugin re-parse.
-    fn format(&mut self, cx: &mut Context<Self>) {
-        if self.editor.text().is_empty() {
+    /// The JSON pane's text: the kit editor when it exists (wave 4), the
+    /// model otherwise (before the pane's first render, generic windows).
+    fn editor_text(&self, cx: &Context<Self>) -> String {
+        match &self.editor_kit {
+            Some(state) => state.read(cx).text().to_string(),
+            None => self.editor.text().to_string(),
+        }
+    }
+
+    /// Pretty-print the input, push it back, and let the plugin re-parse.
+    fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor_text(cx);
+        if text.is_empty() {
             return;
         }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(self.editor.text()) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             self.set_input(
                 &serde_json::to_string_pretty(&value).unwrap_or_default(),
+                window,
                 cx,
             );
         }
     }
 
     /// Compact the input, push it back, and let the plugin re-parse.
-    fn minify(&mut self, cx: &mut Context<Self>) {
-        if self.editor.text().is_empty() {
+    fn minify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor_text(cx);
+        if text.is_empty() {
             return;
         }
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(self.editor.text()) {
-            self.set_input(&serde_json::to_string(&value).unwrap_or_default(), cx);
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            self.set_input(&serde_json::to_string(&value).unwrap_or_default(), window, cx);
         }
     }
 
-    /// Paste the clipboard into the input at the caret, replacing whatever
-    /// is selected - select-all, a drag, or a shift-arrow run.
+    /// Paste the clipboard into the generic filter box at the caret. The kit
+    /// editor handles its own paste through the kit's keybindings.
     fn paste(&mut self, cx: &mut Context<Self>) {
         if let Ok(contents) = flint_platform::clipboard_text()
             && !contents.is_empty()
         {
             self.editor.paste(&contents);
-            self.queue();
-            self.follow_caret();
+            self.queue(cx);
             cx.notify();
         }
     }
@@ -844,10 +710,14 @@ impl PluginWindowView {
     /// Replace the input text and re-ask the plugin, keeping the caret at the
     /// end (the text it just produced is what the user now reads). The text is
     /// persisted so a reopened window starts where the user left off.
-    fn set_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.editor.set_text(text);
-        self.caret_display = text.chars().count() as f32;
-        self.follow_caret();
+    fn set_input(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A programmatic set, the same contract as `EditorModel::set_text`:
+        // the undo history is not expected to revert a format the toolbar
+        // applied, so the kit's set_value runs with its own ignoring semantics.
+        match self.editor_kit.as_ref() {
+            Some(state) => state.update(cx, |state, cx| state.set_value(text, window, cx)),
+            None => self.editor.set_text(text),
+        }
         let _ = self.tx.send(WindowEvent {
             window: self.window,
             kind: WindowEventKind::Input,
@@ -861,23 +731,16 @@ impl PluginWindowView {
         cx.notify();
     }
 
-    /// Scroll the line list so the caret's row is visible. Called after any
-    /// edit that can move the caret far (paste, format) - the keyboard path
-    /// does the same at the end of `on_key`.
-    fn follow_caret(&mut self) {
-        let line = caret_line(self.editor.text(), self.editor.caret());
-        self.editor_scroll
-            .scroll_to_item(line, ScrollStrategy::Nearest);
-    }
-
     /// Move to the previous/next occurrence of the search query and put
     /// the caret on it. Occurrences are case-insensitive, at char offsets;
-    /// the caret lands on the first character of the match.
+    /// the caret lands on the first character of the match. Match rows are
+    /// no longer filtered out of the pane - the kit editor renders every
+    /// line - but the caret still walks the occurrences.
     fn step_match(&mut self, delta: i32, cx: &mut Context<Self>) {
         if self.search_query.is_empty() {
             return;
         }
-        let text = self.editor.text().to_string();
+        let text = self.editor_text(cx);
         let occurrences = match_occurrences(&text, &self.search_query);
         if occurrences.is_empty() {
             return;
@@ -887,426 +750,62 @@ impl PluginWindowView {
         idx = idx.rem_euclid(len);
         self.match_index = idx as usize;
         let caret = occurrences[idx as usize];
-        self.editor.click(caret);
-        self.caret_display = caret as f32;
-        self.follow_caret();
+        match self.editor_kit.as_ref() {
+            Some(state) => state.update(cx, |state, cx| {
+                state.set_selected_range(caret..caret, cx);
+            }),
+            None => self.editor.click(caret),
+        }
         cx.notify();
     }
 
-    /// Map whichever pane just scrolled onto the other, proportionally. True
-    /// when a pane moved and the other was re-positioned.
-    ///
-    /// GPUI scroll offsets run negative (scrolling down drives y toward
-    /// -max_offset), so the progress is read as -offset and written back
-    /// negated: a positive offset would clamp to zero and the pane would
-    /// never move.
-    fn sync_scrolling(&mut self) -> bool {
-        let editor_off = -self.editor_scroll.0.borrow().base_handle.offset().y / px(1.0);
-        let tree_off = -self.tree_scroll.offset().y / px(1.0);
-        let editor_moved = (editor_off - self.sync_editor_scroll).abs() > 0.5;
-        let tree_moved = (tree_off - self.sync_tree_scroll).abs() > 0.5;
-        self.sync_editor_scroll = editor_off;
-        self.sync_tree_scroll = tree_off;
-
-        let editor_max = self.editor_scroll.0.borrow().base_handle.max_offset().y / px(1.0);
-        let tree_max = self.tree_scroll.max_offset().y / px(1.0);
-        if editor_moved && !tree_moved && editor_max > 1.0 && tree_max > 1.0 {
-            // The editor scrolled: the tree follows at the same progress.
-            let target = (editor_off / editor_max * tree_max).clamp(0.0, tree_max);
-            self.tree_scroll.set_offset(point(px(0.0), px(-target)));
-            return true;
-        }
-        if tree_moved && !editor_moved && editor_max > 1.0 && tree_max > 1.0 {
-            // The tree scrolled: the editor follows at the same progress.
-            let target = (tree_off / tree_max * editor_max).clamp(0.0, editor_max);
-            self.editor_scroll
-                .0
-                .borrow()
-                .base_handle
-                .set_offset(point(px(0.0), px(-target)));
-            return true;
-        }
-        false
-    }
-
-    /// The window's input editor: a line-number gutter beside syntax-highlighted
-    /// JSON text, with a caret drawn at its column. A click moves the caret.
-    fn input_editor(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
-        // Empty: a placeholder and a blinking caret - and the whole pane is
-        // already the editor. A click anywhere parks the caret (there is only
-        // one place for it: the start), instead of the pane ignoring the
-        // mouse until text exists.
-        if self.editor.text().is_empty() {
-            return div()
-                .flex_col()
-                .size_full()
-                .cursor_text()
-                .on_mouse_down(
-                    gpui::MouseButton::Right,
-                    cx.listener(|view: &mut Self, _e, _w, cx| {
-                        view.paste(cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(crate::gpui_window::INPUT_PADDING_X))
-                        .text_size(px(11.0))
-                        .text_color(color(theme.hint_text))
-                        .child(SharedString::from(self.input_label.clone())),
-                )
-                .child({
-                    // Measure the text column's origin so the overlay caret
-                    // lands at the true first column, the same as the
-                    // populated branch does for its rows.
-                    let entity = cx.entity();
-                    let measure = gpui::canvas(
-                        |_, _, _| (),
-                        move |bounds, _t, _window, cx: &mut gpui::App| {
-                            let origin = bounds.origin.x / px(1.0);
-                            entity.update(cx, |view, _| {
-                                if view.editor_origin_x != origin {
-                                    view.editor_origin_x = origin;
-                                }
-                            });
-                        },
-                    )
-                    .h(px(0.0));
-                    div()
-                        .flex()
-                        .flex_1()
-                        .flex_col()
-                        .items_start()
-                        .px(px(crate::gpui_window::INPUT_PADDING_X))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|view: &mut Self, _e, _w, cx| {
-                                view.editor.click(0);
-                                view.caret_display = 0.0;
-                                view.dragging = true;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|view: &mut Self, _e, _w, cx| {
-                            if view.dragging {
-                                view.editor.drag(0);
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_up(
-                            gpui::MouseButton::Left,
-                            cx.listener(|view: &mut Self, _e, _w, _c| {
-                                view.dragging = false;
-                            }),
-                        )
-                        .child(measure)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                // An explicit height: the overlay caret's
-                                // h_full resolves against it, and an auto-height
-                                // row leaves it 0 - the bar vanished in the
-                                // empty editor.
-                                .h(px(editor_row_height(self.editor_font_size)))
-                                .child(
-                                    div()
-                                        .text_size(px(self.editor_font_size as f32))
-                                        .text_color(color(theme.hint_text))
-                                        .child("输入 JSON…".to_string()),
-                                )
-                                // Last child, so the caret paints OVER the
-                                // placeholder glyph it sits at - the first
-                                // column is exactly where that glyph begins,
-                                // and a bar underneath it would be invisible.
-                                .child(caret_overlay(
-                                    cx.entity(),
-                                    String::new(),
-                                    0,
-                                    theme.input_text,
-                                    0,
-                                    true,
-                                )),
-                        )
-                });
-        }
-
-        let lines: Vec<String> = self.editor.text().split('\n').map(String::from).collect();
-        // Row height follows the font: the caret bar, the selection highlight
-        // and the click hit area all scale with the setting instead of the
-        // text outgrowing its 20px rows at large sizes.
-        let row_h = editor_row_height(self.editor_font_size);
-
-        // Per-line start offsets: what slice of the document each row owns,
-        // for click mapping and the caret overlay. Computed once per frame.
-        let mut starts: Vec<usize> = Vec::with_capacity(lines.len());
-        let mut offset = 0usize;
-        for line in &lines {
-            starts.push(offset);
-            offset += line.chars().count() + 1;
-        }
-        let text = self.editor.text().to_string();
-        let sel = self.editor.selection_range();
-        let caret_row = caret_line(&text, self.editor.caret());
-        let font_size = self.editor_font_size as f32;
-
-        // The ⌘F filter: only matching lines are rows (their numbers stay
-        // original), and the matched text is highlighted in each row.
-        let query = self.search_query.to_lowercase();
-        let visible: Vec<usize> = (0..lines.len())
-            .filter(|&i| query.is_empty() || lines[i].to_lowercase().contains(&query))
-            .collect();
-
-        // The line list, virtualized: only the visible rows are built, and the
-        // wheel scrolls the pane. Line numbers live in each row, so the gutter
-        // and the text can never drift apart while scrolling.
-        let entity = cx.entity();
-        let entity_fill = entity.clone();
-        let entity_drag_end = entity.clone();
-        let entity_up = entity.clone();
-        let list = uniform_list("editor-lines", visible.len(), move |range, _window, _cx| {
-            let mut out = Vec::with_capacity(range.len());
-            for &i in &visible[range.clone()] {
-                let line = &lines[i];
-                let offset = starts[i];
-                let is_current = i == caret_row;
-                // A selection covers the rows between its ends; a caret
-                // alone covers its own row.
-                let in_selection = sel
-                    .map(|(lo, hi)| {
-                        let row_lo = caret_line(&text, lo);
-                        let row_hi = caret_line(&text, hi);
-                        i >= row_lo && i <= row_hi && (row_lo != row_hi || lo != hi)
-                    })
-                    .unwrap_or(false)
-                    || is_current;
-                // Owned copies: the closures below outlive this loop
-                // iteration, and borrowing would dangle with it.
-                let line_text = line.clone();
-                let line_text2 = line.clone();
-                let entity_click = entity.clone();
-                let entity_drag = entity.clone();
-                let entity_overlay = entity.clone();
-
-                // The first visible row measures the text column's true
-                // left edge with a zero-size canvas: mouse events arrive
-                // in window coordinates, and this origin is what turns
-                // them into columns.
-                let is_first = i == range.start;
-                // Full width, not content width: a content-sized row
-                // shrinks an empty line to gutter + caret width, and the
-                // row's overflow mask then clips the caret off at the
-                // gutter's edge - the "caret disappears after Enter" the
-                // screenshot kept showing. Full-width rows also give the
-                // selection highlight and the click hit area the entire
-                // line, which is what a real editor draws.
-                let mut row = div().flex().h(px(row_h)).overflow_hidden().w_full();
-                if is_first {
-                    let entity = entity.clone();
-                    row = row.child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |bounds, _t, _window, cx: &mut gpui::App| {
-                                let origin = bounds.origin.x / px(1.0) + GUTTER_W;
-                                entity.update(cx, |view, _| {
-                                    if view.editor_origin_x != origin {
-                                        view.editor_origin_x = origin;
-                                    }
-                                });
-                            },
-                        )
-                        .w(px(0.0))
-                        .h(px(0.0)),
-                    );
-                }
-                row = row
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        move |event: &gpui::MouseDownEvent, window, cx| {
-                            let (origin_x, font_size) = entity_click.update(cx, |view, _| {
-                                (view.editor_origin_x, view.editor_font_size as f32)
-                            });
-                            let x = event.position.x / px(1.0) - origin_x;
-                            let column = click_column(window, &line_text, x, font_size);
-                            entity_click.update(cx, |view, cx| {
-                                view.editor
-                                    .click(offset + column.min(line_text.chars().count()));
-                                // A click is a jump, not a glide: the bar
-                                // lands where the pointer did, immediately.
-                                view.caret_display = view.editor.caret() as f32;
-                                view.dragging = true;
-                                cx.notify();
-                            });
-                            // The row handled it: the list's own
-                            // click-to-end listener must not fire too.
-                            cx.stop_propagation();
-                        },
-                    )
-                    .on_mouse_move(move |event: &gpui::MouseMoveEvent, window, cx| {
-                        let dragging = entity_drag.update(cx, |view, _| view.dragging);
-                        if !dragging {
-                            return;
-                        }
-                        let (origin_x, font_size) = entity_drag.update(cx, |view, _| {
-                            (view.editor_origin_x, view.editor_font_size as f32)
-                        });
-                        let x = event.position.x / px(1.0) - origin_x;
-                        let column = click_column(window, &line_text2, x, font_size);
-                        entity_drag.update(cx, |view, cx| {
-                            view.editor
-                                .drag(offset + column.min(line_text2.chars().count()));
-                            view.caret_display = view.editor.caret() as f32;
-                            cx.notify();
-                        });
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .w(px(GUTTER_W))
-                            .h(px(row_h))
-                            .flex_none()
-                            .text_right()
-                            .pr(px(6.0))
-                            .border_r_1()
-                            .border_color(color(theme.separator))
-                            .text_size(px(font_size - 1.5))
-                            .text_color(color(theme.hint_text))
-                            .child(SharedString::from((i + 1).to_string())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .text_size(px(font_size))
-                            .when(in_selection, |el| el.bg(color(theme.item_selected_bg)))
-                            .child(
-                                highlighted_line(line, &query, theme)
-                                    .font_family(SharedString::from("Menlo")),
-                            )
-                            // The caret is an overlay painted over the
-                            // text (last child, so it lands on top),
-                            // never an inline element: a bar that takes
-                            // layout space shoves the characters after
-                            // it sideways.
-                            .child(caret_overlay(
-                                entity_overlay,
-                                line.clone(),
-                                offset,
-                                theme.input_text,
-                                text.chars().count(),
-                                i + 1 == lines.len(),
-                            )),
-                    );
-                out.push(row);
-            }
-            out
-        })
-        .track_scroll(&self.editor_scroll)
-        .flex_1()
-        .min_h(px(0.0))
-        .cursor_text()
-        // Below the last line the pane is still the editor: a click parks the
-        // caret at the end of the LAST LINE - not the very end of the text,
-        // because a document ending in a newline puts that position on an
-        // empty row the user cannot see below the text they read. Clicking the
-        // black area is the imprecise way to say "go to the end of what is
-        // written", so that is where it must land. Rows stop propagation, so
-        // this fires only on the blank space under the text.
-        .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, cx| {
-            entity_fill.update(cx, |view, cx| {
-                let end = last_line_end(view.editor.text());
-                view.editor.click(end);
-                view.caret_display = end as f32;
-                view.dragging = true;
-                cx.notify();
+    /// The window's input editor: gpui-kit's `Editor` (wave 4). The kit owns
+    /// text, caret, selection, scrolling, the gutter and highlighting; the
+    /// theme bridge keeps its palette on Flint's. Created lazily - the view
+    /// constructor has no `Window`, and `EditorState::new` wants one.
+    fn input_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        if self.editor_kit.is_none() {
+            // One global language config: the bracket pairs and the two
+            // indent regexes the spike validated. `IndentationRules::default()`
+            // leaves both patterns unset - that is "no auto-indent at all".
+            set_language_config(
+                "json",
+                LanguageConfig::default()
+                    .brackets([BracketPair::new("{", "}"), BracketPair::new("[", "]")])
+                    .indentation_rules(IndentationRules::new(
+                        Regex::new(r"[:{\[]\s*$").unwrap(),
+                        Regex::new(r"^\s*[}\]]").unwrap(),
+                    )),
+                cx,
+            );
+            let state = cx.new(|cx| {
+                gpui_component::input::EditorState::new(window, cx)
+                    .default_value(self.editor.text().to_string())
+                    .placeholder(self.input_label.clone())
+                    .language("json")
             });
-        })
-        .on_mouse_move(move |_event, _window, cx| {
-            entity_drag_end.update(cx, |view, cx| {
-                if view.dragging {
-                    let end = last_line_end(view.editor.text());
-                    view.editor.drag(end);
-                    view.caret_display = end as f32;
+            self.editor_kit = Some(state.clone());
+            // The kit emits `InputEvent::Change` per edit; that feeds the
+            // same debounce/persist pipeline the hand-drawn key handler did.
+            cx.subscribe(&state, |this: &mut Self, _state, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.queue(cx);
                     cx.notify();
                 }
-            });
-        })
-        .on_mouse_up(gpui::MouseButton::Left, move |_event, _window, cx| {
-            entity_up.update(cx, |view, _| {
-                view.dragging = false;
-            });
-        });
-
-        // The ⌘F search box: a single row above the list while it has focus.
-        // Typing goes to the query (see `on_key`), ↑↓ walk matches, Enter/Escape
-        // close it and drop the caret back into the document.
-        let search_row = if self.search_focused {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(crate::gpui_window::INPUT_PADDING_X))
-                .py(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.hint_text))
-                        .child(SharedString::from("搜索")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .bg(color(theme.item_selected_bg))
-                        .rounded(px(6.0))
-                        .px(px(8.0))
-                        .text_size(px(13.0))
-                        .text_color(color(theme.item_text))
-                        .child(if self.search_query.is_empty() {
-                            SharedString::from("输入关键字，↑↓ 切换匹配")
-                        } else {
-                            SharedString::from(self.search_query.clone())
-                        }),
-                )
-        } else {
-            div()
-        };
-
-        // The pane is the editor, all of it: the caret blinks on its half-second
-        // tick, right-click paste works in the blank space too, and the list
-        // stretches the full height so it owns every scroll and click. The
-        // explicit `.flex()` matters: display defaults to block, and a block
-        // parent computes the list's height as 0 - an all-black pane.
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .cursor_text()
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|view: &mut Self, _e, _w, cx| {
-                    view.paste(cx);
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(crate::gpui_window::INPUT_PADDING_X))
-                    .text_size(px(11.0))
-                    .text_color(color(theme.hint_text))
-                    .child(SharedString::from(self.input_label.clone())),
-            )
-            .child(search_row)
-            .child(list)
+            })
+            .detach();
+        }
+        let state = self.editor_kit.as_ref().expect("editor state just created");
+        div().flex_col().size_full().overflow_hidden().child(
+            gpui_component::input::Editor::new(state)
+                .text_size(px(self.editor_font_size as f32))
+                .h_full(),
+        )
     }
-
     /// The right pane: a search box over a tree, with expand-all / collapse-all.
     fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
         // The ⌘F query filters the tree too; the tree's own box stays for
@@ -1357,14 +856,14 @@ impl PluginWindowView {
                         "展开全部",
                         theme,
                         cx,
-                        Box::new(|v: &mut PluginWindowView, _cx| v.expand_all()),
+                        Box::new(|v: &mut PluginWindowView, _window, _cx| v.expand_all()),
                         has_tree,
                     ))
                     .child(tool_button(
                         "折叠全部",
                         theme,
                         cx,
-                        Box::new(|v: &mut PluginWindowView, _cx| v.collapse_all()),
+                        Box::new(|v: &mut PluginWindowView, _window, _cx| v.collapse_all()),
                         has_tree,
                     ))
                     .when_some(self.copied_node.as_ref(), |el, just_copied| {
@@ -1456,24 +955,6 @@ fn sanitize(id: &str) -> String {
 /// drifts as soon as the line is not pure ASCII monospace - a CJK glyph in a
 /// JSON string is double-width, a digit is not - while the layout's glyph
 /// positions are exactly where the text is drawn.
-fn click_column(window: &mut gpui::Window, line: &str, x: f32, font_size: f32) -> usize {
-    let run = gpui::TextRun {
-        len: line.len(),
-        font: gpui::font("Menlo"),
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let layout = window
-        .text_system()
-        .layout_line(line, px(font_size), &[run], None);
-    let boundary = layout.closest_index_for_x(px(x));
-    // The layout speaks UTF-8 byte indices; the caret counts characters.
-    line.char_indices()
-        .take_while(|(i, _)| *i < boundary)
-        .count()
-}
 
 /// Is this keystroke a copy/paste modifier (⌘ on macOS, Ctrl elsewhere)?
 fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
@@ -1490,163 +971,7 @@ fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
 /// Word motion: Option+arrows on macOS, Ctrl+arrows on Windows. On Windows
 /// the plain Ctrl+arrow is the word shortcut, so it must not also be read as
 /// the line-end command modifier.
-fn is_word_modifier(keystroke: &gpui::Keystroke) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        keystroke.modifiers.alt && !keystroke.modifiers.platform
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        keystroke.modifiers.control && !keystroke.modifiers.platform
-    }
-}
 
-fn caret_line(input: &str, caret: usize) -> usize {
-    // caret is a character count; slicing by it would panic the moment the
-    // input holds a multibyte character (Chinese keys are valid JSON). Walk
-    // characters instead.
-    input.chars().take(caret).filter(|c| *c == '\n').count()
-}
-
-/// The caret offset of the end of the last line that shows text: the full
-/// length, minus one trailing newline if there is one.
-///
-/// "The end of the document" after a trailing newline sits on an empty row the
-/// user never sees; "the end of the last line" is where their reading stops,
-/// and where a click into the blank area below the text should land.
-fn last_line_end(text: &str) -> usize {
-    let end = text.chars().count();
-    if text.ends_with('\n') { end - 1 } else { end }
-}
-
-/// One editor row's height for a font size: room for the glyphs plus the
-/// leading, scaled with the setting (13px font rode in a 20px row).
-fn editor_row_height(font: u32) -> f32 {
-    font as f32 + 7.0
-}
-
-/// One line's runs, as (text, class) pairs. The classes are what the tests
-/// assert; `json_highlighted` turns them into colors.
-///
-/// What a run of a JSON line is, before it becomes a color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
-    Key,
-    String,
-    Number,
-    Punct,
-    Plain,
-}
-
-/// Split one line of JSON into colored runs. Pure, so the tokenizer is tested
-/// without a window.
-///
-/// A quoted run is scanned whole, escapes included, so a `\"` inside a string
-/// does not flip an "inside a string" state and paint the rest of the line as
-/// a string; that parity bug is what made an escaped-quote document
-/// unreadable.
-fn json_tokens(line: &str) -> Vec<(String, TokenKind)> {
-    let mut tokens: Vec<(String, TokenKind)> = Vec::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        // A quoted run: opening quote to its matching closer.
-        if c == '"' {
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                match chars[i] {
-                    '\\' => i += 2,
-                    '"' => {
-                        i += 1;
-                        break;
-                    }
-                    _ => i += 1,
-                }
-            }
-            let token: String = chars[start..i.min(chars.len())].iter().collect();
-            // A key is the quoted run directly followed by a colon.
-            let rest: String = chars[i.min(chars.len())..].iter().collect();
-            let kind = if rest.trim_start().starts_with(':') {
-                TokenKind::Key
-            } else {
-                TokenKind::String
-            };
-            tokens.push((token, kind));
-            continue;
-        }
-        // A number: digits, with the sign/point/exponent pieces JSON allows.
-        if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
-        {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_digit() || matches!(chars[i], '.' | '-' | '+' | 'e' | 'E'))
-            {
-                i += 1;
-            }
-            tokens.push((chars[start..i].iter().collect(), TokenKind::Number));
-            continue;
-        }
-        // Punctuation.
-        if matches!(c, ':' | ',' | '{' | '}' | '[' | ']') {
-            tokens.push((c.to_string(), TokenKind::Punct));
-            i += 1;
-            continue;
-        }
-        // Whitespace and bare words (`true`, `false`, `null`) as plain text,
-        // merged into one run so a row is a handful of segments, not a hundred.
-        // The run stops before a digit or a sign that starts a number.
-        let start = i;
-        while i < chars.len()
-            && !matches!(chars[i], '"' | ':' | ',' | '{' | '}' | '[' | ']')
-            && !chars[i].is_ascii_digit()
-            && !(chars[i] == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
-        {
-            i += 1;
-        }
-        tokens.push((chars[start..i].iter().collect(), TokenKind::Plain));
-    }
-    tokens
-}
-
-/// One editor line: JSON syntax highlighted, with the search query's
-/// occurrences wrapped in a highlight. The match segments reuse the tokenizer
-/// so a match inside a string still reads green, just on a tinted background.
-fn highlighted_line(line: &str, query: &str, theme: Theme) -> gpui::Div {
-    if query.is_empty() {
-        return json_highlighted(line, theme);
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let needle: Vec<char> = query.chars().collect();
-    let mut row = div().flex().items_center();
-    let mut from = 0usize;
-    let mut pos = find_subsequence(&chars[from..], &needle);
-    while let Some(p) = pos {
-        let abs = from + p;
-        if abs > from {
-            row = row.child(json_highlighted(
-                &chars[from..abs].iter().collect::<String>(),
-                theme,
-            ));
-        }
-        let matched: String = chars[abs..abs + needle.len()].iter().collect();
-        row = row.child(
-            div()
-                .bg(color(theme.accent_soft))
-                .child(json_highlighted(&matched, theme)),
-        );
-        from = abs + needle.len();
-        pos = find_subsequence(&chars[from..], &needle);
-    }
-    if from < chars.len() {
-        row = row.child(json_highlighted(
-            &chars[from..].iter().collect::<String>(),
-            theme,
-        ));
-    }
-    row
-}
 
 /// Every char offset of `query` in `text` (case-insensitive), for the
 /// search box's ↑↓ navigation and the editor's row filter.
@@ -1690,123 +1015,6 @@ fn find_subsequence(hay: &[char], needle: &[char]) -> Option<usize> {
         return Some(start);
     }
     None
-}
-
-/// One editor line: JSON syntax highlighted segment by segment.
-///
-/// Keys are the whole quoted run before a colon; string values, numbers and
-/// punctuation get their own colors. A per-line walk rather than a full parser
-/// - enough to read a document at a glance.
-fn json_highlighted(line: &str, theme: Theme) -> gpui::Div {
-    // Build the row: one colored div per segment, nothing else. The caret
-    // is painted over the row as an overlay (`caret_overlay`), never spliced
-    // into the text - an inline bar takes layout space and shoves every
-    // character after it sideways, which no real editor does.
-    let mut row = div().flex().items_center();
-    for (text, kind) in json_tokens(line) {
-        let seg_color = match kind {
-            TokenKind::Key => theme.json_key,
-            TokenKind::String => theme.json_string,
-            TokenKind::Number => theme.json_number,
-            TokenKind::Punct => theme.json_punct,
-            TokenKind::Plain => theme.item_text,
-        };
-        row = row.child(
-            div()
-                .text_color(color(seg_color))
-                .child(SharedString::from(text)),
-        );
-    }
-    row
-}
-
-/// The caret, as a zero-width canvas that paints a 1.5px bar OVER the row's
-/// text. Each row carries one for the slice of the document it owns
-/// (`offset..=offset + line length`); the canvas resolves the gliding
-/// `caret_display` column against the row's own line layout so the bar can
-/// land anywhere without the text ever moving. Blinking simply skips the
-/// paint - an overlay that is absent takes no space, so nothing shifts.
-fn caret_overlay(
-    entity: gpui::Entity<PluginWindowView>,
-    line: String,
-    offset: usize,
-    input_ink: u32,
-    // The document's character count: the caret can sit one past the last
-    // row's slice (a trailing newline puts it on an empty line the rows do
-    // not own), and the last row draws it at its own end then.
-    doc_len: usize,
-    // Whether this row is the document's last: only it may draw the
-    // end-of-document caret.
-    is_last: bool,
-) -> gpui::Canvas<Option<gpui::Bounds<gpui::Pixels>>> {
-    gpui::canvas(
-        move |bounds, window, cx: &mut gpui::App| {
-            // `Entity::update` on `&mut App` returns the closure's value
-            // directly (no Result): the window is alive while it paints.
-            // The font size rides along with the position so the layout the
-            // caret is placed against is the same one the text was drawn in.
-            let target: Option<(usize, f32, f32)> =
-                entity.update(cx, |view: &mut PluginWindowView, _| {
-                    // During select-all the caret stays drawn - it sits at
-                    // the selection's end, where the model parked it. A
-                    // caret that vanishes on ⌘A reads as the editor having
-                    // lost it.
-                    let display = view.caret_display.round() as usize;
-                    let line_len = line.chars().count();
-                    // The caret one past the last row's slice (the trailing
-                    // newline's empty line) belongs to the last row: it
-                    // draws at the row's end. Without this, Enter at the
-                    // end of the document leaves the caret invisible.
-                    let at_doc_end = is_last && display == doc_len;
-                    if !at_doc_end && (display < offset || display > offset + line_len) {
-                        return None;
-                    }
-                    // Blink off-beat: no quad at all. An overlay quad costs
-                    // no layout, so the off-beat leaves everything in place.
-                    if !view.caret_on {
-                        return None;
-                    }
-                    Some((
-                        if at_doc_end {
-                            line_len
-                        } else {
-                            display - offset
-                        },
-                        view.editor_origin_x,
-                        view.editor_font_size as f32,
-                    ))
-                });
-            target.map(|(col, origin_x, font_size)| {
-                // The layout speaks UTF-8 byte indices; the caret counts
-                // characters. Same mapping as `click_column`, inverted.
-                let byte = line.char_indices().nth(col).map_or(line.len(), |(i, _)| i);
-                let run = gpui::TextRun {
-                    len: line.len(),
-                    font: gpui::font("Menlo"),
-                    color: gpui::black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let layout =
-                    window
-                        .text_system()
-                        .layout_line(line.as_str(), px(font_size), &[run], None);
-                let x = origin_x + layout.x_for_index(byte) / px(1.0);
-                gpui::Bounds {
-                    origin: gpui::point(px(x), bounds.origin.y + px(1.0)),
-                    size: gpui::size(px(1.5), bounds.size.height - px(2.0)),
-                }
-            })
-        },
-        move |_, quad, window, _cx: &mut gpui::App| {
-            if let Some(bounds) = quad {
-                window.paint_quad(gpui::fill(bounds, color(input_ink)));
-            }
-        },
-    )
-    .w(px(0.0))
-    .h_full()
 }
 
 impl Drop for PluginWindowView {
@@ -2082,22 +1290,22 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                     "格式化",
                     theme,
                     cx,
-                    Box::new(|v: &mut PluginWindowView, cx| v.format(cx)),
+                    Box::new(|v: &mut PluginWindowView, window, cx| v.format(window, cx)),
                     !empty,
                 ))
                 .child(tool_button(
                     "压缩",
                     theme,
                     cx,
-                    Box::new(|v: &mut PluginWindowView, cx| v.minify(cx)),
+                    Box::new(|v: &mut PluginWindowView, window, cx| v.minify(window, cx)),
                     !empty,
                 ))
                 .child(tool_button(
                     "复制",
                     theme,
                     cx,
-                    Box::new(|v: &mut PluginWindowView, _cx| {
-                        let text = v.editor.text().to_string();
+                    Box::new(|v: &mut PluginWindowView, _window, cx| {
+                        let text = v.editor_text(cx);
                         if !text.is_empty() {
                             let _ = flint_platform::copy_to_clipboard(&text);
                             v.copied_node = Some("全部文本".to_string());
@@ -2118,8 +1326,8 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                         .child(SharedString::from("执行 ⌘↩"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(|view: &mut PluginWindowView, _e, _w, cx| {
-                                view.format(cx);
+                            cx.listener(|view: &mut PluginWindowView, _e, window, cx| {
+                                view.format(window, cx);
                                 cx.notify();
                             }),
                         ),
@@ -2173,7 +1381,8 @@ fn generic_text_body(content: &str, mono: bool, theme: Theme) -> gpui::Div {
 }
 
 /// One toolbar action, handed to a button as a boxed closure.
-type ToolAction = Box<dyn Fn(&mut PluginWindowView, &mut Context<PluginWindowView>)>;
+type ToolAction =
+    Box<dyn Fn(&mut PluginWindowView, &mut Window, &mut Context<PluginWindowView>)>;
 
 /// One small toolbar button.
 fn tool_button(
@@ -2207,8 +1416,8 @@ fn tool_button(
         .child(SharedString::from(label.to_string()))
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(move |view: &mut PluginWindowView, _e, _w, cx| {
-                action(view, cx);
+            cx.listener(move |view: &mut PluginWindowView, _e, window, cx| {
+                action(view, window, cx);
                 cx.notify();
             }),
         )
@@ -2517,111 +1726,6 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         }
     })
     .detach();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn kinds(line: &str) -> Vec<(String, TokenKind)> {
-        json_tokens(line)
-    }
-
-    #[test]
-    fn a_pair_splits_into_key_colon_and_string() {
-        let tokens = kinds(r#"  "a":"a""#);
-        let shape: Vec<(&str, TokenKind)> = tokens
-            .iter()
-            .map(|(text, kind)| (text.as_str(), *kind))
-            .collect();
-        assert_eq!(
-            shape,
-            vec![
-                ("  ", TokenKind::Plain),
-                ("\"a\"", TokenKind::Key),
-                (":", TokenKind::Punct),
-                ("\"a\"", TokenKind::String),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_escaped_quote_stays_inside_its_string() {
-        // THE parity bug: `\"` used to flip the in-string state and paint the
-        // rest of the line as a string. The whole quoted run is now one token.
-        let line = r#"  "p":"c:\\\"x\"","#;
-        let tokens = kinds(line);
-        let shape: Vec<(&str, TokenKind)> = tokens
-            .iter()
-            .map(|(text, kind)| (text.as_str(), *kind))
-            .collect();
-        assert_eq!(
-            shape,
-            vec![
-                ("  ", TokenKind::Plain),
-                (r#""p""#, TokenKind::Key),
-                (":", TokenKind::Punct),
-                (r#""c:\\\"x\"""#, TokenKind::String),
-                (",", TokenKind::Punct),
-            ]
-        );
-    }
-
-    #[test]
-    fn numbers_are_one_token_with_sign_point_and_exponent() {
-        let tokens = kinds(r#""n": -12.5e3"#);
-        assert_eq!(tokens.last().unwrap().0, "-12.5e3");
-        assert_eq!(tokens.last().unwrap().1, TokenKind::Number);
-    }
-
-    #[test]
-    fn bare_words_are_plain() {
-        let tokens = kinds("true");
-        assert_eq!(tokens, vec![("true".to_string(), TokenKind::Plain)]);
-    }
-
-    #[test]
-    fn an_unclosed_quote_is_a_string_and_does_not_panic() {
-        // Mid-typing: the user has opened a string and not closed it yet.
-        let tokens = kinds(r#""k": "abc"#);
-        assert_eq!(tokens.last().unwrap().1, TokenKind::String);
-    }
-
-    #[test]
-    fn chinese_keys_and_values_survive() {
-        let tokens = kinds(r#"  "键":"值""#);
-        let shape: Vec<(&str, TokenKind)> = tokens
-            .iter()
-            .map(|(text, kind)| (text.as_str(), *kind))
-            .collect();
-        assert_eq!(
-            shape,
-            vec![
-                ("  ", TokenKind::Plain),
-                ("\"键\"", TokenKind::Key),
-                (":", TokenKind::Punct),
-                ("\"值\"", TokenKind::String),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_last_line_end_skips_one_trailing_newline() {
-        // A click into the black area lands after the last visible character,
-        // not on the invisible empty row a trailing newline creates.
-        assert_eq!(last_line_end("a\nb\n"), 3);
-        assert_eq!(last_line_end("a\nb"), 3);
-        assert_eq!(last_line_end(""), 0);
-        assert_eq!(last_line_end("abc"), 3);
-    }
-
-    #[test]
-    fn row_height_scales_with_the_font() {
-        // The default 13px font rides a 20px row, the same as before the
-        // font became a setting.
-        assert_eq!(editor_row_height(13), 20.0);
-        assert!(editor_row_height(20) > editor_row_height(13));
-    }
 }
 
 #[cfg(test)]
