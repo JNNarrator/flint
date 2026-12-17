@@ -1,0 +1,246 @@
+//! Adapter: a plugin's `View::List` onto gpui-kit's `List`.
+//!
+//! The protocol (`flint_protocol::View`) stays the data contract between a
+//! plugin and the host; gpui-kit is only the renderer. The view snapshots its
+//! items into the delegate after every `View` the plugin sends, so the
+//! renderer and the data cannot drift; clicks and Enter come back through
+//! the delegate into the view's `send_action`.
+
+use gpui::{
+    App, Context, Entity, IntoElement, ParentElement, Styled, WeakEntity, Window, div, prelude::*,
+    px,
+};
+use gpui_component::list::{ListDelegate, ListItem, ListState};
+
+use crate::gpui_window::color;
+use crate::theme::Theme;
+use crate::ui_icons;
+
+/// One rendered row's data, snapshotted from the view.
+#[derive(Clone)]
+struct Row {
+    id: u64,
+    title: String,
+    subtitle: Option<String>,
+    /// The primary action id, for Enter/click confirmation.
+    primary: Option<String>,
+    /// Non-primary actions, rendered as chips on the row.
+    actions: Vec<flint_protocol::Action>,
+    /// A decoded blob thumbnail, when the entry is image data.
+    icon: Option<gpui::ImageSource>,
+    /// A symbol icon name, when the entry declared one.
+    symbol: Option<String>,
+}
+
+/// The delegate for one plugin window's list.
+///
+/// The view refreshes `rows` and `theme` after every plugin `View`; the
+/// delegate is otherwise immutable, which keeps the virtual list's row
+/// measurement stable.
+pub struct PluginListDelegate {
+    /// The view this list belongs to, for confirm/click callbacks.
+    view: WeakEntity<crate::plugin_window::PluginWindowView>,
+    /// The selected row, stored by `set_selected_index` (the kit calls it
+    /// before `confirm`). Read here rather than from the state entity:
+    /// reading the state from inside its own event handler re-borrows it
+    /// while the handler already holds a mutable borrow - a RefCell panic.
+    selected: Option<gpui_component::IndexPath>,
+    /// Snapshot of the rows to render. Refreshed by the view.
+    rows: Vec<Row>,
+    /// The host palette. Refreshed by the view.
+    theme: Theme,
+}
+
+impl PluginListDelegate {
+    /// Create the delegate and its state. The state is created here because
+    /// `ListState::new` needs a `&mut Window`, which only the view's render
+    /// path has.
+    pub fn new(
+        view: WeakEntity<crate::plugin_window::PluginWindowView>,
+        window: &mut Window,
+        cx: &mut Context<crate::plugin_window::PluginWindowView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    rows: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Refresh the snapshot from the view's current `View`. Called after
+    /// every plugin answer and once at startup.
+    pub fn refresh(&mut self, view: &crate::plugin_window::PluginWindowView) {
+        let Some(items) = view.list_items() else {
+            self.rows.clear();
+            return;
+        };
+        let theme = view.theme_snapshot();
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            rows.push(Row {
+                id: item.id,
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                primary: item.primary_action().map(|action| action.id.clone()),
+                actions: item
+                    .actions
+                    .iter()
+                    .filter(|action| !action.primary)
+                    .cloned()
+                    .collect(),
+                icon: match &item.icon {
+                    flint_protocol::Icon::Blob { key } => view.blob_icon(key).cloned(),
+                    _ => None,
+                },
+                symbol: match &item.icon {
+                    flint_protocol::Icon::Symbol { name } => Some(name.clone()),
+                    _ => None,
+                },
+            });
+        }
+        self.rows = rows;
+        self.theme = theme;
+    }
+
+    fn row(&self, ix: gpui_component::IndexPath) -> Option<&Row> {
+        self.rows.get(ix.row)
+    }
+}
+
+impl ListDelegate for PluginListDelegate {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.row(ix)?;
+        let theme = self.theme;
+        let mut item = ListItem::new(format!("plugin-list-row-{}", row.id))
+            .flex()
+            .min_w(px(0.0))
+            .px(px(14.0))
+            .py(px(8.0));
+
+        if let Some(icon) = row.icon.clone() {
+            item = item.child(
+                div().child(
+                    gpui::img(icon)
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(4.0))
+                        .flex_shrink_0(),
+                ),
+            );
+        } else if let Some(name) = &row.symbol
+            && let Some(icon) = ui_icons::icon(
+                name,
+                crate::brand::Artwork::for_appearance(theme.appearance),
+            )
+        {
+            item = item.child(div().child(gpui::img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0()));
+        }
+
+        let mut texts = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(color(theme.item_text))
+                    .child(row.title.clone()),
+            );
+        if let Some(subtitle) = &row.subtitle {
+            texts = texts.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.item_subtitle))
+                    .child(subtitle.clone()),
+            );
+        }
+        item = item.child(texts);
+
+        for action in &row.actions {
+            item = item.child(
+                div()
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.accent))
+                    .child(action.title.clone()),
+            );
+        }
+        Some(item)
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(color(self.theme.hint_text))
+            .child("没有内容".to_string())
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        // The kit calls this before `confirm`; storing here lets confirm
+        // read the selection without re-borrowing the state entity.
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let Some(row) = self.rows.get(ix.row) else {
+            return;
+        };
+        let Some(view) = self.view.upgrade() else {
+            return;
+        };
+        // Deferred: this runs inside the list's input handling, and
+        // re-entering the view's update (send_action notifies it) from
+        // there re-renders a window mid-event - GPUI panics on that.
+        // Silent send: the tick loop drains the plugin's answer and
+        // notifies on its own schedule.
+        let action = row.primary.clone();
+        let item = Some(row.id);
+        cx.defer(move |cx| {
+            view.update(cx, |view, _cx| view.send_action_silent(action, item));
+        });
+    }
+}

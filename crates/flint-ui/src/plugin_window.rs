@@ -18,10 +18,13 @@ use flint_protocol::{
     WindowEventKind,
 };
 use gpui::{
-    App, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement, Render,
-    ScrollHandle, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, div, img,
-    point, prelude::*, px, uniform_list,
+    App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
+    Render, ScrollHandle, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window,
+    div, img, point, prelude::*, px, uniform_list,
 };
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::list::{List, ListState};
+use gpui_component::{IconName, Sizable};
 
 use crate::gpui_window::color;
 use crate::theme::Theme;
@@ -136,8 +139,9 @@ pub struct PluginWindowView {
     /// blob key. Loaded once per key; a bad image caches `None` so it is not
     /// decoded again every frame.
     blob_icons: HashMap<String, Option<ImageSource>>,
-    /// Scroll position of the generic list view.
-    list_scroll: ScrollHandle,
+    /// The gpui-kit list state for a `View::List` window. Created once; the
+    /// delegate snapshots rows into it after every plugin answer.
+    list_state: Option<Entity<ListState<crate::list_adapter::PluginListDelegate>>>,
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
@@ -260,7 +264,7 @@ impl PluginWindowView {
             tx,
             rx,
             blob_icons: HashMap::new(),
-            list_scroll: ScrollHandle::new(),
+            list_state: None,
             close_requested: false,
             alive,
             standalone,
@@ -368,9 +372,43 @@ impl PluginWindowView {
         )
     }
 
+    /// The host palette for the list delegate. Detached windows draw solid:
+    /// they have no blur behind them to tint.
+    pub(crate) fn theme_snapshot(&self) -> Theme {
+        Theme::build(self.appearance, crate::theme::GlassMode::Solid)
+    }
+
+    /// The current list items, when this window is showing a `View::List`.
+    /// Shared with the list adapter so it does not reach into private state.
+    pub(crate) fn list_items(&self) -> Option<&[LauncherItem]> {
+        match self.view.as_ref()? {
+            View::List { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The decoded thumbnail for a blob key, if this window has it cached.
+    pub(crate) fn blob_icon(&self, key: &str) -> Option<&ImageSource> {
+        self.blob_icons.get(key).and_then(|icon| icon.as_ref())
+    }
+
     /// Send one list interaction (row click, filter chip, toolbar action) to
     /// the plugin and let its answer replace the view.
-    fn send_action(&mut self, action: Option<String>, item: Option<u64>, cx: &mut Context<Self>) {
+    pub(crate) fn send_action(
+        &mut self,
+        action: Option<String>,
+        item: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_action_silent(action, item);
+        cx.notify();
+    }
+
+    /// Send without notifying: the tick loop drains the plugin's answer
+    /// and notifies on its own schedule. Used from the list's confirm
+    /// callback, which runs inside event handling - notifying there
+    /// re-renders a window mid-event, which GPUI rejects.
+    pub(crate) fn send_action_silent(&mut self, action: Option<String>, item: Option<u64>) {
         let event = WindowEvent {
             window: self.window,
             kind: WindowEventKind::Action,
@@ -379,7 +417,6 @@ impl PluginWindowView {
             action,
         };
         let _ = self.tx.send(event);
-        cx.notify();
     }
 
     /// Load and decode any `Icon::Blob` thumbnails the current list uses.
@@ -627,13 +664,16 @@ impl PluginWindowView {
 
     /// The generic list view: filter chips, toolbar actions, and rows that
     /// send their primary action on click and render secondary actions as
-    /// buttons (e.g. 删除). Thumbnails come from `Icon::Blob`.
+    /// buttons (e.g. 删除). Thumbnails come from `Icon::Blob`. Rows are
+    /// rendered by gpui-kit's `List` through `list_adapter`; the chips bar is
+    /// host-drawn because the kit has no chip component.
     fn list_body(
-        &self,
-        items: &[LauncherItem],
+        &mut self,
+        _items: &[LauncherItem],
         filters: &[ListFilter],
         actions: &[Action],
         theme: Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut body = div().flex().flex_col().flex_1().min_h(px(0.0));
@@ -707,117 +747,23 @@ impl PluginWindowView {
                 .child(div().h(px(1.0)).bg(color(theme.separator)));
         }
 
-        if items.is_empty() {
-            return body.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(color(theme.hint_text))
-                    .child("没有内容".to_string()),
-            );
+        // gpui-kit List: rows, selection, keyboard navigation and virtual
+        // scrolling come from the component. The delegate snapshots rows
+        // from the view here, so a plugin answer (search, filter, action)
+        // reaches the renderer without a second copy of the data.
+        if self.list_state.is_none() {
+            let state = crate::list_adapter::PluginListDelegate::new(cx.weak_entity(), window, cx);
+            self.list_state = Some(state);
         }
-
-        let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
-        let mut list = div().flex().flex_col().py(px(4.0));
-        for item in items {
-            let item_id = item.id;
-            let primary = item.primary_action().map(|action| action.id.clone());
-            let mut row = div()
-                .id(("list-row", item_id))
-                .flex()
-                .items_center()
-                .gap_3()
-                .px(px(14.0))
-                .py(px(8.0))
-                .cursor_pointer()
-                .hover(move |style| style.bg(color(theme.item_selected_bg)))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |view: &mut Self, _event, _window, cx| {
-                        view.send_action(
-                            Some(primary.clone().unwrap_or_else(|| "open".to_string())),
-                            Some(item_id),
-                            cx,
-                        );
-                    }),
-                );
-            let icon = match &item.icon {
-                Icon::Blob { key } => self.blob_icons.get(key).cloned().flatten().map(|icon| {
-                    gpui::img(icon)
-                        .w(px(40.0))
-                        .h(px(40.0))
-                        .rounded(px(4.0))
-                        .flex_shrink_0()
-                        .into_any_element()
-                }),
-                Icon::Symbol { name } => crate::ui_icons::icon(name, artwork).map(|icon| {
-                    gpui::img(icon)
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .flex_shrink_0()
-                        .into_any_element()
-                }),
-                _ => None,
-            };
-            if let Some(icon) = icon {
-                row = row.child(icon);
-            }
-            let mut texts = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(color(theme.item_text))
-                        .child(item.title.clone()),
-                );
-            if let Some(subtitle) = &item.subtitle {
-                texts = texts.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.item_subtitle))
-                        .child(subtitle.clone()),
-                );
-            }
-            row = row.child(texts);
-            for action in item.actions.iter().filter(|action| !action.primary) {
-                let action_id = action.id.clone();
-                row = row.child(
-                    div()
-                        .id(format!("row-action-{}-{}", item_id, action.id))
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .text_size(px(11.0))
-                        .text_color(color(theme.accent))
-                        .hover(move |style| style.bg(color(theme.item_selected_bg)))
-                        .child(action.title.clone())
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut Self, _event, _window, cx| {
-                                view.send_action(Some(action_id.clone()), Some(item_id), cx);
-                            }),
-                        ),
-                );
-            }
-            list = list.child(row);
-        }
-        body.child(
-            div()
-                .id("plugin-list-scroll")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_scroll()
-                .track_scroll(&self.list_scroll)
-                .child(list),
-        )
+        let state = self.list_state.as_ref().expect("list state just created");
+        // Snapshot the rows synchronously, before the List element renders
+        // in this same frame. No `notify` here: notifying the list state
+        // from inside the view's render invalidates the window's render
+        // tree and re-enters this render - an infinite loop.
+        state.update(cx, |state, _cx| {
+            state.delegate_mut().refresh(self);
+        });
+        body.child(List::new(state))
     }
 
     /// The split body: editor on the left, tree on the right. The right pane
@@ -1920,6 +1866,7 @@ impl Render for PluginWindowView {
         // does not use. A translucent panel here just shows the desktop through
         // the text.
         let theme = Theme::build(self.appearance, crate::theme::GlassMode::Solid);
+        crate::theme_bridge::sync_if_changed(cx, &theme);
 
         // Our own title bar. The OS one would be the single piece of chrome we
         // cannot theme, and it would sit above a panel that is otherwise ours.
@@ -1963,42 +1910,22 @@ impl Render for PluginWindowView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
-                            .hover(|style| style.bg(color(theme.item_selected_bg)))
-                            .text_size(px(12.0))
-                            .text_color(color(theme.hint_text))
-                            .child(SharedString::from("–"))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_view: &mut Self, _event, window, _cx| {
-                                    window.minimize_window();
-                                }),
-                            ),
+                        // The id is per window: two plugin windows live in the
+                        // same process, and a shared element id would collide.
+                        Button::new(format!("plugin-window-{}", self.window))
+                            .ghost()
+                            .with_size(px(20.0))
+                            .icon(IconName::Minus)
+                            .accessibility_label("最小化")
+                            .on_click(|_event, window, _cx| window.minimize_window()),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
-                            .hover(|style| style.bg(color(theme.item_selected_bg)))
-                            .text_size(px(12.0))
-                            .text_color(color(theme.hint_text))
-                            .child(SharedString::from("✕"))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|_view: &mut Self, _event, window, _cx| {
-                                    window.remove_window();
-                                }),
-                            ),
+                        Button::new(format!("plugin-window-close-{}", self.window))
+                            .ghost()
+                            .with_size(px(20.0))
+                            .icon(IconName::Close)
+                            .accessibility_label("关闭")
+                            .on_click(|_event, window, _cx| window.remove_window()),
                     ),
             )
             // Dragging the bar moves the window, exactly like a native one.
@@ -2017,7 +1944,7 @@ impl Render for PluginWindowView {
                     items,
                     filters,
                     actions,
-                }) => self.list_body(items, filters, actions, theme, cx),
+                }) => self.list_body(items, filters, actions, theme, window, cx),
                 Some(View::Notice { level, message }) => {
                     generic_notice_body(*level, message, theme)
                 }
@@ -2571,6 +2498,10 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         Ok(handle) => {
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
+                // The activation churn wakes AppKit's touch bar finder again
+                // (macOS 27 bug): an accessory launcher has no touch bar, so
+                // say so once more, right at the churn moment.
+                crate::mac_window::disable_touch_bar();
                 cx.activate(true);
             });
         }

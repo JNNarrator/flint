@@ -1160,6 +1160,9 @@ impl Render for LauncherView {
     /// for the settings page type-checks.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.state.theme();
+        // Keep gpui-kit's global theme in step with Flint's palette. Cheap
+        // when nothing changed (one compare), so it is fine to ask per frame.
+        crate::theme_bridge::sync_if_changed(cx, &theme);
         // Leaving the settings page drops its shortcut sub-page: returning
         // later starts at the settings rows, not wherever the list was left.
         if self.hotkey_panel.is_some()
@@ -4780,7 +4783,13 @@ pub fn run(
     };
 
     let platform = gpui_platform::current_platform(false);
-    Application::with_platform(platform).run(move |cx: &mut App| {
+    Application::with_platform(platform)
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx: &mut App| {
+        // The kit's globals (theme, input, ...) must exist before any kit
+        // component renders. Flint's palette is pushed over the kit theme
+        // later, on the first render, through `theme_bridge`.
+        gpui_component::init(cx);
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
 
         // The menu bar icon. Created on the main thread, before the window, so a
