@@ -1,0 +1,13 @@
+[package]
+name = "editor-spike"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+gpui-base = "1.0.0"
+regex = "1"
+gpui-component = { version = "1.0.0", features = ["test-support", "tree-sitter"] }
+gpui_platform = { version = "0.3.0", features = ["test-support"] }
+
+[workspace]

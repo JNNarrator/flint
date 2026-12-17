@@ -1,6 +1,6 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-17（main @ 30de572）
+> 最后更新：2026-12-17（spike 结论已出）
 >
 > 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
@@ -20,7 +20,7 @@
 | 2a | `View::List` → kit `List` + ListDelegate | ✅ 已提交 `30de572` |
 | 2b | 设置页表单组件 | ⏸ 评估后不做（kit Form/Field 是数据录入组件，与「点击整行切换」的开关行语义不匹配；搜索框是标志性自绘体验不换） |
 | 3 | 插件管理列表 / modal | ⏸ 评估后缓做（嵌在 LauncherView 里、选中滚动是手写纯函数，回调要穿回启动器复杂状态，风险高收益低） |
-| 4 | 编辑器（方案 A） | 🔬 spike 进行中 |
+| 4 | 编辑器（方案 A） | ✅ spike 完成：五项资产全部等价，唯一缺口是行首 closer 反缩进（见下，倾向 adapter 拦键） |
 
 ## 波次 1+2 落地内容（`30de572`）
 
@@ -29,17 +29,39 @@
 - `crates/flint-ui/src/list_adapter.rs`（新）：`PluginListDelegate` 快照 rows/theme，渲染走 kit `List`（虚拟滚动、选中、键盘导航、Enter 确认白得）；chips bar 保留自绘（kit 无 chip 组件）。**坑**：① render 里 `notify` 会递归 panic（改静默快照，tick 循环自己 notify）；② kit `on_action_confirm` 先调 `set_selected_index` 再调 `confirm`，confirm 里读 state 实体会重入 RefCell 借用 panic——选中索引存 delegate 字段；③ confirm 里 `update` view 要 `cx.defer` + 静默 send。
 - 插件窗 async open awaiter 也是 TouchBar churn 点（`activate_window` + `cx.activate`），补 `disable_touch_bar()`。
 
-## 波次 4 spike（编辑器等价性）
+## 波次 4 spike（编辑器等价性）——已出结论
 
-spike 在 `/tmp/editor-spike`（独立 scratch crate，不污染 Flint 依赖图），逐项验证 kit 编辑器能否重现 Flint 的 5 项行为资产：
+spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；跑法
+`RUSTUP_TOOLCHAIN=1.100.0 cargo test`，默认工具链 1.98 编不过 gpui-macros
+的 `trim_prefix`）。10 项断言对照 `flint-core::EditorModel` 的真实契约：
 
-1. 自动缩进（继承 / `{` `[` 后加一级 / `{}` 中间回车拆分 / 冒号后加一级）
-2. 配对删除（backspace 删 `{}` `[]` `()` `""` `''`）
-3. undo 分组（连续 typing 合并一步，8MB 字节预算）
-4. 目标列（↑↓ 保持列）
-5. JSON 高亮（tree-sitter，`tree-sitter` feature 默认不开）
+| 行为 | 结果 | 备注 |
+|---|---|---|
+| 自动缩进：继承 + opener/冒号加一级 | ✅ | 需显式配 `IndentationRules` 正则；`default()` 两个 pattern 都是 `None`（等于没配） |
+| Enter 在配对中间拆三行 | ✅ | 依赖自动配对开启（kit 默认开） |
+| 配对删除（空对 backspace） | ✅ | 与 Flint 一致，仅限光标紧贴 pair |
+| `{ }` + backspace 只删空格 | ✅ | 早期"连删空格和 `}`"是假象——当时按键根本没进编辑器 |
+| twin closer 跨过不重复 | ✅ | |
+| undo 分组（连续 typing 一步） | ✅ | 注意 gpui 按键语法是 `cmd-z`，`cmd+z` 会被当字面文本 |
+| 目标列（↑↓ 保持列） | ✅ | |
+| JSON 高亮（tree-sitter） | ✅ | spike 验证到"画出来不崩"；更深的语法上下文断言被 kit 私有 API 挡住 |
+| **行首输入 closer 自动反缩进** | ❌ | **唯一缺口**：`{\n  ⎮` + `}` → Flint 得 `{\n}`，kit 得 `{\n  }`。kit 的 decrease pattern 只作用于 Enter，不作用于打字 |
 
-**结论待出**：若 5 项都有等价实现 → 方案 A 是纯渲染替换；若有缺口（regex 表达不了上下文规则）→ 方案 A 是行为迁移工程，需单独立项。
+**判定**：五项核心行为资产全部有等价实现 → 方案 A（`EditorState` 接管文本、
+`EditorModel` 降级为高亮提供者）成立，属**纯渲染替换 + 一条例外**。反缩进
+缺口两个选项：(a) 接受差异（typed `}` 停在缩进列，与 Flint/Zed 手感不同）；
+(b) 在 adapter 层拦一个键（`}` 输入前检查行首缩进并调用 kit 的手动
+`outdent`），工程量一天以内。倾向 (b)。
+
+### spike 过程中的三个环境坑
+
+1. **编辑器元素必须在树上**：kit 的按键经由获得焦点的 `Editor` 元素分发，
+   只建 `EditorState` 不渲染 `Editor` 元素，所有按键静默丢失（无日志）——
+   第一轮 spike 因此全部假阴性/假阳性。
+2. **gpui 测试闭包签名**：`Entity::update` 两参数（`|s, cx|`），window 从
+   外层 `VisualTestContext::update(|window, cx|)` 捕获；三参数闭包编译不过。
+3. **trait 方法要显式导入**：gpui 0.3.0 的 `size_full` 在 `Styled`、
+   `child` 在 `ParentElement`，不用 `as _` 导入就 E0599。
 
 ## 已知坑（迁移相关）
 
