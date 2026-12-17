@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::item::{Icon, LauncherItem};
+use crate::item::{Action, Icon, ItemId, LauncherItem};
 
 /// How long a window's state lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -52,13 +52,32 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// One selectable filter chip above a list view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+}
+
 /// What a plugin asks the host to draw.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum View {
     /// A read-only block of text. `mono` asks for a monospaced face.
     Text { content: String, mono: bool },
     /// Rows, rendered by the launcher's existing list renderer.
-    List { items: Vec<LauncherItem> },
+    List {
+        items: Vec<LauncherItem>,
+        /// Optional facet filters shown as chips above the rows.
+        #[serde(default)]
+        filters: Vec<ListFilter>,
+        /// Optional toolbar actions shown above the rows.
+        #[serde(default)]
+        actions: Vec<Action>,
+    },
     /// One line of status.
     Notice { level: NoticeLevel, message: String },
     /// A collapsible tree. Used by tools that answer with structure - a JSON
@@ -128,7 +147,7 @@ impl View {
     pub fn summary(&self) -> String {
         match self {
             View::Text { content, .. } => content.chars().take(60).collect(),
-            View::List { items } => format!("{} 项", items.len()),
+            View::List { items, .. } => format!("{} 项", items.len()),
             View::Notice { message, .. } => message.clone(),
             View::Tree { root } => format!("{} 节点", root.size()),
         }
@@ -170,6 +189,8 @@ pub enum WindowEventKind {
     Input,
     /// Enter was pressed inside the window.
     Submit,
+    /// A list row, filter chip, or toolbar action was activated.
+    Action,
     /// The window is being closed.
     Close,
 }
@@ -184,6 +205,12 @@ pub struct WindowEvent {
     /// position across a process boundary, and one dropped event desynchronises
     /// them permanently. A few kilobytes is a cheap price for never being wrong.
     pub text: String,
+    /// For `Action`: the list row that was activated, when the action is per-item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemId>,
+    /// For `Action`: the action or chip id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,7 +257,15 @@ mod tests {
     #[test]
     fn every_view_summarises() {
         assert_eq!(View::text("hello").summary(), "hello");
-        assert_eq!(View::List { items: Vec::new() }.summary(), "0 项");
+        assert_eq!(
+            View::List {
+                items: Vec::new(),
+                filters: Vec::new(),
+                actions: Vec::new(),
+            }
+            .summary(),
+            "0 项"
+        );
     }
 
     #[test]

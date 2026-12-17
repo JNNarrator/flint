@@ -34,6 +34,11 @@ use crate::gate::CapabilityGate;
 /// Called when a permanent permission should be written down.
 pub type PersistAlways = Arc<dyn Fn(&str, Capability) + Send + Sync>;
 
+/// A UI-installed service backing a capability that needs the window system or
+/// the global-shortcut manager (`ui.pin`, `hotkey`). The plugin identity is
+/// supplied by the host, never read from plugin-controlled arguments.
+pub type HostService = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
 /// Everything a dispatch needs, bundled so the signature stays readable.
 pub struct Dispatcher {
     pub gate: Arc<Mutex<CapabilityGate>>,
@@ -49,6 +54,12 @@ pub struct Dispatcher {
     /// Called when the user says "always allow", so the answer survives a
     /// restart. `None` keeps it in memory only.
     pub persist_always: Option<PersistAlways>,
+    /// Host-wide clipboard watcher for `clipboard.watch`.
+    pub clipboard_watch: Option<Arc<crate::clipwatch::Monitor>>,
+    /// UI service for `ui.pin` (window placement / always-on-top).
+    pub pin_service: Option<HostService>,
+    /// UI service for `hotkey` (per-plugin global shortcuts).
+    pub hotkey_service: Option<HostService>,
 }
 
 impl Dispatcher {
@@ -204,6 +215,65 @@ impl Dispatcher {
                 }
                 Ok(())
             }
+            Capability::ClipboardWrite => {
+                let has_text = args.get("text").and_then(Value::as_str).is_some();
+                let has_image = args.get("image_png").and_then(Value::as_str).is_some();
+                if !has_text && !has_image {
+                    return Err(
+                        "clipboard.write needs a \"text\" or \"image_png\" string".to_string()
+                    );
+                }
+                Ok(())
+            }
+            Capability::ClipboardWatch => match args.get("op").and_then(Value::as_str) {
+                Some("start" | "stop") => Ok(()),
+                _ => Err("clipboard.watch needs an \"op\" of \"start\" or \"stop\"".to_string()),
+            },
+            Capability::StorageBlob => {
+                let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+                match op {
+                    "put" => {
+                        if args.get("key").and_then(Value::as_str).is_none()
+                            || args.get("data").and_then(Value::as_str).is_none()
+                        {
+                            return Err(
+                                "storage.blob put needs \"key\" and \"data\" strings".to_string()
+                            );
+                        }
+                        Ok(())
+                    }
+                    "get" | "delete" => {
+                        if args.get("key").and_then(Value::as_str).is_none() {
+                            return Err(format!("storage.blob {op} needs a \"key\" string"));
+                        }
+                        Ok(())
+                    }
+                    "list" => Ok(()),
+                    other => Err(format!("unknown storage.blob operation {other:?}")),
+                }
+            }
+            Capability::UiPin => {
+                if args.get("window").and_then(Value::as_u64).is_none() {
+                    return Err("ui.pin needs a \"window\" number".to_string());
+                }
+                match args.get("op").and_then(Value::as_str) {
+                    Some("pin" | "unpin" | "state") => Ok(()),
+                    _ => Err("ui.pin needs an \"op\" of pin, unpin or state".to_string()),
+                }
+            }
+            Capability::Hotkey => {
+                let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+                match op {
+                    "register" => {
+                        if args.get("action").and_then(Value::as_str).is_none() {
+                            return Err("hotkey register needs an \"action\" string".to_string());
+                        }
+                        Ok(())
+                    }
+                    "unregister" | "list" => Ok(()),
+                    other => Err(format!("unknown hotkey operation {other:?}")),
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -323,14 +393,64 @@ impl Dispatcher {
             Capability::ProcessKill => self.kill_process(args),
             Capability::ShellExec => self.run(args),
             Capability::FsRead => self.read_file(args),
-            Capability::ClipboardRead => flint_platform::clipboard_text()
-                .map(|text| serde_json::json!({ "text": text }))
-                .map_err(|error| format!("could not read the clipboard: {error}")),
+            Capability::ClipboardRead => {
+                let content = flint_platform::clipboard_read()
+                    .map_err(|error| format!("could not read the clipboard: {error}"))?;
+                let count = flint_platform::clipboard_change_count().unwrap_or(0);
+                let source = flint_platform::frontmost_app();
+                crate::clipwatch::clipboard_payload(count, &content, source.as_ref(), None)
+            }
             Capability::ClipboardWrite => {
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                flint_platform::copy_to_clipboard(text)
-                    .map(|()| serde_json::json!({ "written": text.chars().count() }))
-                    .map_err(|error| format!("could not write the clipboard: {error}"))
+                use base64::Engine as _;
+                if let Some(image) = args.get("image_png").and_then(Value::as_str) {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(image)
+                        .map_err(|error| format!("image_png is not valid base64: {error}"))?;
+                    if bytes.len() > crate::clipwatch::MAX_IMAGE_BYTES {
+                        return Err(format!(
+                            "clipboard image is {} bytes; the limit is {}",
+                            bytes.len(),
+                            crate::clipwatch::MAX_IMAGE_BYTES
+                        ));
+                    }
+                    flint_platform::clipboard_write_image(&bytes)
+                        .map_err(|error| format!("could not write the clipboard: {error}"))?;
+                    Ok(serde_json::json!({ "written": bytes.len() }))
+                } else {
+                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    flint_platform::copy_to_clipboard(text)
+                        .map(|()| serde_json::json!({ "written": text.chars().count() }))
+                        .map_err(|error| format!("could not write the clipboard: {error}"))
+                }
+            }
+            Capability::ClipboardWatch => {
+                let Some(monitor) = &self.clipboard_watch else {
+                    return Err("clipboard watching is not available in this host".to_string());
+                };
+                match args.get("op").and_then(Value::as_str).unwrap_or("") {
+                    "start" => {
+                        monitor.start(plugin);
+                        Ok(serde_json::json!({ "watching": true }))
+                    }
+                    "stop" => {
+                        monitor.stop(plugin);
+                        Ok(serde_json::json!({ "watching": false }))
+                    }
+                    other => Err(format!("unknown clipboard.watch operation {other:?}")),
+                }
+            }
+            Capability::StorageBlob => self.blob(plugin, args),
+            Capability::UiPin => {
+                let Some(service) = &self.pin_service else {
+                    return Err("window pinning is not available in this host".to_string());
+                };
+                service(plugin, args)
+            }
+            Capability::Hotkey => {
+                let Some(service) = &self.hotkey_service else {
+                    return Err("plugin hotkeys are not available in this host".to_string());
+                };
+                service(plugin, args)
             }
             _ => Err(format!(
                 "capability not implemented yet: {} (risk {:?})",
@@ -506,6 +626,45 @@ impl Dispatcher {
     }
 
     /// `storage.kv`: get, set, delete, list.
+    fn blob(&self, plugin: &str, args: &Value) -> Result<Value, String> {
+        use base64::Engine as _;
+        let Some(data_dir) = &self.data_dir else {
+            return Err("blob storage is not available in this host".to_string());
+        };
+        let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+        let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+        match op {
+            "put" => {
+                let encoded = args.get("data").and_then(Value::as_str).unwrap_or("");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .map_err(|error| format!("data is not valid base64: {error}"))?;
+                crate::blob::put(data_dir, plugin, key, &bytes)?;
+                Ok(serde_json::json!({ "ok": true, "bytes": bytes.len() }))
+            }
+            "get" => match crate::blob::get(data_dir, plugin, key)? {
+                Some(bytes) => Ok(serde_json::json!({
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "bytes": bytes.len(),
+                })),
+                None => Ok(serde_json::json!({ "data": null })),
+            },
+            "delete" => Ok(serde_json::json!({
+                "deleted": crate::blob::delete(data_dir, plugin, key)?
+            })),
+            "list" => {
+                let files = crate::blob::list(data_dir, plugin)?;
+                Ok(serde_json::json!({
+                    "files": files
+                        .iter()
+                        .map(|(key, bytes)| serde_json::json!({ "key": key, "bytes": bytes }))
+                        .collect::<Vec<_>>()
+                }))
+            }
+            other => Err(format!("unknown storage.blob operation {other:?}")),
+        }
+    }
+
     fn storage(&self, plugin: &str, args: &Value) -> Result<Value, String> {
         let Some(data_dir) = &self.data_dir else {
             return Err("storage is not available in this host".to_string());
@@ -658,6 +817,9 @@ mod tests {
             confirmer: None,
             executor: None,
             persist_always: None,
+            clipboard_watch: None,
+            pin_service: None,
+            hotkey_service: None,
         }
     }
 
@@ -1290,7 +1452,11 @@ mod tests {
         let d = dispatcher(&[Capability::ClipboardWrite], None);
         d.gate.lock().unwrap().set_safe_mode(true);
         let error = d
-            .dispatch("dev.demo", "clipboard.write", &Value::Null)
+            .dispatch(
+                "dev.demo",
+                "clipboard.write",
+                &serde_json::json!({ "text": "x" }),
+            )
             .unwrap_err();
         assert!(error.contains("safe mode"));
     }

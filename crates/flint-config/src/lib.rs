@@ -61,6 +61,11 @@ pub struct Config {
     /// Font size for the tree pane in detached plugin windows.
     #[serde(default = "default_tree_font_size")]
     pub tree_font_size: u32,
+    /// Per-plugin global shortcuts, keyed `<plugin id>.<action>`.
+    ///
+    /// Value is a chord string; `"none"` / empty disables that action.
+    #[serde(default)]
+    pub plugin_keys: std::collections::BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -118,6 +123,7 @@ impl Default for Config {
             check_updates: true,
             editor_font_size: 13,
             tree_font_size: 12,
+            plugin_keys: std::collections::BTreeMap::new(),
         }
     }
 }

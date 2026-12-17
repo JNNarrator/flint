@@ -13,6 +13,8 @@ pub enum Icon {
     File { path: String },
     /// A named glyph from the host's icon set.
     Symbol { name: String },
+    /// A thumbnail or icon stored in the plugin's own blob storage.
+    Blob { key: String },
     #[default]
     None,
 }

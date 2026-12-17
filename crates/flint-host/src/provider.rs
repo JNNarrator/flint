@@ -4,6 +4,14 @@ use flint_protocol::{
     Detail, ItemId, LauncherItem, Query, WindowEvent, WindowRequest, WindowResponse,
 };
 
+/// What a plugin asked the host to do after one of its hotkeys fired.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HotkeyOutcome {
+    None,
+    Open(WindowRequest),
+    Close,
+}
+
 /// A source of launcher items.
 ///
 /// Built-in providers implement this directly; sidecar plugins implement it
@@ -61,6 +69,14 @@ pub trait Provider: Send + Sync {
 
     /// The window is going away. Plugins holding per-window state clean up here.
     fn close_window(&self, _window: u64) {}
+
+    /// A clipboard change pushed by the host after `clipboard.watch`.
+    fn clipboard_event(&self, _event: &serde_json::Value) {}
+
+    /// One of this provider's registered global shortcuts was pressed.
+    fn hotkey_event(&self, _action: &str) -> HotkeyOutcome {
+        HotkeyOutcome::None
+    }
 
     /// Install the handler for requests coming *from* this provider.
     ///

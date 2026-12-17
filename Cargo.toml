@@ -43,6 +43,7 @@ memchr = "2"
 clap = { version = "4", features = ["derive"] }
 global-hotkey = "0.8"
 toml = "0.8"
+base64 = "0.23"
 
 # Faster indexing in debug builds; the walker is the hot path.
 [profile.dev.package."*"]

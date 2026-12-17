@@ -6,6 +6,8 @@
 //! gate says yes.
 
 pub mod audit;
+pub mod blob;
+pub mod clipwatch;
 pub mod confirm;
 pub mod dispatch;
 pub mod engine;

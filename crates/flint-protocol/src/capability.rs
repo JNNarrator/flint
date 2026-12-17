@@ -45,8 +45,12 @@ pub enum Capability {
     ClipboardRead,
     #[serde(rename = "clipboard.write")]
     ClipboardWrite,
+    #[serde(rename = "clipboard.watch")]
+    ClipboardWatch,
     #[serde(rename = "storage.kv")]
     StorageKv,
+    #[serde(rename = "storage.blob")]
+    StorageBlob,
     #[serde(rename = "ui.detail")]
     UiDetail,
     #[serde(rename = "ui.form")]
@@ -54,10 +58,14 @@ pub enum Capability {
     /// Open a window of the plugin's own, with its own input area.
     #[serde(rename = "ui.window")]
     UiWindow,
+    #[serde(rename = "ui.pin")]
+    UiPin,
     #[serde(rename = "net.http")]
     NetHttp,
     #[serde(rename = "notify")]
     Notify,
+    #[serde(rename = "hotkey")]
+    Hotkey,
 }
 
 impl Capability {
@@ -87,12 +95,20 @@ impl Capability {
             Capability::ShellElevate => "以管理员身份运行命令，破坏力没有上限。",
             Capability::ClipboardRead => "读取剪贴板内容，包括你复制的密码和验证码。",
             Capability::ClipboardWrite => "改写剪贴板内容。",
+            Capability::ClipboardWatch => {
+                "持续读取你之后复制的每一项内容（包括密码、验证码和图片），并记录复制时所在的应用。"
+            }
             Capability::StorageKv => "在插件自己的目录里保存少量数据，其他插件读不到。",
+            Capability::StorageBlob => {
+                "在插件自己的目录里保存较大的文件（有容量上限），其他插件读不到。"
+            }
             Capability::UiDetail => "在结果右侧显示一个详情面板。",
             Capability::UiForm => "在面板里显示一个可以填写的表单。",
             Capability::UiWindow => "打开属于它自己的窗口，里面可以放任何内容。",
+            Capability::UiPin => "把插件自己的窗口钉在屏幕最前面，并放到你指定的位置。",
             Capability::NetHttp => "连接互联网，把你输入的内容发送到外部服务器。",
             Capability::Notify => "在你的屏幕上弹出系统通知，内容由插件决定。",
+            Capability::Hotkey => "注册一个全局快捷键，按下时通知插件。",
         }
     }
 
@@ -127,12 +143,16 @@ pub const ALL: &[Capability] = &[
     Capability::ShellElevate,
     Capability::ClipboardRead,
     Capability::ClipboardWrite,
+    Capability::ClipboardWatch,
     Capability::StorageKv,
+    Capability::StorageBlob,
     Capability::UiDetail,
     Capability::UiForm,
     Capability::UiWindow,
+    Capability::UiPin,
     Capability::NetHttp,
     Capability::Notify,
+    Capability::Hotkey,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -163,12 +183,16 @@ impl Capability {
             Capability::ShellElevate => "shell.elevate",
             Capability::ClipboardRead => "clipboard.read",
             Capability::ClipboardWrite => "clipboard.write",
+            Capability::ClipboardWatch => "clipboard.watch",
             Capability::StorageKv => "storage.kv",
+            Capability::StorageBlob => "storage.blob",
             Capability::UiDetail => "ui.detail",
             Capability::UiForm => "ui.form",
             Capability::UiWindow => "ui.window",
+            Capability::UiPin => "ui.pin",
             Capability::NetHttp => "net.http",
             Capability::Notify => "notify",
+            Capability::Hotkey => "hotkey",
         }
     }
 
@@ -176,11 +200,11 @@ impl Capability {
         use Capability::*;
         match self {
             FsRead | FsList | FsScan | FsHash | AppList | AppLaunch | ProcessList
-            | ClipboardRead | StorageKv | UiDetail | UiForm | UiWindow | Notify => Risk::Low,
+            | ClipboardRead | StorageKv | StorageBlob | UiDetail | UiForm | UiWindow | UiPin
+            | Notify | Hotkey => Risk::Low,
 
-            ProcessKill | ProcessSetPriority | ClipboardWrite | FsQuarantine | NetHttp => {
-                Risk::Medium
-            }
+            ProcessKill | ProcessSetPriority | ClipboardWrite | ClipboardWatch | FsQuarantine
+            | NetHttp => Risk::Medium,
 
             // Uninstalling moves an application out of the system, which is the
             // same kind of act as trashing a file - so the same risk, and the
@@ -295,7 +319,7 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), ALL.len(), "ALL must not contain duplicates");
-        assert_eq!(seen.len(), 22);
+        assert_eq!(seen.len(), 26);
     }
 
     #[test]

@@ -402,17 +402,41 @@ pub fn reveal_path(path: &std::path::Path) -> std::io::Result<()> {
     open_path(parent)
 }
 
+/// A clipboard image, normalised to PNG plus its dimensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What is on the system clipboard right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub image: Option<ClipboardImage>,
+}
+
+/// The application that was in front when a clipboard change was seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmostApp {
+    pub name: String,
+    pub bundle: Option<String>,
+}
+
 /// Write text to the system clipboard.
 #[cfg(target_os = "macos")]
 pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("/usr/bin/pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(text.as_bytes())?;
+    use objc2_app_kit::NSPasteboardTypeString;
+    use objc2_foundation::NSString;
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    let string = NSString::from_str(text);
+    if pasteboard.setString_forType(&string, unsafe { NSPasteboardTypeString }) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the pasteboard refused the text"))
     }
-    child.wait().map(|_| ())
 }
 
 #[cfg(target_os = "windows")]
@@ -439,11 +463,227 @@ pub fn copy_to_clipboard(_text: &str) -> std::io::Result<()> {
     ))
 }
 
+/// Write a PNG image to the clipboard.
+#[cfg(target_os = "macos")]
+pub fn clipboard_write_image(png: &[u8]) -> std::io::Result<()> {
+    use objc2_app_kit::NSPasteboardTypePNG;
+    use objc2_foundation::NSData;
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    let data = NSData::with_bytes(png);
+    if pasteboard.setData_forType(Some(&data), unsafe { NSPasteboardTypePNG }) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the pasteboard refused the image"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn clipboard_write_image(png: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
+    let script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b64 = [Console]::In.ReadToEnd(); $bytes = [Convert]::FromBase64String($b64); $ms = New-Object System.IO.MemoryStream(,$bytes); $img = [System.Drawing.Image]::FromStream($ms); [System.Windows.Forms.Clipboard]::SetImage($img)";
+    let mut child = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .stdin(std::process::Stdio::piped())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .spawn()?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin.write_all(encoded.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "PowerShell could not write the clipboard image",
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn clipboard_write_image(_png: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "clipboard not wired yet",
+    ))
+}
+
+/// The current clipboard as text and/or image.
+#[cfg(target_os = "macos")]
+pub fn clipboard_read() -> std::io::Result<ClipboardContent> {
+    use objc2_app_kit::{NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    let png_type = unsafe { NSPasteboardTypePNG };
+    let tiff_type = unsafe { NSPasteboardTypeTIFF };
+    // Image first: a browser copying an image often also leaves a URL or alt
+    // text behind; the image is what the user copied.
+    for kind in [png_type, tiff_type] {
+        if let Some(data) = pasteboard.dataForType(kind)
+            && let Some(image) = clipboard_image_from_data(&data)
+        {
+            return Ok(ClipboardContent {
+                text: None,
+                image: Some(image),
+            });
+        }
+    }
+    if let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) {
+        return Ok(ClipboardContent {
+            text: Some(text.to_string()),
+            image: None,
+        });
+    }
+    Ok(ClipboardContent::default())
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_image_from_data(data: &objc2_foundation::NSData) -> Option<ClipboardImage> {
+    let bytes = data.to_vec();
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let width = decoded.width();
+    let height = decoded.height();
+    // Already PNG: keep the original bytes, no re-encode drift.
+    let png = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        bytes
+    } else {
+        let mut out = Vec::new();
+        decoded
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+        out
+    };
+    Some(ClipboardImage { png, width, height })
+}
+
+#[cfg(target_os = "windows")]
+pub fn clipboard_read() -> std::io::Result<ClipboardContent> {
+    use std::os::windows::process::CommandExt;
+    let script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $b64 = [Convert]::ToBase64String($ms.ToArray()); Write-Output ('IMG:' + $img.Width + 'x' + $img.Height + ':' + $b64) } else { $t = [System.Windows.Forms.Clipboard]::GetText(); if ($t -ne $null) { Write-Output ('TXT:' + $t) } }";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = text.strip_prefix("IMG:") {
+        let mut parts = rest.splitn(3, ':');
+        let dims = parts.next().unwrap_or_default();
+        let data = parts.next().unwrap_or_default();
+        let (_w, _h) = dims.split_once('x').unwrap_or((dims, "0"));
+        let width = _w.parse().unwrap_or(0);
+        let height = _h.parse().unwrap_or(0);
+        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+            .map_err(|error| std::io::Error::other(format!("bad clipboard image: {error}")))?;
+        return Ok(ClipboardContent {
+            text: None,
+            image: Some(ClipboardImage { png, width, height }),
+        });
+    }
+    if let Some(rest) = text.strip_prefix("TXT:") {
+        return Ok(ClipboardContent {
+            text: Some(rest.to_string()),
+            image: None,
+        });
+    }
+    Ok(ClipboardContent::default())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn clipboard_read() -> std::io::Result<ClipboardContent> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "clipboard not wired yet",
+    ))
+}
+
+/// A number that changes whenever the clipboard contents change.
+#[cfg(target_os = "macos")]
+pub fn clipboard_change_count() -> std::io::Result<i64> {
+    Ok(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as i64)
+}
+
+#[cfg(target_os = "windows")]
+pub fn clipboard_change_count() -> std::io::Result<i64> {
+    Ok(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as i64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn clipboard_change_count() -> std::io::Result<i64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "clipboard not wired yet",
+    ))
+}
+
+/// The application the user is looking at right now.
+#[cfg(target_os = "macos")]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let name = app.localizedName()?.to_string();
+    let bundle = app.bundleIdentifier().map(|id| id.to_string());
+    Some(FrontmostApp { name, bundle })
+}
+
+#[cfg(target_os = "windows")]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let mut title = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        let window_title = if title_len > 0 {
+            String::from_utf16_lossy(&title[..title_len as usize])
+        } else {
+            String::new()
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut name = String::new();
+        if !handle.is_null() {
+            let mut buffer = [0u16; 260];
+            let mut size = buffer.len() as u32;
+            if QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) != 0 {
+                let full = String::from_utf16_lossy(&buffer[..size as usize]);
+                name = std::path::Path::new(&full)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or(full);
+            }
+            CloseHandle(handle);
+        }
+        if name.is_empty() && window_title.is_empty() {
+            return None;
+        }
+        Some(FrontmostApp {
+            name: if name.is_empty() { window_title } else { name },
+            bundle: None,
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn frontmost_app() -> Option<FrontmostApp> {
+    None
+}
+
 /// Read the system clipboard as text.
 #[cfg(target_os = "macos")]
 pub fn clipboard_text() -> std::io::Result<String> {
-    let output = std::process::Command::new("/usr/bin/pbpaste").output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(clipboard_read()?.text.unwrap_or_default())
 }
 
 #[cfg(target_os = "windows")]

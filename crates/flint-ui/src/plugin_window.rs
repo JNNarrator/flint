@@ -8,12 +8,15 @@
 //! Both modes render the same `View` from the same plugin, which is the point:
 //! where a window lives is a user preference, not a plugin concern.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use flint_host::Engine;
-use flint_protocol::{NoticeLevel, TreeNode, View, WindowEvent, WindowEventKind};
+use flint_protocol::{
+    Action, Icon, LauncherItem, ListFilter, NoticeLevel, TreeNode, View, WindowEvent,
+    WindowEventKind,
+};
 use gpui::{
     App, Context, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement, Render,
     ScrollHandle, ScrollStrategy, SharedString, Styled, UniformListScrollHandle, Window, div, img,
@@ -127,8 +130,14 @@ pub struct PluginWindowView {
     focus_handle: FocusHandle,
     caret_on: bool,
     pending: Option<(Instant, String)>,
-    tx: std::sync::mpsc::Sender<String>,
+    tx: std::sync::mpsc::Sender<WindowEvent>,
     rx: std::sync::mpsc::Receiver<View>,
+    /// Decoded thumbnails for `Icon::Blob` entries of this plugin, keyed by
+    /// blob key. Loaded once per key; a bad image caches `None` so it is not
+    /// decoded again every frame.
+    blob_icons: HashMap<String, Option<ImageSource>>,
+    /// Scroll position of the generic list view.
+    list_scroll: ScrollHandle,
     /// Set when the window should close: the controller below owns the window
     /// handle, the key handler only owns the intent.
     close_requested: bool,
@@ -172,7 +181,7 @@ impl PluginWindowView {
         // window over: the plugin still works, its title bar is just plainer.
         let icon_png = icon.as_deref().and_then(crate::icons::png_bytes_from_path);
         let icon = icon_png.as_deref().and_then(crate::icons::image_from_png);
-        let (tx, request_rx) = std::sync::mpsc::channel::<String>();
+        let (tx, request_rx) = std::sync::mpsc::channel::<WindowEvent>();
         let (result_tx, rx) = std::sync::mpsc::channel::<View>();
 
         // Same shape as the attached mode's worker: the plugin call must never
@@ -183,12 +192,7 @@ impl PluginWindowView {
             std::thread::Builder::new()
                 .name("flint-plugin-window-detached".to_string())
                 .spawn(move || {
-                    while let Ok(text) = request_rx.recv() {
-                        let event = WindowEvent {
-                            window,
-                            kind: WindowEventKind::Input,
-                            text,
-                        };
+                    while let Ok(event) = request_rx.recv() {
                         if let Some(response) = engine.window_event(&source, window, &event)
                             && result_tx.send(response.view).is_err()
                         {
@@ -255,6 +259,8 @@ impl PluginWindowView {
                 .then(|| (std::time::Instant::now(), loaded_snapshot)),
             tx,
             rx,
+            blob_icons: HashMap::new(),
+            list_scroll: ScrollHandle::new(),
             close_requested: false,
             alive,
             standalone,
@@ -302,7 +308,13 @@ impl PluginWindowView {
                             && at.elapsed() >= DEBOUNCE
                             && let Some((_, text)) = view.pending.take()
                         {
-                            let _ = view.tx.send(text);
+                            let _ = view.tx.send(WindowEvent {
+                                window: view.window,
+                                kind: WindowEventKind::Input,
+                                text,
+                                item: None,
+                                action: None,
+                            });
                         }
                         while let Ok(next) = view.rx.try_recv() {
                             view.view = Some(next);
@@ -347,6 +359,52 @@ impl PluginWindowView {
         let _ = std::fs::write(&path, self.editor.text());
     }
 
+    /// True when the plugin is driving a plain list/text window rather than
+    /// the JSON split editor.
+    fn is_generic_view(&self) -> bool {
+        matches!(
+            self.view,
+            Some(View::List { .. }) | Some(View::Text { .. }) | Some(View::Notice { .. })
+        )
+    }
+
+    /// Send one list interaction (row click, filter chip, toolbar action) to
+    /// the plugin and let its answer replace the view.
+    fn send_action(&mut self, action: Option<String>, item: Option<u64>, cx: &mut Context<Self>) {
+        let event = WindowEvent {
+            window: self.window,
+            kind: WindowEventKind::Action,
+            text: self.editor.text().to_string(),
+            item,
+            action,
+        };
+        let _ = self.tx.send(event);
+        cx.notify();
+    }
+
+    /// Load and decode any `Icon::Blob` thumbnails the current list uses.
+    fn ensure_blob_icons(&mut self) {
+        let Some(View::List { items, .. }) = &self.view else {
+            return;
+        };
+        let data_dir = flint_platform::data_dir();
+        let mut missing = Vec::new();
+        for item in items {
+            if let Icon::Blob { key } = &item.icon
+                && !self.blob_icons.contains_key(key)
+            {
+                missing.push(key.clone());
+            }
+        }
+        for key in missing {
+            let decoded = flint_host::blob::get(&data_dir, &self.source, &key)
+                .ok()
+                .flatten()
+                .and_then(|bytes| crate::icons::image_from_png(&bytes));
+            self.blob_icons.insert(key, decoded);
+        }
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let command = is_modifier(&event.keystroke);
@@ -377,6 +435,50 @@ impl PluginWindowView {
                     }
                 }
             }
+            return;
+        }
+
+        // List/text windows use the window's input as a single-line filter
+        // box: no JSON grammar, no find-in-document panel.
+        if self.is_generic_view() {
+            if key == "escape" {
+                self.close_requested = true;
+                window.remove_window();
+                return;
+            }
+            match key {
+                "enter" | "tab" => {}
+                "backspace" => {
+                    self.editor.backspace();
+                    self.queue();
+                }
+                "v" if command => self.paste(cx),
+                "a" if command => self.editor.select_all(),
+                "left" | "arrowleft" => self.editor.move_left(false),
+                "right" | "arrowright" => self.editor.move_right(false),
+                "home" => self.editor.move_line_start(false),
+                "end" => self.editor.move_line_end(false),
+                _ => {
+                    let typed: String = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if !typed.is_empty() {
+                        let chars: Vec<char> = typed.chars().collect();
+                        if let [ch] = chars[..] {
+                            self.editor.type_char(ch);
+                        } else {
+                            self.editor.insert_raw(&typed);
+                        }
+                        self.queue();
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
 
@@ -523,6 +625,201 @@ impl PluginWindowView {
         cx.notify();
     }
 
+    /// The generic list view: filter chips, toolbar actions, and rows that
+    /// send their primary action on click and render secondary actions as
+    /// buttons (e.g. 删除). Thumbnails come from `Icon::Blob`.
+    fn list_body(
+        &self,
+        items: &[LauncherItem],
+        filters: &[ListFilter],
+        actions: &[Action],
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut body = div().flex().flex_col().flex_1().min_h(px(0.0));
+        if !filters.is_empty() || !actions.is_empty() {
+            let mut bar = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .px(px(14.0))
+                .py(px(8.0));
+            for filter in filters {
+                let id = filter.id.clone();
+                let label = match filter.count {
+                    Some(count) => format!("{} {}", filter.label, count),
+                    None => filter.label.clone(),
+                };
+                let selected = filter.selected;
+                bar = bar.child(
+                    div()
+                        .id(format!("filter-{}", filter.id))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .bg(color(if selected {
+                            theme.accent
+                        } else {
+                            theme.item_selected_bg
+                        }))
+                        .text_color(color(if selected {
+                            theme.panel
+                        } else {
+                            theme.item_text
+                        }))
+                        .hover(move |style| style.bg(color(theme.accent)))
+                        .child(label)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut Self, _event, _window, cx| {
+                                view.send_action(Some(id.clone()), None, cx);
+                            }),
+                        ),
+                );
+            }
+            for action in actions {
+                let id = action.id.clone();
+                bar = bar.child(
+                    div()
+                        .id(format!("toolbar-{}", action.id))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .bg(color(theme.item_selected_bg))
+                        .text_color(color(theme.item_text))
+                        .hover(move |style| style.bg(color(theme.accent)))
+                        .child(action.title.clone())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut Self, _event, _window, cx| {
+                                view.send_action(Some(id.clone()), None, cx);
+                            }),
+                        ),
+                );
+            }
+            body = body
+                .child(bar)
+                .child(div().h(px(1.0)).bg(color(theme.separator)));
+        }
+
+        if items.is_empty() {
+            return body.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(color(theme.hint_text))
+                    .child("没有内容".to_string()),
+            );
+        }
+
+        let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
+        let mut list = div().flex().flex_col().py(px(4.0));
+        for item in items {
+            let item_id = item.id;
+            let primary = item.primary_action().map(|action| action.id.clone());
+            let mut row = div()
+                .id(("list-row", item_id))
+                .flex()
+                .items_center()
+                .gap_3()
+                .px(px(14.0))
+                .py(px(8.0))
+                .cursor_pointer()
+                .hover(move |style| style.bg(color(theme.item_selected_bg)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |view: &mut Self, _event, _window, cx| {
+                        view.send_action(
+                            Some(primary.clone().unwrap_or_else(|| "open".to_string())),
+                            Some(item_id),
+                            cx,
+                        );
+                    }),
+                );
+            let icon = match &item.icon {
+                Icon::Blob { key } => self.blob_icons.get(key).cloned().flatten().map(|icon| {
+                    gpui::img(icon)
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(4.0))
+                        .flex_shrink_0()
+                        .into_any_element()
+                }),
+                Icon::Symbol { name } => crate::ui_icons::icon(name, artwork).map(|icon| {
+                    gpui::img(icon)
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .into_any_element()
+                }),
+                _ => None,
+            };
+            if let Some(icon) = icon {
+                row = row.child(icon);
+            }
+            let mut texts = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(color(theme.item_text))
+                        .child(item.title.clone()),
+                );
+            if let Some(subtitle) = &item.subtitle {
+                texts = texts.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_subtitle))
+                        .child(subtitle.clone()),
+                );
+            }
+            row = row.child(texts);
+            for action in item.actions.iter().filter(|action| !action.primary) {
+                let action_id = action.id.clone();
+                row = row.child(
+                    div()
+                        .id(format!("row-action-{}-{}", item_id, action.id))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.accent))
+                        .hover(move |style| style.bg(color(theme.item_selected_bg)))
+                        .child(action.title.clone())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |view: &mut Self, _event, _window, cx| {
+                                view.send_action(Some(action_id.clone()), Some(item_id), cx);
+                            }),
+                        ),
+                );
+            }
+            list = list.child(row);
+        }
+        body.child(
+            div()
+                .id("plugin-list-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_scroll()
+                .track_scroll(&self.list_scroll)
+                .child(list),
+        )
+    }
+
     /// The split body: editor on the left, tree on the right. The right pane
     /// shows a notice until the JSON is valid, but the two are always side by
     /// side - hiding the editor until then is where typed text gets lost.
@@ -605,7 +902,13 @@ impl PluginWindowView {
         self.editor.set_text(text);
         self.caret_display = text.chars().count() as f32;
         self.follow_caret();
-        let _ = self.tx.send(text.to_string());
+        let _ = self.tx.send(WindowEvent {
+            window: self.window,
+            kind: WindowEventKind::Input,
+            text: text.to_string(),
+            item: None,
+            action: None,
+        });
         let path = std::path::Path::new("/tmp/flint-plugin-input")
             .join(format!("{}.txt", sanitize(&self.source)));
         let _ = std::fs::write(&path, text);
@@ -1562,6 +1865,7 @@ fn caret_overlay(
 
 impl Drop for PluginWindowView {
     fn drop(&mut self) {
+        crate::plugin_windows::unregister(self.window);
         self.alive
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // The window is going away: let the plugin release its per-window state.
@@ -1705,6 +2009,59 @@ impl Render for PluginWindowView {
                 }),
             );
 
+        if self.is_generic_view() {
+            self.ensure_blob_icons();
+            let view = self.view.clone();
+            let body = match &view {
+                Some(View::List {
+                    items,
+                    filters,
+                    actions,
+                }) => self.list_body(items, filters, actions, theme, cx),
+                Some(View::Notice { level, message }) => {
+                    generic_notice_body(*level, message, theme)
+                }
+                Some(View::Text { content, mono }) => generic_text_body(content, *mono, theme),
+                _ => div().flex_1(),
+            };
+            let input_row = if matches!(view, Some(View::List { .. })) {
+                crate::gpui_window::page_input_row(
+                    if self.input_label.is_empty() {
+                        "搜索"
+                    } else {
+                        &self.input_label
+                    },
+                    self.editor.text(),
+                    self.caret_on,
+                    theme,
+                )
+                .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            return div()
+                .id("plugin-window")
+                .track_focus(&self.focus_handle)
+                .on_key_down(
+                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
+                        view.on_key(event, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .size_full()
+                .rounded(px(12.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(color(theme.panel_border))
+                .bg(color(theme.panel))
+                .child(title_bar)
+                .child(input_row)
+                .child(div().h(px(1.0)).bg(color(theme.separator)))
+                .child(body)
+                .into_any_element();
+        }
+
         div()
             .id("plugin-window")
             .track_focus(&self.focus_handle)
@@ -1747,6 +2104,7 @@ impl Render for PluginWindowView {
                 }
                 self.editor_pane(theme, window, cx)
             })
+            .into_any_element()
     }
 }
 
@@ -1840,6 +2198,51 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                         ),
                 ),
         )
+}
+
+/// A generic plugin notice view.
+fn generic_notice_body(level: NoticeLevel, message: &str, theme: Theme) -> gpui::Div {
+    let glyph = match level {
+        NoticeLevel::Info => "info",
+        NoticeLevel::Success => "check",
+        NoticeLevel::Warning => "warning",
+        NoticeLevel::Error => "error",
+    };
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px(px(20.0))
+        .when_some(
+            crate::ui_icons::icon(
+                glyph,
+                crate::brand::Artwork::for_appearance(theme.appearance),
+            ),
+            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(color(theme.item_text))
+                .child(message.to_string()),
+        )
+}
+
+/// A generic plugin text view.
+fn generic_text_body(content: &str, mono: bool, theme: Theme) -> gpui::Div {
+    let mut block = div()
+        .flex_1()
+        .px(px(20.0))
+        .py(px(14.0))
+        .text_size(px(13.0))
+        .text_color(color(theme.item_text))
+        .child(content.to_string());
+    if mono {
+        block = block.font_family("Menlo".to_string());
+    }
+    block
 }
 
 /// One toolbar action, handed to a button as a boxed closure.
@@ -2139,7 +2542,13 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
                 crate::mac_window::acquire_standalone_entry(window);
                 crate::mac_window::set_app_icon(spec.icon.as_deref());
             }
+            let source = spec_for_view.source.clone();
+            let window_id = spec_for_view.window;
+            let title = spec_for_view.title.clone();
+            let alive = spec_for_view.alive.clone();
+            let native = crate::mac_window::native_handle(window);
             let view = cx.new(|cx| PluginWindowView::new(engine, spec_for_view, cx));
+            crate::plugin_windows::register(&source, window_id, &title, native, alive);
             // A window you have to click into before typing is a window that
             // feels broken. Focus the input the moment it appears.
             let handle = view.read(cx).focus_handle.clone();

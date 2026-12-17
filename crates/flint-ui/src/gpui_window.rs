@@ -55,6 +55,8 @@ const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 /// Most rows the plugin manager shows at once. The rest scrolls: the registry
 /// can grow without the panel growing off the screen.
 const MAX_PLUGIN_VISIBLE_ROWS: usize = 9;
+/// Most plugin-shortcut rows the settings sub-page shows at once.
+const MAX_HOTKEY_VISIBLE_ROWS: usize = 9;
 /// How long a registry refresh is considered fresh. Opening the plugin page
 /// triggers a fetch, but flipping between pages should not hammer GitHub.
 const REGISTRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -66,8 +68,8 @@ const UPDATE_PROMPT_LINE_HEIGHT: f32 = 20.0;
 const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Autostart, appearance, glass, plugin window mode, font sizes.
-const SETTINGS_ROWS: usize = 6;
+/// Autostart, appearance, glass, plugin window mode, font sizes, plugin keys.
+const SETTINGS_ROWS: usize = 7;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone, Copy)]
@@ -217,6 +219,13 @@ pub struct LauncherView {
     /// They are not pages: their content is not rendered here, and the strip
     /// only needs enough to list and focus them.
     detached: Vec<DetachedWindow>,
+    /// Registered plugin shortcuts and the `hotkey` capability hook. Shared
+    /// with the watcher thread so a shortcut works while the launcher is
+    /// hidden, and with the settings page so overrides apply immediately.
+    plugin_hotkeys: Arc<crate::plugin_hotkeys::PluginHotkeys>,
+    /// The plugin-shortcut list, when the settings page is showing it
+    /// instead of the settings rows. `None` is the normal settings page.
+    hotkey_panel: Option<HotkeyPanel>,
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
@@ -276,6 +285,19 @@ struct UpdatePrompt {
     current: flint_host::update::Version,
     latest: flint_host::update::Version,
     release: flint_host::update::Release,
+}
+
+/// The plugin-shortcut list opened from a settings row.
+///
+/// The settings page swaps its own rows for this list in place: the selection
+/// is a row index, and `capturing` means the next chord keystroke is spent
+/// binding the selected action instead of navigating.
+struct HotkeyPanel {
+    selected: usize,
+    scroll: usize,
+    capturing: bool,
+    /// Capture prompt, conflict, or confirmation line under the list.
+    message: Option<String>,
 }
 
 /// The result of a background install or update.
@@ -357,6 +379,17 @@ impl LauncherView {
             });
         }
 
+        // UI-owned host services must be installed before discovery: a plugin
+        // may register its shortcut or watch the clipboard from its startup
+        // thread, and an unwired handler refuses everything.
+        let engine = host.engine();
+        let plugin_hotkeys = Arc::new(crate::plugin_hotkeys::PluginHotkeys::new(
+            engine.clone(),
+            flint_platform::config_path(),
+        ));
+        host.set_pin_service(crate::plugin_windows::pin_service());
+        host.set_hotkey_service(plugin_hotkeys.service());
+
         host.registry().register(Arc::new(FilesPlugin::new(index)));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
@@ -364,7 +397,6 @@ impl LauncherView {
             .register(Arc::new(crate::plugins_provider::PluginsProvider));
         host.discover();
         host.start_watcher();
-        let engine = host.engine();
         tracing::info!(
             target: "flint",
             plugins = host.plugins().len(),
@@ -418,6 +450,8 @@ impl LauncherView {
             focus_prompt: false,
             prompts,
             detached: Vec::new(),
+            plugin_hotkeys,
+            hotkey_panel: None,
             pending_page_event: None,
         };
 
@@ -910,6 +944,31 @@ impl LauncherView {
         INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
     }
 
+    /// Height of the plugin-shortcut list inside settings: input, strip, the
+    /// visible rows, an optional message line, footer.
+    fn hotkey_panel_height(&self) -> f32 {
+        let rows = self
+            .plugin_hotkeys
+            .records()
+            .len()
+            .clamp(1, MAX_HOTKEY_VISIBLE_ROWS);
+        let strip = if self.state.strip_pages().is_empty() {
+            0.0
+        } else {
+            PAGE_STRIP_HEIGHT + 1.0
+        };
+        let message = if self
+            .hotkey_panel
+            .as_ref()
+            .is_some_and(|panel| panel.message.is_some())
+        {
+            NOTICE_HEIGHT
+        } else {
+            0.0
+        };
+        INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + message + FOOTER_HEIGHT
+    }
+
     /// The panel grows and shrinks with the result count instead of leaving a
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
@@ -932,6 +991,9 @@ impl LauncherView {
         }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
+            if self.hotkey_panel.is_some() {
+                return self.hotkey_panel_height();
+            }
             return self.settings_height(SETTINGS_ROWS);
         }
         if self.state.active_body() == &crate::page::PageBody::Plugins {
@@ -1021,6 +1083,12 @@ impl gpui::EntityInputHandler for LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A chord capture owns the keyboard: characters must not fall through
+        // into the input behind the settings page while the user is pressing
+        // the shortcut they want to bind.
+        if self.capturing_hotkey() {
+            return;
+        }
         // A committed string, possibly replacing a composition. Appending is
         // right for both cases because the composition was never in the input.
         self.state.commit_text(text);
@@ -1047,6 +1115,9 @@ impl gpui::EntityInputHandler for LauncherView {
         cx: &mut Context<Self>,
     ) {
         // Composition in progress: shown, not committed.
+        if self.capturing_hotkey() {
+            return;
+        }
         self.state.marked = new_text.to_string();
         self.sync_window_size(window);
         cx.notify();
@@ -1090,6 +1161,13 @@ impl Render for LauncherView {
     /// for the settings page type-checks.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.state.theme();
+        // Leaving the settings page drops its shortcut sub-page: returning
+        // later starts at the settings rows, not wherever the list was left.
+        if self.hotkey_panel.is_some()
+            && self.state.active_body() != &crate::page::PageBody::Settings
+        {
+            self.hotkey_panel = None;
+        }
         self.sync_window_size(window);
 
         // Tell the platform where our text field is. Text arrives through this
@@ -1177,7 +1255,11 @@ impl Render for LauncherView {
                     }))
                     .child(
                         if self.state.active_body() == &crate::page::PageBody::Settings {
-                            "设置".to_string()
+                            if self.hotkey_panel.is_some() {
+                                "插件快捷键".to_string()
+                            } else {
+                                "设置".to_string()
+                            }
                         } else if empty
                             && self.state.active_body() == &crate::page::PageBody::Plugins
                         {
@@ -1447,7 +1529,7 @@ impl Render for LauncherView {
                 ))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
-                .child(footer(theme, &self.keymap, true, false, true))
+                .child(footer(theme, &self.keymap, true, false, true, false))
                 .into_any_element();
         }
 
@@ -1729,7 +1811,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true, false, false))
+                .child(footer(theme, &self.keymap, true, false, false, false))
                 .into_any_element();
         }
 
@@ -1737,6 +1819,95 @@ impl Render for LauncherView {
         // the results would need its own focus rules, and there is nothing
         // behind it worth reading.
         if self.state.active_body() == &crate::page::PageBody::Settings {
+            // The shortcut list is a sub-page of settings: same chrome, the
+            // rows swapped for the registered actions. It shares the settings
+            // page's one-way transitions so leaving settings drops it (see the
+            // guard at the top of render).
+            if let Some(panel) = &self.hotkey_panel {
+                let records = self.plugin_hotkeys.records();
+                let selected = panel.selected.min(records.len().saturating_sub(1));
+                let (start, end) = hotkey_window(records.len(), selected, panel.scroll);
+                let message = panel.message.clone();
+
+                let mut body = div().flex().flex_col().py(px(6.0));
+                if records.is_empty() {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(ROW_HEIGHT))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.hint_text))
+                            .child("还没有插件注册快捷键".to_string()),
+                    );
+                } else {
+                    for (offset, record) in records[start..end].iter().enumerate() {
+                        let index = start + offset;
+                        let plugin_name = self
+                            .engine
+                            .registry()
+                            .get(&record.plugin)
+                            .map(|provider| provider.display_name().to_string())
+                            .unwrap_or_else(|| record.plugin.clone());
+                        body = body.child(
+                            hotkey_row(record, &plugin_name, index == selected, theme)
+                                .id(("hotkey", index))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(
+                                        move |view: &mut LauncherView, _event, window, cx| {
+                                            if let Some(panel) = view.hotkey_panel.as_mut() {
+                                                panel.selected = index;
+                                            }
+                                            view.sync_window_size(window);
+                                            cx.notify();
+                                        },
+                                    ),
+                                ),
+                        );
+                    }
+                }
+
+                return div()
+                    .id("settings-hotkeys")
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(
+                        |view: &mut Self, event: &KeyDownEvent, window, cx| {
+                            view.on_key(&event.keystroke, window, cx);
+                        },
+                    ))
+                    .flex()
+                    .flex_col()
+                    .w(px(PANEL_WIDTH))
+                    .h(px(self.hotkey_panel_height()))
+                    .bg(color(theme.panel))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(color(theme.panel_border))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .child(input)
+                    .child(div().h(px(1.0)).bg(color(theme.separator)))
+                    .child(page_strip(
+                        &self.strip_entries(),
+                        self.state.active_strip_slot(),
+                        theme,
+                        cx,
+                    ))
+                    .child(div().h(px(1.0)).bg(color(theme.separator)))
+                    .child(body)
+                    .child({
+                        let mut column = div().flex().flex_col();
+                        if let Some(message) = &message {
+                            column = column.child(notice_row(message, theme));
+                        }
+                        column
+                    })
+                    .child(footer(theme, &self.keymap, false, false, false, true))
+                    .into_any_element();
+            }
             let rows = self.settings_rows();
             let selected = self.state.settings_selection();
 
@@ -1799,6 +1970,7 @@ impl Render for LauncherView {
                     self.state.active_body() == &crate::page::PageBody::Settings,
                     false,
                     false,
+                    false,
                 ))
                 .into_any_element();
         }
@@ -1850,7 +2022,7 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true, false, false))
+                .child(footer(theme, &self.keymap, true, false, false, false))
                 .into_any_element();
         }
 
@@ -1941,6 +2113,7 @@ impl Render for LauncherView {
                 self.state
                     .selected_item()
                     .is_some_and(|item| item.path.is_some()),
+                false,
                 false,
             ))
             .into_any_element()
@@ -2852,7 +3025,7 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                         .child(message.clone().to_string()),
                 );
         }
-        Some(flint_protocol::View::List { items }) => {
+        Some(flint_protocol::View::List { items, .. }) => {
             for item in items.iter().take(6) {
                 pane = pane.child(
                     div()
@@ -2974,6 +3147,159 @@ fn settings_row(
                 }))
                 .child(value.to_string().to_string()),
         )
+}
+
+/// One plugin-shortcut row: the action on the left, its effective chord and
+/// where that chord came from on the right.
+fn hotkey_row(
+    record: &crate::plugin_hotkeys::HotkeyRecord,
+    plugin_name: &str,
+    selected: bool,
+    theme: Theme,
+) -> gpui::Div {
+    let title = if record.title.is_empty() {
+        record.action.clone()
+    } else {
+        record.title.clone()
+    };
+    let (value, value_color) = if let Some(error) = &record.error {
+        (error.clone(), theme.accent)
+    } else {
+        match record
+            .key
+            .as_deref()
+            .and_then(|raw| raw.parse::<flint_config::Chord>().ok())
+            .map(|chord| chord.display())
+        {
+            Some(chord) => (
+                format!("{} · {}", chord, record.source.label()),
+                if selected {
+                    theme.accent
+                } else {
+                    theme.item_subtitle
+                },
+            ),
+            None => ("未启用".to_string(), theme.item_subtitle),
+        }
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(ROW_HEIGHT))
+        .px(px(INPUT_PADDING_X))
+        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+        .when(!selected, |el| {
+            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(color(if selected {
+                            theme.item_selected_text
+                        } else {
+                            theme.item_text
+                        }))
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(theme.hint_text))
+                        .text_ellipsis()
+                        .child(format!("{plugin_name} · {}", record.action)),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(320.0))
+                .overflow_hidden()
+                .text_size(px(12.0))
+                .text_color(color(value_color))
+                .text_ellipsis()
+                .child(value),
+        )
+}
+
+/// GPUI also delivers key-down events for modifier keys themselves; while a
+/// chord is being captured those are not the chord's key half.
+fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        "shift"
+            | "control"
+            | "ctrl"
+            | "alt"
+            | "platform"
+            | "cmd"
+            | "meta"
+            | "super"
+            | "fn"
+            | "function"
+    )
+}
+
+/// Turn a captured keystroke into a chord the hotkey layer can register.
+///
+/// A global shortcut without Command / Control / Option would swallow an
+/// ordinary typing key system-wide, so those are refused with a prompt rather
+/// than saved. Whether the key itself is registrable is left to
+/// `apply_override`, which runs the same translation the registration uses.
+fn chord_from_keystroke(keystroke: &Keystroke) -> Result<flint_config::Chord, String> {
+    chord_from_parts(
+        &keystroke.key,
+        flint_config::Modifiers {
+            cmd: keystroke.modifiers.platform,
+            ctrl: keystroke.modifiers.control,
+            alt: keystroke.modifiers.alt,
+            shift: keystroke.modifiers.shift,
+        },
+    )
+}
+
+/// The framework-free half of chord capture, so the rules can be tested
+/// without constructing a GPUI keystroke.
+fn chord_from_parts(
+    key: &str,
+    modifiers: flint_config::Modifiers,
+) -> Result<flint_config::Chord, String> {
+    if !(modifiers.cmd || modifiers.ctrl || modifiers.alt) {
+        return Err(if cfg!(target_os = "macos") {
+            "请按下带修饰键的组合键（如 ⌘⌥V）".to_string()
+        } else {
+            "请按下带修饰键的组合键（如 Ctrl+Alt+V）".to_string()
+        });
+    }
+    Ok(flint_config::Chord {
+        modifiers,
+        key: key.to_ascii_lowercase(),
+    })
+}
+
+/// Visible slice of the plugin-shortcut list: keeps the selected row inside
+/// the window and scrolls no further than the end.
+fn hotkey_window(len: usize, selected: usize, scroll: usize) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(len - 1);
+    let mut start = scroll.min(len - 1);
+    if selected < start {
+        start = selected;
+    }
+    if selected >= start + MAX_HOTKEY_VISIBLE_ROWS {
+        start = selected + 1 - MAX_HOTKEY_VISIBLE_ROWS;
+    }
+    start = start.min(len.saturating_sub(MAX_HOTKEY_VISIBLE_ROWS));
+    (start, (start + MAX_HOTKEY_VISIBLE_ROWS).min(len))
 }
 
 /// A plugin group header. Deliberately small and quiet: it marks where one
@@ -3171,6 +3497,77 @@ impl LauncherView {
         self.detached.len() != before
     }
 
+    /// Queue a detached plugin window, or focus the one already open.
+    ///
+    /// Shared by the launcher's item list and by hotkey presses, so "open"
+    /// means the same thing however it was asked for. The actual window is
+    /// opened on the next controller tick: opening from an event callback
+    /// spawns a task that never runs in this gpui build.
+    fn open_detached_request(
+        &mut self,
+        owner: String,
+        request: flint_protocol::WindowRequest,
+        cx: &mut Context<Self>,
+    ) {
+        // One live window per plugin: pressing Enter on the same entry again
+        // means "show me the one I have", not "open a second identical
+        // window". Two entries with the same title in the strip read as a bug
+        // because they are one.
+        if let Some(existing) = self.detached.iter().find(|window| {
+            window.source == owner && window.alive.load(std::sync::atomic::Ordering::Relaxed)
+        }) {
+            let handle = existing.handle;
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_view, window, _cx| window.activate_window());
+            }
+            return;
+        }
+
+        let plugin_info = self
+            .host
+            .plugins()
+            .into_iter()
+            .find(|info| info.id == owner);
+        let standalone = plugin_info.as_ref().is_some_and(|info| info.standalone);
+        let icon = plugin_info.and_then(|info| info.icon);
+
+        let window_id = self.next_detached_id;
+        self.next_detached_id += 1;
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let title = request.title.clone();
+        self.pending_plugin_open
+            .push(crate::plugin_window::WindowSpec {
+                source: owner.clone(),
+                window: window_id,
+                title: request.title,
+                input_label: request.input_label,
+                input: request.input,
+                view: request.view,
+                size_hint: request.size_hint,
+                appearance: self.state.appearance,
+                editor_font_size: self.editor_font_size,
+                tree_font_size: self.tree_font_size,
+                alive: alive.clone(),
+                standalone,
+                icon,
+            });
+        // Fire-and-forget: `open` consumes the async open task itself.
+        // Listed in the same strip as pages: to the user it is one more thing
+        // they opened. The handle, when it lands, is never dereferenced before
+        // that, so a placeholder is safe.
+        self.detached.push(DetachedWindow {
+            source: owner,
+            title,
+            alive,
+            handle: None,
+        });
+        // No immediate hide: stepping aside before the plugin window has
+        // taken key focus deactivates the app, and a Normal window of a
+        // background app opens behind everything. The launcher stays visible
+        // while the window opens - it resigns key to the plugin window, and
+        // the controller hides it then.
+    }
+
     /// Ask the item's plugin for a window and open it as a page.
     ///
     /// A plugin that does not answer gets a log line, not an empty window:
@@ -3196,66 +3593,11 @@ impl LauncherView {
         let plugin_info = plugins.iter().find(|info| info.id == owner);
         let detached =
             plugin_info.is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
-        let standalone = plugin_info.is_some_and(|info| info.standalone);
-        let icon = plugin_info.and_then(|info| info.icon.clone());
 
         // Detached mode hands the content to its own OS window. The launcher
         // keeps its search box and its page stack untouched.
         if detached {
-            // One live window per plugin: pressing Enter on the same entry
-            // again means "show me the one I have", not "open a second
-            // identical window". Two entries with the same title in the
-            // strip read as a bug because they are one.
-            if let Some(existing) = self.detached.iter().find(|window| {
-                window.source == owner && window.alive.load(std::sync::atomic::Ordering::Relaxed)
-            }) {
-                let handle = existing.handle;
-                if let Some(handle) = handle {
-                    let _ = handle.update(cx, |_view, window, _cx| window.activate_window());
-                }
-                return;
-            }
-
-            let window_id = self.next_detached_id;
-            self.next_detached_id += 1;
-            let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let title = request.title.clone();
-            // Deferred to the controller tick: opening from this event
-            // callback spawns a task that never runs in this gpui build,
-            // and the window would never appear. From the frame tick the
-            // same spawn does run.
-            self.pending_plugin_open
-                .push(crate::plugin_window::WindowSpec {
-                    source: owner.clone(),
-                    window: window_id,
-                    title: request.title,
-                    input_label: request.input_label,
-                    input: request.input,
-                    view: request.view,
-                    size_hint: request.size_hint,
-                    appearance: self.state.appearance,
-                    editor_font_size: self.editor_font_size,
-                    tree_font_size: self.tree_font_size,
-                    alive: alive.clone(),
-                    standalone,
-                    icon,
-                });
-            let _ = cx;
-            // Fire-and-forget: `open` consumes the async open task itself.
-            // Listed in the same strip as pages: to the user it is one
-            // more thing they opened. The handle, when it lands, is never
-            // dereferenced before that, so a placeholder is safe.
-            self.detached.push(DetachedWindow {
-                source: owner,
-                title,
-                alive,
-                handle: None,
-            });
-            // No immediate hide: stepping aside before the plugin window
-            // has taken key focus deactivates the app, and a Normal window
-            // of a background app opens behind everything. The launcher
-            // stays visible while the window opens - it resigns key to the
-            // plugin window, and the controller hides it then.
+            self.open_detached_request(owner, request, cx);
             return;
         }
 
@@ -3618,6 +3960,14 @@ impl LauncherView {
                 format!("{} px", self.tree_font_size),
                 "font",
             ),
+            (
+                "插件快捷键".to_string(),
+                match self.plugin_hotkeys.records().len() {
+                    0 => "无".to_string(),
+                    count => format!("{count} 项"),
+                },
+                "keyboard",
+            ),
         ]
     }
 
@@ -3665,6 +4015,14 @@ impl LauncherView {
                 ));
                 self.notify(format!("树形字号 {}", self.tree_font_size));
             }
+            6 => {
+                self.hotkey_panel = Some(HotkeyPanel {
+                    selected: 0,
+                    scroll: 0,
+                    capturing: false,
+                    message: None,
+                });
+            }
             _ => {}
         }
         cx.notify();
@@ -3681,6 +4039,11 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The shortcut list is a sub-page of settings: while it is open it
+        // owns the keys, and Escape steps back to the settings rows.
+        if self.hotkey_panel.is_some() {
+            return self.on_hotkey_panel_key(keystroke, window, cx);
+        }
         let rows = self.settings_rows().len();
         match keystroke.key.as_str() {
             "up" => self.state.move_settings_selection(-1, rows),
@@ -3696,6 +4059,113 @@ impl LauncherView {
                 || keystroke.modifiers.alt =>
             {
                 return false;
+            }
+            _ => return false,
+        }
+        self.sync_window_size(window);
+        cx.notify();
+        true
+    }
+
+    /// Whether a shortcut chord is being captured for the selected action.
+    fn capturing_hotkey(&self) -> bool {
+        self.hotkey_panel
+            .as_ref()
+            .is_some_and(|panel| panel.capturing)
+    }
+
+    /// Keys while the plugin-shortcut list is open.
+    ///
+    /// Not capturing: arrows move, Enter captures a new chord for the selected
+    /// action, Delete restores its default, Escape returns to the settings
+    /// rows. Capturing: Escape cancels, modifier-only presses wait, and the
+    /// first real key completes the chord; a rejected chord keeps capture
+    /// running so the user can just press another one.
+    fn on_hotkey_panel_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let records = self.plugin_hotkeys.records();
+        let Some(panel) = self.hotkey_panel.as_ref() else {
+            return false;
+        };
+        let capturing = panel.capturing;
+        let selected = panel.selected.min(records.len().saturating_sub(1));
+
+        if capturing {
+            let key = keystroke.key.as_str();
+            if key == "escape" {
+                if let Some(panel) = self.hotkey_panel.as_mut() {
+                    panel.capturing = false;
+                    panel.message = None;
+                }
+            } else if is_modifier_key(key) {
+                // The modifier half arriving on its own: keep waiting for the
+                // key that completes the chord.
+            } else {
+                let outcome = match chord_from_keystroke(keystroke) {
+                    Err(reason) => Err(reason),
+                    Ok(chord) => match records.get(selected) {
+                        Some(record) => self
+                            .plugin_hotkeys
+                            .apply_override(&record.entry_key, Some(&chord.to_string()))
+                            .map(|()| (record.title.clone(), chord.display())),
+                        None => Err("没有这个插件快捷键".to_string()),
+                    },
+                };
+                if let Some(panel) = self.hotkey_panel.as_mut() {
+                    match outcome {
+                        Ok((title, display)) => {
+                            panel.capturing = false;
+                            panel.message = Some(format!("已把「{title}」设为 {display}"));
+                        }
+                        Err(error) => panel.message = Some(error),
+                    }
+                }
+            }
+            self.sync_window_size(window);
+            cx.notify();
+            return true;
+        }
+
+        match keystroke.key.as_str() {
+            "up" | "down" => {
+                if !records.is_empty() {
+                    let delta: i32 = if keystroke.key == "up" { -1 } else { 1 };
+                    let next =
+                        (selected as i32 + delta).clamp(0, records.len() as i32 - 1) as usize;
+                    if let Some(panel) = self.hotkey_panel.as_mut() {
+                        let (start, _) = hotkey_window(records.len(), next, panel.scroll);
+                        panel.selected = next;
+                        panel.scroll = start;
+                    }
+                }
+            }
+            "enter" => {
+                if records.get(selected).is_some()
+                    && let Some(panel) = self.hotkey_panel.as_mut()
+                {
+                    panel.capturing = true;
+                    panel.message = Some("请按下新的组合键…".to_string());
+                }
+            }
+            "escape" => {
+                self.hotkey_panel = None;
+            }
+            "delete" | "backspace" => {
+                if let Some(record) = records.get(selected) {
+                    let outcome = self.plugin_hotkeys.apply_override(&record.entry_key, None);
+                    if let Some(panel) = self.hotkey_panel.as_mut() {
+                        match outcome {
+                            Ok(()) => {
+                                panel.message = Some(format!("「{}」已恢复默认", record.title));
+                            }
+                            Err(error) => panel.message = Some(error),
+                        }
+                    }
+                }
             }
             _ => return false,
         }
@@ -4194,6 +4664,7 @@ fn footer(
     settings: bool,
     file_selected: bool,
     plugins: bool,
+    hotkeys: bool,
 ) -> impl IntoElement {
     let hint = |action: Action, fallback: &str| {
         keymap
@@ -4201,7 +4672,14 @@ fn footer(
             .map(|c| c.display())
             .unwrap_or_else(|| fallback.to_string())
     };
-    let text = if plugins {
+    let text = if hotkeys {
+        format!(
+            "{} 选择 · {} 录制 · ⌫ 恢复默认 · {} 取消/返回",
+            hint(Action::MoveDown, "↓"),
+            hint(Action::Open, "⏎"),
+            hint(Action::Dismiss, "Esc"),
+        )
+    } else if plugins {
         format!(
             "{} 选择 · {} 安装/启停/更新 · ⌘⌫ 移除 · U 刷新列表 · {} 返回",
             hint(Action::MoveDown, "↓"),
@@ -4487,6 +4965,10 @@ pub fn run(
                     // themselves are not Send.
                     let tray_ids = tray.as_ref().map(crate::tray::Tray::action_ids);
                     let hotkey_id = hotkeys.as_ref().map(|hotkeys| hotkeys.hotkey_id());
+                    // Plugin shortcuts work while the launcher is hidden:
+                    // the watcher thread receives their system events and
+                    // asks the plugin what the press means.
+                    let plugin_hotkeys = view.read(cx).plugin_hotkeys.clone();
                     let state = std::rc::Rc::new(ControllerState {
                         tray,
                         hotkeys,
@@ -4542,17 +5024,26 @@ pub fn run(
 
                                     // The hotkey: its channel is global, and
                                     // the manager itself lives on the main
-                                    // thread.
-                                    if let Some(id) = hotkey_id
-                                        && crate::hotkey::GlobalHotKeyEvent::receiver()
-                                            .try_recv()
-                                            .is_ok_and(|event| {
-                                                event.id() == id
-                                                    && event.state
-                                                        == crate::hotkey::HotKeyState::Pressed
-                                            })
+                                    // thread. Drain every event: the main
+                                    // launcher chord and every plugin chord
+                                    // share the channel.
+                                    while let Ok(event) =
+                                        crate::hotkey::GlobalHotKeyEvent::receiver().try_recv()
                                     {
-                                        summon_now = true;
+                                        if event.state != crate::hotkey::HotKeyState::Pressed {
+                                            continue;
+                                        }
+                                        if Some(event.id()) == hotkey_id {
+                                            summon_now = true;
+                                        } else if let crate::plugin_hotkeys::HotkeyEffect::NeedSummon =
+                                            plugin_hotkeys.invoke(event.id())
+                                        {
+                                            // A new window was queued in the
+                                            // controller's tick, which only
+                                            // runs while the launcher is on
+                                            // screen.
+                                            summon_now = true;
+                                        }
                                     }
 
                                     // Second launches and double-Shift.
@@ -4743,6 +5234,17 @@ fn controller_tick(
     // build's scheduling), and open_window is spawn-driven.
     {
         let engine = state.view.read(cx).engine.clone();
+        // Shortcut-driven opens are queued by the watcher thread (it cannot
+        // call open_window itself). Turn them into ordinary pending specs
+        // here, before the drain below, so they share the one open path.
+        let hotkey_opens = state.view.read(cx).plugin_hotkeys.take_pending_opens();
+        if !hotkey_opens.is_empty() {
+            state.view.update(cx, |view, cx| {
+                for (owner, request) in hotkey_opens {
+                    view.open_detached_request(owner, request, cx);
+                }
+            });
+        }
         let specs: Vec<_> = state.view.update(cx, |view, _cx| {
             std::mem::take(&mut view.pending_plugin_open)
         });
@@ -4809,6 +5311,8 @@ fn controller_tick(
                             window: request.window,
                             kind: flint_protocol::WindowEventKind::Input,
                             text: request.text,
+                            item: None,
+                            action: None,
                         };
                         if let Some(response) =
                             engine.window_event(&request.source, request.window, &event)
@@ -5207,5 +5711,56 @@ mod tests {
         // Non-semver labels still fall back to inequality.
         assert!(version_is_newer("nightly", "0.2.0"));
         assert!(!version_is_newer("nightly", "nightly"));
+    }
+
+    #[test]
+    fn chord_capture_requires_a_command_modifier() {
+        use flint_config::Modifiers;
+        // Command/Option/Control make it a shortcut; Shift alone would hijack
+        // an ordinary typing key system-wide.
+        assert!(chord_from_parts("v", Modifiers::NONE).is_err());
+        assert!(
+            chord_from_parts(
+                "v",
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                }
+            )
+            .is_err()
+        );
+        let chord = chord_from_parts(
+            "V",
+            Modifiers {
+                cmd: true,
+                alt: true,
+                ..Modifiers::NONE
+            },
+        )
+        .expect("cmd+alt is capturable");
+        assert_eq!(chord.key, "v");
+        assert_eq!(chord.to_string(), "cmd+alt+v");
+    }
+
+    #[test]
+    fn modifier_keys_do_not_complete_a_chord() {
+        assert!(is_modifier_key("shift"));
+        assert!(is_modifier_key("alt"));
+        assert!(!is_modifier_key("v"));
+        assert!(!is_modifier_key("space"));
+    }
+
+    #[test]
+    fn hotkey_window_keeps_the_selection_visible() {
+        assert_eq!(hotkey_window(0, 0, 0), (0, 0));
+        let (start, end) = hotkey_window(12, 0, 5);
+        assert_eq!(start, 0);
+        assert!(end <= MAX_HOTKEY_VISIBLE_ROWS);
+        let (start, end) = hotkey_window(12, 11, 0);
+        assert_eq!(end, 12);
+        assert!(start > 0);
+        assert!(end - start <= MAX_HOTKEY_VISIBLE_ROWS);
+        // Scrolling stays clamped to the list length.
+        assert_eq!(hotkey_window(3, 2, 99), (0, 3));
     }
 }

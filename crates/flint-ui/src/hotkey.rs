@@ -84,7 +84,7 @@ pub fn fallbacks() -> Vec<Chord> {
 /// Only the keys a launcher hotkey plausibly uses are mapped; anything else
 /// returns `None` so the caller can report it instead of registering a dead
 /// binding.
-fn to_hotkey(chord: &Chord) -> Option<HotKey> {
+pub(crate) fn to_hotkey(chord: &Chord) -> Option<HotKey> {
     let key = chord.key.as_str();
     let code = match key {
         "space" => Code::Space,

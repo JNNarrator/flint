@@ -8,7 +8,11 @@ pub mod file_icons;
 pub mod page;
 pub mod page_store;
 #[cfg(feature = "gui")]
+pub mod plugin_hotkeys;
+#[cfg(feature = "gui")]
 pub mod plugin_window;
+#[cfg(feature = "gui")]
+pub mod plugin_windows;
 pub mod plugins_provider;
 pub mod recents;
 pub mod settings_provider;

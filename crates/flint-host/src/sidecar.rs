@@ -727,6 +727,39 @@ impl Provider for SidecarProvider {
         }
     }
 
+    fn clipboard_event(&self, event: &Value) {
+        if let Err(error) =
+            self.sidecar
+                .call_with_timeout("clipboard_event", event.clone(), Duration::from_secs(3))
+        {
+            tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "clipboard_event failed");
+        }
+    }
+
+    fn hotkey_event(&self, action: &str) -> crate::provider::HotkeyOutcome {
+        let params = serde_json::json!({ "action": action });
+        match self
+            .sidecar
+            .call_with_timeout("hotkey_event", params, Duration::from_secs(3))
+        {
+            Ok(value) => {
+                if value.get("close").and_then(Value::as_bool) == Some(true) {
+                    return crate::provider::HotkeyOutcome::Close;
+                }
+                if let Some(window) = value.get("window").filter(|window| !window.is_null())
+                    && let Ok(request) = serde_json::from_value::<WindowRequest>(window.clone())
+                {
+                    return crate::provider::HotkeyOutcome::Open(request);
+                }
+                crate::provider::HotkeyOutcome::None
+            }
+            Err(error) => {
+                tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "hotkey_event failed");
+                crate::provider::HotkeyOutcome::None
+            }
+        }
+    }
+
     fn detail(&self, item: &LauncherItem) -> Option<Detail> {
         let params = serde_json::json!({ "item": item });
         match self.sidecar.call("detail", params) {

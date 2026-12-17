@@ -37,6 +37,8 @@ unsafe extern "system" {
     fn GetCursorPos(lp_point: *mut Point) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
     fn GetAsyncKeyState(vkey: i32) -> i16;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
 const SW_HIDE: i32 = 0;
@@ -192,6 +194,101 @@ pub fn is_visible(window: &Window) -> bool {
         return false;
     }
     unsafe { IsWindowVisible(handle) != 0 }
+}
+
+/// Close a window natively. WM_CLOSE goes through the window procedure so
+/// GPUI releases the view like the close button would.
+pub fn close_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe { PostMessageW(native.0 as *mut c_void, 0x0010, 0, 0) != 0 }
+}
+
+/// Frame of the window in screen pixels: `(x, y, width, height)`.
+pub fn window_frame(native: NativeWindow) -> Option<(f64, f64, f64, f64)> {
+    if !native.is_valid() {
+        return None;
+    }
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(native.0 as *mut c_void, &mut rect) } == 0 {
+        return None;
+    }
+    Some((
+        rect.left as f64,
+        rect.top as f64,
+        (rect.right - rect.left) as f64,
+        (rect.bottom - rect.top) as f64,
+    ))
+}
+
+/// Pin (topmost) or unpin a plugin window, optionally moving it to a
+/// screen-coordinate origin clamped to the virtual screen. Returns the
+/// resulting frame. Coordinates are top-left based on Windows.
+pub fn pin_window(
+    native: NativeWindow,
+    pinned: bool,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Option<(f64, f64, f64, f64)> {
+    if !native.is_valid() {
+        return None;
+    }
+    let handle = native.0 as *mut c_void;
+    let (x, y, width, height) = window_frame(native)?;
+    if !pinned {
+        unsafe {
+            SetWindowPos(
+                handle,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        return window_frame(native);
+    }
+    unsafe {
+        SetWindowPos(
+            handle,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    if let (Some(mut nx), Some(mut ny)) = (x, y) {
+        let vx = unsafe { GetSystemMetrics(76) } as f64;
+        let vy = unsafe { GetSystemMetrics(77) } as f64;
+        let vw = unsafe { GetSystemMetrics(78) } as f64;
+        let vh = unsafe { GetSystemMetrics(79) } as f64;
+        let max_x = vx + vw - width;
+        let max_y = vy + vh - height;
+        nx = if max_x >= vx { nx.clamp(vx, max_x) } else { vx };
+        ny = if max_y >= vy { ny.clamp(vy, max_y) } else { vy };
+        let _ = (x, y);
+        unsafe {
+            SetWindowPos(
+                handle,
+                HWND_TOPMOST,
+                nx.round() as i32,
+                ny.round() as i32,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    window_frame(native)
 }
 
 /// Windows has no traffic lights to hide: a `WindowKind::PopUp` window is

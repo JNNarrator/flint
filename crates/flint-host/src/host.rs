@@ -65,6 +65,12 @@ pub struct Host {
     /// here rather than in `PluginManager`: it is watcher bookkeeping, and the
     /// manager should not need to know a poller exists.
     stamps: Mutex<HashMap<String, SystemTime>>,
+    /// Host-wide clipboard watcher backing `clipboard.watch`.
+    clipboard_monitor: Arc<crate::clipwatch::Monitor>,
+    /// UI-installed hooks for capabilities that need the window system or the
+    /// global shortcut manager.
+    pin_service: Mutex<Option<crate::dispatch::HostService>>,
+    hotkey_service: Mutex<Option<crate::dispatch::HostService>>,
 }
 
 impl Host {
@@ -79,6 +85,7 @@ impl Host {
             manager = manager.with_dir(dir);
         }
         let engine = Arc::new(Engine::new(registry.clone()));
+        let clipboard_monitor = crate::clipwatch::Monitor::new(engine.clone());
 
         let (quarantine_dir, journal_path) = match &data_dir {
             Some(dir) => executor_paths(dir),
@@ -111,6 +118,9 @@ impl Host {
             confirmer: Mutex::new(None),
             grants_path: data_dir.as_ref().map(|dir| dir.join("permissions.json")),
             stamps: Mutex::new(HashMap::new()),
+            clipboard_monitor,
+            pin_service: Mutex::new(None),
+            hotkey_service: Mutex::new(None),
         });
 
         // "Always allow" answers are the user's, not the session's.
@@ -159,6 +169,17 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             executor: Some(self.executor.clone()),
+            clipboard_watch: Some(self.clipboard_monitor.clone()),
+            pin_service: self
+                .pin_service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            hotkey_service: self
+                .hotkey_service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             persist_always: {
                 let path = self.grants_path.clone();
                 let gate = self.gate.clone();
@@ -229,6 +250,19 @@ impl Host {
     /// not be answered by default.
     pub fn set_confirmer(&self, confirmer: crate::confirm::Confirmer) {
         *self.confirmer.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirmer);
+    }
+
+    /// Install the UI service that pins/positions plugin windows (`ui.pin`).
+    pub fn set_pin_service(&self, service: crate::dispatch::HostService) {
+        *self.pin_service.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
+    }
+
+    /// Install the UI service that owns plugin global shortcuts (`hotkey`).
+    pub fn set_hotkey_service(&self, service: crate::dispatch::HostService) {
+        *self
+            .hotkey_service
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(service);
     }
 
     /// Re-read the permanent permissions from disk.

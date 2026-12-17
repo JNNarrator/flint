@@ -281,6 +281,8 @@ mod tests {
             window: 7,
             kind: flint_protocol::WindowEventKind::Input,
             text: "abc".into(),
+            item: None,
+            action: None,
         };
         let response = engine
             .window_event("dev.test.window", 7, &event)

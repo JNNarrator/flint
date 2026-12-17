@@ -75,6 +75,39 @@ impl Setting {
     }
 }
 
+/// Write one plugin hotkey override into the `[plugin_keys]` table, or remove
+/// it when `chord` is `None`. Everything else in the file survives byte for
+/// byte, same as the other settings.
+pub fn save_plugin_key(path: &Path, entry: &str, chord: Option<&str>) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+
+    if !document.contains_key("plugin_keys") {
+        document["plugin_keys"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = document["plugin_keys"].as_table_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "[plugin_keys] must be a table",
+        )
+    })?;
+    match chord {
+        Some(value) if !value.is_empty() => {
+            table.insert(entry, toml_edit::value(value));
+        }
+        _ => {
+            table.remove(entry);
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, document.to_string())
+}
+
 /// Write one setting into `path`, creating the file if needed.
 pub fn save(path: &Path, setting: Setting) -> std::io::Result<()> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -180,6 +213,26 @@ mod tests {
         std::fs::write(&path, "this is not toml {{{").unwrap();
         assert!(save(&path, Setting::Appearance(AppearancePref::Dark)).is_err());
 
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn plugin_keys_round_trip_and_keep_comments() {
+        let path = temp("plugin-keys");
+        std::fs::write(&path, "# keep me\nappearance = \"dark\"\n").unwrap();
+        save_plugin_key(&path, "dev.a.toggle", Some("cmd+alt+v")).unwrap();
+        let (config, problem) = crate::Config::load_or_default(&path);
+        assert_eq!(problem, None);
+        assert_eq!(
+            config.plugin_keys.get("dev.a.toggle").map(String::as_str),
+            Some("cmd+alt+v")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+
+        save_plugin_key(&path, "dev.a.toggle", None).unwrap();
+        let (config, _problem) = crate::Config::load_or_default(&path);
+        assert!(!config.plugin_keys.contains_key("dev.a.toggle"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

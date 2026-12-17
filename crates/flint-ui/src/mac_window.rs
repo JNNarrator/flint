@@ -24,6 +24,7 @@
 use gpui::Window;
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
+use objc2_foundation::{NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// The NSWindow backing a GPUI window.
@@ -110,6 +111,81 @@ pub fn order_front_raw(native: NativeWindow) -> bool {
         ];
     }
     true
+}
+
+/// Close a window natively, going through GPUI's swizzled `close:` so the
+/// view is dropped and the launcher's strip forgets it. Main thread only.
+pub fn close_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        let _: () = msg_send![native.0 as *mut AnyObject, close];
+    }
+    true
+}
+
+/// Frame of the window in AppKit screen coordinates: `(x, y, width, height)`.
+pub fn window_frame(native: NativeWindow) -> Option<(f64, f64, f64, f64)> {
+    if !native.is_valid() {
+        return None;
+    }
+    unsafe {
+        let frame: NSRect = msg_send![native.0 as *mut AnyObject, frame];
+        Some((
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ))
+    }
+}
+
+/// Pin (float above normal windows) or unpin a plugin window, optionally
+/// moving it to a screen-coordinate origin clamped to the visible screen
+/// area. Returns the resulting frame. Main thread only.
+pub fn pin_window(
+    native: NativeWindow,
+    pinned: bool,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Option<(f64, f64, f64, f64)> {
+    if !native.is_valid() {
+        return None;
+    }
+    unsafe {
+        let window = native.0 as *mut AnyObject;
+        // NSFloatingWindowLevel = 3; NSNormalWindowLevel = 0.
+        let level: isize = if pinned { 3 } else { 0 };
+        let _: () = msg_send![window, setLevel: level];
+        if let (Some(mut x), Some(mut y)) = (x, y) {
+            let frame: NSRect = msg_send![window, frame];
+            let mut screen: *mut AnyObject = msg_send![window, screen];
+            if screen.is_null() {
+                screen = msg_send![objc2::class!(NSScreen), mainScreen];
+            }
+            if !screen.is_null() {
+                let visible: NSRect = msg_send![screen, visibleFrame];
+                let min_x = visible.origin.x;
+                let min_y = visible.origin.y;
+                let max_x = min_x + visible.size.width - frame.size.width;
+                let max_y = min_y + visible.size.height - frame.size.height;
+                x = if max_x >= min_x {
+                    x.clamp(min_x, max_x)
+                } else {
+                    min_x
+                };
+                y = if max_y >= min_y {
+                    y.clamp(min_y, max_y)
+                } else {
+                    min_y
+                };
+            }
+            let origin = NSPoint::new(x, y);
+            let _: () = msg_send![window, setFrameOrigin: origin];
+        }
+        window_frame(native)
+    }
 }
 
 /// Hide the close / minimise / zoom buttons.

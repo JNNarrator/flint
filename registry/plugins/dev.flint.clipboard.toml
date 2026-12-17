@@ -1,0 +1,17 @@
+schema = "flint-plugin/1"
+id = "dev.flint.clipboard"
+name = "剪贴板"
+summary = "剪贴板历史：文字与图片、来源应用、搜索筛选、置顶窗口、独立全局快捷键"
+repo = "https://github.com/JNNarrator/flint-plugin-clipboard"
+version = "0.1.0"
+release = "v0.1.0"
+commit = "local-build"
+protocol = 1
+license = "MIT"
+maintainer = "JNNarrator"
+capabilities = ["ui.window", "clipboard.read", "clipboard.write", "clipboard.watch", "storage.blob", "ui.pin", "hotkey"]
+
+[[assets]]
+platform = "macos-aarch64"
+file = "clipboard-test.flintplugin"
+sha256 = "3b278f2ed3edad5ea9ba71dc593423e6364971fea5a7db3bb602cf64b8fde7db"

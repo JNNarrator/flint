@@ -146,6 +146,8 @@ fn window_events_round_trip_and_are_counted_per_window() {
         window,
         kind: flint_protocol::WindowEventKind::Input,
         text: text.to_string(),
+        item: None,
+        action: None,
     };
 
     let first = provider
