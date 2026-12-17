@@ -19,9 +19,9 @@ standalone = true
 [[assets]]
 platform = "macos-aarch64"
 file = "jsonfmt-0.3.0-macos-universal.flintplugin"
-sha256 = "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
+sha256 = "98903e32cde0a002d141d0fe36990b309778099ea1b600d550cccaa9df2d017f"
 
 [[assets]]
 platform = "macos-x86_64"
 file = "jsonfmt-0.3.0-macos-universal.flintplugin"
-sha256 = "15d5be68555cb7e3b2ef3b7238465340dbb3f5bbdc5c9054de36db7ad00e12da"
+sha256 = "98903e32cde0a002d141d0fe36990b309778099ea1b600d550cccaa9df2d017f"
