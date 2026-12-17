@@ -17,6 +17,20 @@ use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::{Code, HotKey};
 pub use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
+/// The process's one Carbon hotkey manager, shared with the plugin hotkeys.
+///
+/// On macOS `InstallEventHandler` succeeds once per process: a second live
+/// `GlobalHotKeyManager` fails with a stale errno (`No such file or
+/// directory`). The launcher's own hotkey and the per-plugin shortcuts must
+/// therefore share one manager. It is installed by `HotkeyManager::new` (the
+/// first manager created) and read by `crate::plugin_hotkeys`; a process with
+/// no launcher hotkey leaves it empty and the plugin side owns its own.
+pub(crate) fn shared_manager() -> &'static std::sync::Mutex<Option<GlobalHotKeyManager>> {
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<Option<GlobalHotKeyManager>>> =
+        std::sync::OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// The platform's primary modifier plus Shift and Space.
 ///
 /// Cmd+Space is Spotlight's and must not be taken; Win+Shift+Space is the same
@@ -186,7 +200,6 @@ fn digit_code(ch: char) -> Option<Code> {
 }
 
 pub struct HotkeyManager {
-    manager: GlobalHotKeyManager,
     hotkey: HotKey,
     chord: Chord,
 }
@@ -197,13 +210,20 @@ impl HotkeyManager {
     pub fn new(chord: Chord) -> anyhow::Result<Self> {
         let hotkey =
             to_hotkey(&chord).ok_or_else(|| anyhow::anyhow!("unsupported hotkey {chord}"))?;
-        let manager = GlobalHotKeyManager::new()?;
+        // Take the shared manager out (creating it on first use), register
+        // outside the lock, then put it back. Nothing that talks to Carbon
+        // runs under the lock: the Carbon event handler dispatches on the
+        // main thread and re-entering the lock there deadlocks.
+        let manager = {
+            let mut shared = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
+            match shared.take() {
+                Some(manager) => manager,
+                None => GlobalHotKeyManager::new()?,
+            }
+        };
         manager.register(hotkey)?;
-        Ok(Self {
-            manager,
-            hotkey,
-            chord,
-        })
+        *shared_manager().lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
+        Ok(Self { hotkey, chord })
     }
 
     /// Register the preferred chord, falling back to the first combination the
@@ -251,6 +271,14 @@ impl HotkeyManager {
 
 impl Drop for HotkeyManager {
     fn drop(&mut self) {
-        let _ = self.manager.unregister(self.hotkey);
+        // Unregister through the shared manager: dropping it would take the
+        // plugin shortcuts down with it.
+        if let Some(manager) = shared_manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = manager.unregister(self.hotkey);
+        }
     }
 }

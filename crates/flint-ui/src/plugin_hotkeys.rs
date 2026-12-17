@@ -24,18 +24,30 @@ use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::HotKey;
 use serde_json::{Value, json};
 
-/// `GlobalHotKeyManager` is `Send + Sync` on macOS but its Windows wrapper
-/// only holds an HWND. All mutations happen under the state mutex, and on
-/// macOS registration is dispatched to the main thread as Carbon requires;
-/// the Windows manager is created on the main thread at startup and the
-/// manager is kept behind the same lock.
-struct SendManager(GlobalHotKeyManager);
+/// The one Carbon hotkey manager of the process, shared with the launcher's
+/// own hotkey (see `crate::hotkey::shared_manager`): on macOS a second live
+/// `GlobalHotKeyManager` cannot exist. This handle is how the state reaches
+/// it: construction either found the launcher's manager in the shared slot
+/// or put its own there.
+///
+/// SAFETY: every access goes through `State`'s mutex, and on macOS
+/// registration is dispatched to the main thread as Carbon requires.
+struct SharedHandle;
 
-// SAFETY: every access goes through `State`'s mutex and the manager is only
-// used from the UI's main thread (macOS) or the main-thread-owned manager
-// with serialised calls (Windows).
-unsafe impl Send for SendManager {}
-unsafe impl Sync for SendManager {}
+impl SharedHandle {
+    fn with<T>(self, f: impl FnOnce(&GlobalHotKeyManager) -> T) -> Option<T> {
+        let shared = crate::hotkey::shared_manager()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map(f)
+    }
+
+    /// Like `with`, but the closure already returns an `Option` and the
+    /// manager's presence is folded into it.
+    fn and_then<T>(self, f: impl FnOnce(&GlobalHotKeyManager) -> Option<T>) -> Option<T> {
+        self.with(f).flatten()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySource {
@@ -95,7 +107,10 @@ impl Entry {
 }
 
 struct State {
-    manager: Option<SendManager>,
+    /// Whether the shared Carbon manager exists for this process. The manager
+    /// itself lives in `crate::hotkey::shared_manager`; only its presence is
+    /// tracked here so a process without any manager can explain itself.
+    manager: bool,
     manager_error: Option<String>,
     entries: BTreeMap<String, Entry>,
     overrides: BTreeMap<String, String>,
@@ -128,21 +143,49 @@ pub struct PluginHotkeys {
 }
 
 impl PluginHotkeys {
-    /// Created on the main thread: on macOS the Carbon event target must be
-    /// ready before a hotkey manager can be created.
+    /// Created on the main thread after the launcher's own hotkey: on macOS
+    /// only one Carbon hotkey manager can be alive per process, so this
+    /// shares the one `HotkeyManager::new` installed rather than creating
+    /// its own.
     pub fn new(engine: Arc<Engine>, config_path: PathBuf) -> Self {
         let (config, _) = flint_config::Config::load_or_default(&config_path);
         let main_chord = config.hotkey.parse::<Chord>().ok();
-        let (manager, manager_error) = match GlobalHotKeyManager::new() {
-            Ok(manager) => (Some(SendManager(manager)), None),
-            Err(error) => (None, Some(error.to_string())),
+        // Fill the shared slot when the launcher registered no hotkey and
+        // left it empty. The manager is created outside the lock: Carbon
+        // calls under the lock deadlock with the main-thread event handler.
+        let (has_manager, manager_error) = {
+            let shared = crate::hotkey::shared_manager()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.is_some() {
+                (true, None)
+            } else {
+                drop(shared);
+                match GlobalHotKeyManager::new() {
+                    Ok(manager) => {
+                        let mut shared = crate::hotkey::shared_manager()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *shared = Some(manager);
+                        (true, None)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "flint",
+                            %error,
+                            "plugin hotkey manager unavailable"
+                        );
+                        (false, Some(error.to_string()))
+                    }
+                }
+            }
         };
         Self {
             inner: Arc::new(Inner {
                 engine,
                 config_path,
                 state: Mutex::new(State {
-                    manager,
+                    manager: has_manager,
                     manager_error,
                     entries: BTreeMap::new(),
                     overrides: config.plugin_keys,
@@ -307,23 +350,33 @@ impl PluginHotkeys {
 
         // Registration is swapped while the old one is still remembered so a
         // failure can restore it without touching the config file.
-        let manager = state.manager.as_ref().ok_or_else(|| {
-            state
+        if !state.manager {
+            return Err(state
                 .manager_error
                 .clone()
-                .unwrap_or_else(|| "无法访问系统快捷键".to_string())
-        })?;
-        if let Some(old) = existing.hotkey {
-            let _ = manager.0.unregister(old);
+                .unwrap_or_else(|| "无法访问系统快捷键".to_string()));
         }
-        if let Some(new) = new_hotkey
-            && let Err(error) = manager.0.register(new)
-        {
-            if let Some(old) = existing.hotkey {
-                let _ = manager.0.register(old);
+        let swap = |old: Option<HotKey>, new: Option<HotKey>| -> Result<(), String> {
+            let Some(error) = SharedHandle.with(|manager| {
+                if let Some(old) = old {
+                    let _ = manager.unregister(old);
+                }
+                match new {
+                    Some(new) => match manager.register(new) {
+                        Ok(()) => None,
+                        Err(error) => Some(error.to_string()),
+                    },
+                    None => None,
+                }
+            }) else {
+                return Err("无法访问系统快捷键".to_string());
+            };
+            match error {
+                None => Ok(()),
+                Some(error) => Err(format!("快捷键无法注册（可能已被占用）: {error}")),
             }
-            return Err(format!("快捷键无法注册（可能已被占用）: {error}"));
-        }
+        };
+        swap(existing.hotkey, new_hotkey)?;
 
         let saved = if normalized.is_some() {
             normalized.as_ref().map(Chord::to_string)
@@ -335,12 +388,7 @@ impl PluginHotkeys {
             entry_key,
             saved.as_deref(),
         ) {
-            if let Some(new) = new_hotkey {
-                let _ = manager.0.unregister(new);
-            }
-            if let Some(old) = existing.hotkey {
-                let _ = manager.0.register(old);
-            }
+            let _ = swap(new_hotkey, existing.hotkey);
             return Err(format!("无法写入 config.toml: {error}"));
         }
 
@@ -402,9 +450,9 @@ fn handle_capability(
                 .ok_or("hotkey unregister needs an \"action\" string")?;
             let entry_key = format!("{plugin}.{action}");
             if let Some(entry) = state.entries.remove(&entry_key)
-                && let (Some(manager), Some(hotkey)) = (&state.manager, entry.hotkey)
+                && let Some(hotkey) = entry.hotkey
             {
-                let _ = manager.0.unregister(hotkey);
+                let _ = SharedHandle.with(|manager| manager.unregister(hotkey));
             }
             Ok(json!({ "ok": true, "action": action }))
         }
@@ -495,10 +543,8 @@ fn register_entry(
     if let Some(reason) = &error {
         // Drop any previous binding so a broken override does not leave the
         // old shortcut quietly active.
-        if let Some(old) = existing.as_ref().and_then(|entry| entry.hotkey)
-            && let Some(manager) = &state.manager
-        {
-            let _ = manager.0.unregister(old);
+        if let Some(old) = existing.as_ref().and_then(|entry| entry.hotkey) {
+            let _ = SharedHandle.with(|manager| manager.unregister(old));
         }
         state.entries.insert(
             entry_key,
@@ -518,26 +564,30 @@ fn register_entry(
     }
 
     if let Some(hotkey) = new_hotkey {
-        let manager = state.manager.as_ref().ok_or_else(|| {
-            state
+        if !state.manager {
+            return Err(state
                 .manager_error
                 .clone()
-                .unwrap_or_else(|| "无法访问系统快捷键".to_string())
-        })?;
+                .unwrap_or_else(|| "无法访问系统快捷键".to_string()));
+        }
         let old = existing.as_ref().and_then(|entry| entry.hotkey);
-        if let Some(old) = old {
-            let _ = manager.0.unregister(old);
-        }
-        if let Err(error) = manager.0.register(hotkey) {
+        let failure = SharedHandle.and_then(|manager| {
             if let Some(old) = old {
-                let _ = manager.0.register(old);
+                let _ = manager.unregister(old);
             }
-            return Err(format!("快捷键无法注册（可能已被占用）: {error}"));
+            manager
+                .register(hotkey)
+                .err()
+                .map(|error| error.to_string())
+        });
+        if let Some(reason) = failure {
+            if let Some(old) = old {
+                let _ = SharedHandle.with(|manager| manager.register(old));
+            }
+            return Err(format!("快捷键无法注册（可能已被占用）: {reason}"));
         }
-    } else if let Some(old) = existing.as_ref().and_then(|entry| entry.hotkey)
-        && let Some(manager) = &state.manager
-    {
-        let _ = manager.0.unregister(old);
+    } else if let Some(old) = existing.as_ref().and_then(|entry| entry.hotkey) {
+        let _ = SharedHandle.with(|manager| manager.unregister(old));
     }
 
     let key_for_json = parsed

@@ -413,6 +413,20 @@ pub fn disable_touch_bar() -> bool {
     }
 }
 
+/// The same, on one window: the finder observes per-window state too, and a
+/// plugin window created after the app-level disable still wakes it. Called
+/// from a plugin window's build callback, where a `&Window` is in hand.
+pub fn disable_touch_bar_for_window(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe {
+        let _: () = msg_send![native, setTouchBar: std::ptr::null_mut::<AnyObject>()];
+        true
+    }
+}
+
 /// Convenience for call sites that hold a `&Window` outside a borrow.
 pub fn hide(window: &Window) -> bool {
     hide_raw(native_handle(window))

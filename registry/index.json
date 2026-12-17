@@ -8,7 +8,7 @@
       "repo": "https://github.com/JNNarrator/flint-plugin-clipboard",
       "version": "0.1.0",
       "release": "v0.1.0",
-      "commit": "local-build",
+      "commit": "0b97b3b",
       "protocol": 1,
       "license": "MIT",
       "maintainer": "JNNarrator",
@@ -24,7 +24,7 @@
       "assets": [
         {
           "platform": "macos-aarch64",
-          "file": "clipboard-test.flintplugin",
+          "file": "dev.flint.clipboard-0.1.0-macos-aarch64.flintplugin",
           "sha256": "3b278f2ed3edad5ea9ba71dc593423e6364971fea5a7db3bb602cf64b8fde7db"
         }
       ]

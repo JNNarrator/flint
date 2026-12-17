@@ -329,12 +329,10 @@ impl LauncherView {
         keymap: Keymap,
         index_watcher: Option<flint_platform::index_watch::WatcherHandle>,
         settings: InitialSettings,
+        host: Arc<Host>,
+        plugin_hotkeys: Arc<crate::plugin_hotkeys::PluginHotkeys>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let host = Host::new(
-            Some(flint_platform::plugins_dir()),
-            Some(flint_platform::data_dir()),
-        );
         // The host asks through this queue; the controller loop turns it into a
         // prompt. Nothing in the host crate knows this window exists.
         let prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>> =
@@ -379,14 +377,15 @@ impl LauncherView {
             });
         }
 
-        // UI-owned host services must be installed before discovery: a plugin
-        // may register its shortcut or watch the clipboard from its startup
-        // thread, and an unwired handler refuses everything.
+        // The host was created outside this constructor (see `run`): its
+        // clipboard monitor and the plugin hotkey manager both need main-
+        // thread objects, and creating a second GlobalHotKeyManager from
+        // inside a window build callback made Carbon's InstallEventHandler
+        // fail on this system. Everything the host needs is wired here,
+        // before discovery: a plugin may register its shortcut or watch the
+        // clipboard from its startup thread, and an unwired handler refuses
+        // everything.
         let engine = host.engine();
-        let plugin_hotkeys = Arc::new(crate::plugin_hotkeys::PluginHotkeys::new(
-            engine.clone(),
-            flint_platform::config_path(),
-        ));
         host.set_pin_service(crate::plugin_windows::pin_service());
         host.set_hotkey_service(plugin_hotkeys.service());
 
@@ -4821,6 +4820,24 @@ pub fn run(
                 None
             }
         };
+
+        // The host and the plugin hotkey manager are created here, before the
+        // window: both own main-thread objects that must not be built inside
+        // a window callback (the clipboard monitor starts Carbon timers, and
+        // a second GlobalHotKeyManager created during `Window::new` made
+        // Carbon's InstallEventHandler fail with a stale errno on this
+        // system). The view wires the services and discovers plugins.
+        let host = flint_host::Host::new(
+            Some(flint_platform::plugins_dir()),
+            Some(flint_platform::data_dir()),
+        );
+        // The plugin hotkey manager is created before the window (a second
+        // Carbon manager cannot exist per process, so it shares the
+        // launcher's) and passed into the view by value.
+        let plugin_hotkeys = Arc::new(crate::plugin_hotkeys::PluginHotkeys::new(
+            host.engine(),
+            flint_platform::config_path(),
+        ));
         // GPUI sets a Regular activation policy during startup, which puts the
         // launcher in the Dock. Re-apply the accessory policy afterwards.
         crate::mac_window::set_accessory_policy();
@@ -4931,8 +4948,18 @@ pub fn run(
                 move |window, cx| {
                     let index = index.clone();
                     let watcher = watcher.take();
+                    let host = host.clone();
+                    let plugin_hotkeys = plugin_hotkeys.clone();
                     let view = cx.new(move |cx| {
-                        LauncherView::new(index, keymap.clone(), watcher, initial, cx)
+                        LauncherView::new(
+                            index,
+                            keymap.clone(),
+                            watcher,
+                            initial,
+                            host,
+                            plugin_hotkeys,
+                            cx,
+                        )
                     });
 
                     // Dismissal is polled per frame in the controller
@@ -5550,6 +5577,9 @@ fn controller_tick(
         // makes the still-hidden window report itself inactive, which the
         // blur observer treats as a dismissal and hides it again.
         crate::mac_window::show_raw(state.native_slot.get());
+        // The activation churn wakes the touch bar finder (macOS 27 bug):
+        // say the app has no touch bar again, right at the churn moment.
+        crate::mac_window::disable_touch_bar();
         cx.activate(true);
         let handle = state.view.update(cx, |view, _cx| view.focus_handle.clone());
         window.activate_window();
