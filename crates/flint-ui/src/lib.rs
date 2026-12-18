@@ -18,6 +18,7 @@ pub mod recents;
 pub mod settings_provider;
 pub mod state;
 pub mod theme;
+#[cfg(feature = "gui")]
 pub mod ui_icons;
 
 #[cfg(feature = "gui")]
@@ -28,6 +29,8 @@ pub mod gpui_window;
 pub mod hotkey;
 #[cfg(feature = "gui")]
 pub mod icons;
+#[cfg(feature = "gui")]
+pub mod kit_assets;
 #[cfg(feature = "gui")]
 pub mod list_adapter;
 #[cfg(feature = "gui")]

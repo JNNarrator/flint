@@ -20,7 +20,16 @@ use gpui::{
 
 use crate::state::{LauncherState, WINDOW_ROWS};
 use crate::theme::{Theme, rgba};
+use gpui_component::Sizable;
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
+
+/// What a launcher row's icon slot shows: a system application icon (a
+/// rendered image) or a Lucide symbol for files and plugin-declared symbols.
+#[derive(Clone)]
+enum RowIcon {
+    Image(ImageSource),
+    Symbol(gpui_kit_assets::IconName),
+}
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
@@ -137,7 +146,7 @@ pub struct LauncherView {
     /// borrowed" if that happens inside a render pass.
     icons: crate::icons::IconCache,
     /// Icons aligned with `state.results`, so rendering is a plain lookup.
-    row_icons: Vec<Option<ImageSource>>,
+    row_icons: Vec<Option<RowIcon>>,
     /// How many plugins contributed to the current results. Section headers
     /// are pointless with one source, so this decides whether to draw them.
     source_count: usize,
@@ -814,7 +823,6 @@ impl LauncherView {
         // runs inline. It must not happen during `render` (a read there can
         // stall a frame), which is why results resolve it here instead.
         let needed = (self.state.scroll + WINDOW_ROWS).min(self.state.results.len());
-        let artwork = crate::brand::Artwork::for_appearance(self.state.appearance);
         self.row_icons = self.state.results[..needed]
             .iter()
             .map(|item| {
@@ -827,7 +835,7 @@ impl LauncherView {
                 if let Some(path) = item.path.as_deref() {
                     let path = std::path::Path::new(path);
                     return match crate::file_icons::glyph_for(path) {
-                        Some(name) => crate::ui_icons::icon(name, artwork),
+                        Some(name) => crate::ui_icons::lucide(name).map(RowIcon::Symbol),
                         // `.app`: ask the system, and fall back to the
                         // generic application glyph when the bundle carries no
                         // icon - some prebuilt bundles do not, and a blank slot
@@ -835,12 +843,14 @@ impl LauncherView {
                         None => self
                             .icons
                             .get(path)
-                            .map(ImageSource::Image)
-                            .or_else(|| crate::ui_icons::icon("app", artwork)),
+                            .map(|image| RowIcon::Image(ImageSource::Image(image)))
+                            .or_else(|| crate::ui_icons::lucide("app").map(RowIcon::Symbol)),
                     };
                 }
                 match &item.icon {
-                    flint_protocol::Icon::Symbol { name } => crate::ui_icons::icon(name, artwork),
+                    flint_protocol::Icon::Symbol { name } => {
+                        crate::ui_icons::lucide(name).map(RowIcon::Symbol)
+                    }
                     _ => None,
                 }
             })
@@ -1574,11 +1584,8 @@ impl Render for LauncherView {
                         .px(px(INPUT_PADDING_X))
                         .gap_3()
                         .when_some(
-                            crate::ui_icons::icon(
-                                "shield",
-                                crate::brand::Artwork::for_appearance(theme.appearance),
-                            ),
-                            |el, icon| el.child(img(icon).w(px(20.0)).h(px(20.0))),
+                            crate::ui_icons::icon("shield", color(theme.item_text)),
+                            |el, icon| el.child(icon.with_size(px(20.0))),
                         )
                         .child(
                             div()
@@ -2254,7 +2261,11 @@ fn page_strip(
             StripEntry::Page { .. } if slot == 0 => "search",
             StripEntry::Page { .. } => "window",
         };
-        let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
+        let ink = if active {
+            theme.item_text
+        } else {
+            theme.item_subtitle
+        };
         let mut tab = div()
             .id(("strip", slot))
             .flex()
@@ -2277,8 +2288,8 @@ fn page_strip(
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .when_some(crate::ui_icons::icon(glyph, artwork), |el, icon| {
-                        el.child(img(icon).w(px(12.0)).h(px(12.0)).flex_shrink_0())
+                    .when_some(crate::ui_icons::icon(glyph, color(ink)), |el, icon| {
+                        el.child(icon.with_size(px(12.0)))
                     })
                     .child(
                         div()
@@ -2480,11 +2491,8 @@ fn plugin_row(
                             }),
                         )
                         .when_some(
-                            crate::ui_icons::icon(
-                                "plugin",
-                                crate::brand::Artwork::for_appearance(theme.appearance),
-                            ),
-                            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+                            crate::ui_icons::icon("plugin", color(theme.item_text)),
+                            |el, icon| el.child(icon.with_size(px(16.0))),
                         )
                         .child(
                             div()
@@ -2678,11 +2686,8 @@ fn available_plugin_row(
                             }),
                         )
                         .when_some(
-                            crate::ui_icons::icon(
-                                "plugin",
-                                crate::brand::Artwork::for_appearance(theme.appearance),
-                            ),
-                            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+                            crate::ui_icons::icon("plugin", color(theme.item_text)),
+                            |el, icon| el.child(icon.with_size(px(16.0))),
                         )
                         .child(
                             div()
@@ -2968,11 +2973,8 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                 .items_center()
                 .gap(px(8.0))
                 .when_some(
-                    crate::ui_icons::icon(
-                        glyph,
-                        crate::brand::Artwork::for_appearance(theme.appearance),
-                    ),
-                    |el, icon| el.child(img(icon).w(px(14.0)).h(px(14.0)).flex_shrink_0()),
+                    crate::ui_icons::icon(glyph, color(theme.item_text)),
+                    |el, icon| el.child(icon.with_size(px(14.0))),
                 )
                 .child(
                     div()
@@ -3123,11 +3125,8 @@ impl ListDelegate for SettingsDelegate {
             .items_center()
             .justify_center()
             .when_some(
-                crate::ui_icons::icon(
-                    glyph,
-                    crate::brand::Artwork::for_appearance(theme.appearance),
-                ),
-                |el, icon| el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE))),
+                crate::ui_icons::icon(glyph, color(theme.item_text)),
+                |el, icon| el.child(icon.with_size(px(UI_ICON_SIZE))),
             );
         let content = div()
             .flex()
@@ -4801,7 +4800,7 @@ impl LauncherView {
 fn row(
     title: String,
     subtitle: Option<String>,
-    icon: Option<ImageSource>,
+    icon: Option<RowIcon>,
     selected: bool,
     theme: Theme,
 ) -> gpui::Div {
@@ -4836,8 +4835,13 @@ fn row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when_some(icon, |el, image| {
-                    el.child(img(image).w(px(ICON_SIZE)).h(px(ICON_SIZE)))
+                .when_some(icon, |el, icon| match icon {
+                    RowIcon::Image(image) => el.child(img(image).w(px(ICON_SIZE)).h(px(ICON_SIZE))),
+                    RowIcon::Symbol(name) => el.child(
+                        gpui_component::Icon::new(name)
+                            .text_color(color(text))
+                            .with_size(px(ICON_SIZE)),
+                    ),
                 }),
         )
         .child(
@@ -4989,7 +4993,7 @@ pub fn run(
 
     let platform = gpui_platform::current_platform(false);
     Application::with_platform(platform)
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(crate::kit_assets::AppAssets)
         .run(move |cx: &mut App| {
         // The kit's globals (theme, input, ...) must exist before any kit
         // component renders. Flint's palette is pushed over the kit theme

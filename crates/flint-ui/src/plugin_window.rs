@@ -1350,20 +1350,26 @@ impl Render for PluginWindowView {
                     .w(px(20.0))
                     .h(px(20.0))
                     .cursor_pointer()
-                    .text_size(px(14.0))
-                    .text_color(color(if has_unpin {
-                        theme.accent
-                    } else {
-                        theme.hint_text
-                    }))
                     // Only colors change on state, never the box: a pin toggles
                     // without shifting its neighbors. The background tint makes
-                    // the active state readable; the two emoji differ only in
-                    // silhouette.
+                    // the active state readable; the icon switches between
+                    // Lucide pin and pin-off.
                     .when(has_unpin, |el| {
                         el.rounded(px(5.0)).bg(color(theme.accent_soft))
                     })
-                    .child(SharedString::from(if has_unpin { "📌" } else { "📍" }))
+                    .child(
+                        gpui_component::Icon::new(if has_unpin {
+                            gpui_kit_assets::IconName::Pin
+                        } else {
+                            gpui_kit_assets::IconName::PinOff
+                        })
+                        .with_size(px(14.0))
+                        .text_color(color(if has_unpin {
+                            theme.accent
+                        } else {
+                            theme.hint_text
+                        })),
+                    )
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |_view: &mut Self, _event, _window, cx| {
@@ -1729,11 +1735,8 @@ fn generic_notice_body(level: NoticeLevel, message: &str, theme: Theme) -> gpui:
         .gap_2()
         .px(px(20.0))
         .when_some(
-            crate::ui_icons::icon(
-                glyph,
-                crate::brand::Artwork::for_appearance(theme.appearance),
-            ),
-            |el, icon| el.child(img(icon).w(px(16.0)).h(px(16.0))),
+            crate::ui_icons::icon(glyph, color(theme.item_text)),
+            |el, icon| el.child(icon.with_size(px(16.0))),
         )
         .child(
             div()

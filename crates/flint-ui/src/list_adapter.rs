@@ -10,6 +10,7 @@ use gpui::{
     App, Context, Entity, IntoElement, ParentElement, Styled, WeakEntity, Window, div, prelude::*,
     px,
 };
+use gpui_component::Sizable;
 use gpui_component::list::{ListDelegate, ListItem, ListState};
 
 use crate::gpui_window::color;
@@ -162,12 +163,9 @@ impl ListDelegate for PluginListDelegate {
                     .flex_shrink_0(),
             );
         } else if let Some(name) = &row.symbol
-            && let Some(icon) = ui_icons::icon(
-                name,
-                crate::brand::Artwork::for_appearance(theme.appearance),
-            )
+            && let Some(icon) = ui_icons::icon(name, color(theme.item_text))
         {
-            content = content.child(gpui::img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0());
+            content = content.child(icon.with_size(px(16.0)));
         }
 
         // Title and subtitle share one line: the title yields width to the
