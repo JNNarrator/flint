@@ -1,6 +1,6 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-17（spike 结论已出）
+> 最后更新：2026-12-18（波次 5、6 已落地；编辑器真机手测完成）
 >
 > 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
@@ -20,7 +20,9 @@
 | 2a | `View::List` → kit `List` + ListDelegate | ✅ 已提交 `30de572` |
 | 2b | 设置页表单组件 | ✅ 已落地（`908433c`）：SettingsDelegate + kit List，ListItem on_click 触发 activate_setting；选中高亮来自 kit，键盘导航保留 on_settings_key |
 | 3 | 插件管理列表 / modal | ✅ 已落地（`908433c`）：PluginManagerDelegate + kit List，两 section（已安装/可安装）+ section header，虚拟滚动与选中高亮来自 kit；行渲染通过 view 调用现有 plugin_row/available_plugin_row |
-| 4 | 编辑器（方案 A） | ✅ spike + 增量 1（`9aff06c`）+ 增量 2/3（`70adf2b`）落地：kit `Editor` 接管面板（-790 行）、closer 反缩进补齐（`InputEditsEvent` 后处理 + 纯函数单测）、双栏滚动跟随恢复（kit 滚动 API）、`Cmd+F`/`Esc` 走 kit action 分发。剩余：反缩进的真机手测（模拟按键与用户应用冲突，已停） |
+| 4 | 编辑器（方案 A） | ✅ spike + 增量 1（`9aff06c`）+ 增量 2/3（`70adf2b`）落地：kit `Editor` 接管面板（-790 行）、closer 反缩进补齐（`InputEditsEvent` 后处理 + 纯函数单测）、双栏滚动跟随恢复（kit 滚动 API）、`Cmd+F`/`Esc` 走 kit action 分发。真机手测见波次 6（已修重入崩溃） |
+| 5 | `Root` / `Notification` / 插件窗 `Input` / `AlertDialog` / Lucide 图标 | ✅ 已随 v1.3.12 落地（2026-12-18） |
+| 6 | 启动器搜索框 → kit `Input`（`Tab` / `Delete` / 焦点 / 页面切换适配） | ✅ 已落地（2026-12-18，见下） |
 
 ## 波次 1+2 落地内容（`30de572`）
 
@@ -62,6 +64,19 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
    外层 `VisualTestContext::update(|window, cx|)` 捕获；三参数闭包编译不过。
 3. **trait 方法要显式导入**：gpui 0.3.0 的 `size_full` 在 `Styled`、
    `child` 在 `ParentElement`，不用 `as _` 导入就 E0599。
+
+## 波次 6 落地与真机手测（2026-12-18）
+
+- **启动器搜索框**（`crates/flint-ui/src/gpui_window.rs`）：首页与插件管理页的搜索行换 kit `Input`；`InputState` 懒创建，`state.input` 仍是唯一事实来源（页面缓冲经它切换）。`InputEvent::Change` 镜像回 `state.input`；`set_value` 只在程序改动（清空、切页）与输入框值不一致且 `!is_composing()` 时调用，不打断 IME 组合，也不在键入时重置光标/撤销栈。设置页与附着插件页保持原来的静态标题行（附着插件页补注册 `EntityInputHandler` canvas）。
+- **配色**：沿用主题桥接的 `foreground` / `muted_foreground` / `caret` / `selection`，搜索行几何（火焰标 + 结果耗时）不变。
+- **坑与对策**：
+  1. **`Tab` 被 kit `Root` 吞掉**：`Root` 上下文绑定 `tab -> root::Tab`（焦点遍历），Input 上下文的 `tab -> IndentInline` 在单行下无人处理而冒泡，最终 `Root` 的监听消费事件。对策：所有启动器面板根节点挂 `.key_context("Launcher")`，并在 `gpui_component::init` 之后注册更晚的 `KeyBinding::new("tab", ToggleLauncherTheme, Some("Launcher"))`，同深度后注册者优先。
+  2. **插件管理页 `Delete` / `⌘⌫` 被 Input 吃掉**：Input 自带 `delete` / `ctrl-backspace` / `cmd-backspace` 的编辑动作。对策：插件管理根节点用 `"Launcher LauncherPlugins"` 上下文，后置注册 `LauncherPlugins > Input` 谓词的 `RemoveSelectedPlugin`，由根节点 `.on_action` 处理「移除选中插件」。
+  3. **焦点切换不能在 `render` 里做**：改为 `controller_tick` 的 `take_focus_change`，只在目标 surface（Search / Root）变化时 `window.focus`；唤起路径显式聚焦 `active_focus_handle`；点击行/空白处回焦搜索框。
+  4. **`InputState::set_value` 不发 `Change`**：程序性同步单向写值；绝不在 `is_composing()` 时写值，否则会抹掉预编辑文本。
+  5. **`ListItem` 自带 `.hover`**：设置行 `ListItem` 外层再 `.hover` 会触发 GPUI debug_assert（`hover style already set`），debug 构建打开设置页直接 abort（基线已有，真机测试时发现并修复）。
+  6. **`InputEditsEvent` 回调里不能同步更新自己**：`maybe_outdent_closer` 在订阅回调内同步 `handle.update` + `view.update` 触发 `cannot update PluginWindowView while it is already being updated` → panic 穿过 WndProc → abort。改为 `cx.defer` 后再改选区/删除；真机验证 `{` 回车 `}` 的 `}` shed 到第 0 列。
+  7. **真机测试路径**：Windows 下 GPUI 顶层窗口是无 `WS_EX_APPWINDOW` 的 tool window，辅助工具需按 `window_id` 绑定；插件独立窗口的 `Ctrl+F` 打开 kit 编辑器查找栏，`Esc` 先收查找栏再关窗。
 
 ## 已知坑（迁移相关）
 

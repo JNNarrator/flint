@@ -841,8 +841,14 @@ impl PluginWindowView {
         };
         let state = state.clone();
         self.outdenting = true;
-        handle
-            .update(cx, |root, window, cx| {
+        // Deferred: this method runs inside the editor's `InputEditsEvent`
+        // subscriber, while the plugin view is being updated. Updating the
+        // view again synchronously from here panics ("cannot update
+        // PluginWindowView while it is already being updated"), and the
+        // panic aborts through the window procedure. The deferred effect runs
+        // once the current update has unwound.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
                 let Ok(view) = root.view().clone().downcast::<Self>() else {
                     return;
                 };
@@ -851,15 +857,15 @@ impl PluginWindowView {
                         // Select the two spaces before the brace, delete them, and
                         // park the caret back after the brace (byte offsets: the
                         // selection API speaks bytes, see `selection.rs`).
-                        state.set_selected_range(range.start..range.end, cx);
+                        state.set_selected_range(range.clone(), cx);
                         state.replace("", window, cx);
                         state.set_selected_range(range.start + 1..range.start + 1, cx);
                     });
                     view.outdenting = false;
                     cx.notify();
                 });
-            })
-            .ok();
+            });
+        });
     }
 
     /// Map whichever pane just scrolled onto the other, proportionally, the

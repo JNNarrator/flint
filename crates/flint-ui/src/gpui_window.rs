@@ -13,9 +13,9 @@ use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image,
-    ImageSource, KeyDownEvent, Keystroke, ParentElement, Render, SharedString, TitlebarOptions,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
-    img, point, prelude::*, px, size,
+    ImageSource, KeyBinding, KeyDownEvent, Keystroke, ParentElement, Render, SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, img, point, prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
@@ -24,7 +24,15 @@ use gpui_component::Sizable;
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{AlertDialog, DialogFooter};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
+
+// The launcher's plugin manager keeps its row-removal key even though the
+// search box is now a kit Input whose own Delete / ⌘⌫ bindings would otherwise
+// win (the Input context is the deepest one). A later binding with the same
+// context depth takes precedence, and the "LauncherPlugins > Input" predicate
+// only matches while the plugin manager's root carries that context.
+gpui::actions!(flint_launcher, [RemoveSelectedPlugin, ToggleLauncherTheme]);
 
 /// What a launcher row's icon slot shows: a system application icon (a
 /// rendered image) or a Lucide symbol for files and plugin-declared symbols.
@@ -242,6 +250,18 @@ pub struct LauncherView {
     /// from the component. Row rendering calls the existing functions
     /// through the view so their callbacks bind to the launcher.
     plugins_list: Option<Entity<ListState<PluginManagerDelegate>>>,
+    /// The launcher search box, rendered with the kit Input (wave 6): the kit
+    /// engine owns caret, selection, undo and IME. Created lazily on the first
+    /// render of an editable search surface (`InputState::new` needs a window).
+    search_input: Option<Entity<InputState>>,
+    /// Keeps the `InputEvent::Change` subscription alive.
+    _search_input_sub: Option<gpui::Subscription>,
+    /// Placeholder last pushed to the kit Input, so a page switch only calls
+    /// `set_placeholder` when the text actually changes.
+    search_placeholder: Option<&'static str>,
+    /// Which surface owned the keyboard on the last render. Focus only moves
+    /// when this changes, so ordinary re-renders never steal it from a dialog.
+    focus_surface: Option<FocusSurface>,
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
@@ -295,6 +315,15 @@ struct InstallPrompt {
     entry: flint_host::registry::Entry,
     /// Updating an installed plugin rather than installing a new one.
     is_update: bool,
+}
+
+/// Which surface should own keyboard focus right now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusSurface {
+    /// Home / plugin manager: the kit search Input.
+    Search,
+    /// Settings, switcher, attached plugin pages: the launcher root.
+    Root,
 }
 
 /// A published Flint release asking the user whether to download its installer.
@@ -537,6 +566,10 @@ impl LauncherView {
             hotkey_panel: None,
             settings_list: None,
             plugins_list: None,
+            search_input: None,
+            _search_input_sub: None,
+            search_placeholder: None,
+            focus_surface: None,
             pending_page_event: None,
         };
 
@@ -575,6 +608,124 @@ impl LauncherView {
         } else {
             false
         }
+    }
+
+    /// Whether the search row is a live text field: home and the plugin
+    /// manager. Settings shows its title and attached plugin pages show the
+    /// saved home query, while typing there belongs to the page's own input.
+    fn search_box_editable(&self) -> bool {
+        self.state.is_home() || self.state.active_body() == &crate::page::PageBody::Plugins
+    }
+
+    fn search_placeholder(&self) -> &'static str {
+        if self.state.active_body() == &crate::page::PageBody::Plugins {
+            "搜索插件…"
+        } else {
+            "搜索应用与文件…"
+        }
+    }
+
+    /// The focus handle of the surface that owns the keyboard right now.
+    fn active_focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.search_box_editable()
+            && let Some(input) = self.search_input.as_ref()
+        {
+            return input.read(cx).focus_handle(cx);
+        }
+        self.focus_handle.clone()
+    }
+
+    /// Create and keep the kit Input in step with `state.input`.
+    ///
+    /// `state.input` stays the single source of truth: page switches swap
+    /// buffers through it. The kit field mirrors it and, unlike the old
+    /// hand-drawn field, owns caret, selection, undo and IME. `set_value` is
+    /// only called when the two actually differ so it never resets the caret
+    /// or undo history while the user is typing; an active IME composition is
+    /// left alone until the kit commits it.
+    fn sync_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self.search_placeholder();
+        if self.search_input.is_none() {
+            let initial = self.state.input.clone();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(initial)
+            });
+            let sub = cx.subscribe(&input, |view: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.search_input_changed(&input, cx);
+                }
+            });
+            self.search_input = Some(input);
+            self._search_input_sub = Some(sub);
+            self.search_placeholder = Some(placeholder);
+            return;
+        }
+        let input = self.search_input.as_ref().expect("checked above").clone();
+        if self.search_placeholder != Some(placeholder) {
+            self.search_placeholder = Some(placeholder);
+            input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
+        if !input.read(cx).is_composing() {
+            let stale_value = input.read(cx).value().as_ref() != self.state.input;
+            if stale_value {
+                let value = self.state.input.clone();
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+    }
+
+    /// The kit Input is the edit surface now: mirror its whole value back into
+    /// the launcher state and re-run the search or plugin filter. The window
+    /// height follows on the next render, which calls `sync_window_size`.
+    fn search_input_changed(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
+        let text = input.read(cx).value().to_string();
+        if self.state.input == text {
+            return;
+        }
+        self.state.input = text;
+        if !self.reset_plugin_filter() {
+            self.run_query(cx);
+        }
+        cx.notify();
+    }
+
+    /// Put focus back in the search box. Clicking result rows or the kit List
+    /// moves focus off it; the next keystroke should keep editing the query.
+    fn refocus_search_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    /// Keep keyboard focus on the live surface: the search box on home and
+    /// the plugin manager, the launcher root everywhere else. Only a change
+    /// moves focus, so a re-render never steals it back from a dialog.
+    ///
+    /// Called from the controller tick, not from `render`: moving focus
+    /// inside a render pass re-enters GPUI's draw cycle and aborts.
+    fn take_focus_change(&mut self, cx: &App) -> Option<FocusHandle> {
+        let desired = if self.search_box_editable() && self.search_input.is_some() {
+            FocusSurface::Search
+        } else {
+            FocusSurface::Root
+        };
+        if self.focus_surface == Some(desired) {
+            return None;
+        }
+        self.focus_surface = Some(desired);
+        Some(match desired {
+            FocusSurface::Search => self
+                .search_input
+                .as_ref()
+                .expect("search surface needs an input")
+                .read(cx)
+                .focus_handle(cx),
+            FocusSurface::Root => self.focus_handle.clone(),
+        })
     }
 
     /// Rows of the plugin manager: installed plugins, then registry entries
@@ -1136,6 +1287,9 @@ impl Render for LauncherView {
         {
             self.hotkey_panel = None;
         }
+        if self.search_box_editable() {
+            self.sync_search_input(window, cx);
+        }
         self.sync_window_size(window);
 
         // Tell the platform where our text field is. Text arrives through this
@@ -1168,106 +1322,163 @@ impl Render for LauncherView {
         // vertical room, a larger type ramp, and even gutters. The timing readout
         // only appears once a query has actually run, otherwise it is a "0.00 ms"
         // sitting in the corner looking broken.
-        let input = div()
-            .flex()
-            .items_center()
-            .h(px(INPUT_HEIGHT))
-            .pl(px(INPUT_PADDING_X))
-            .pr(px(INPUT_PADDING_X))
-            .gap_3()
-            .child(
-                // The flame mark rather than the character: it is the same
-                // artwork as the app icon, and it picks the light or dark
-                // variant so it reads on either panel.
-                gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
-                    theme.appearance,
-                )))
-                .w(px(19.0))
-                .h(px(19.0))
-                .flex_shrink_0(),
-            )
-            .child({
-                // Committed text plus any input-method composition, so the
-                // user sees the pinyin they are still choosing from.
-                let search = self.state.display_text();
-                let empty = search.is_empty();
-                // The search box takes typing on the home page and on the
-                // plugin manager (where it filters the list), so both get the
-                // blinking caret. Other host pages have no editable input.
-                let on_home = self.state.is_home()
-                    || self.state.active_body() == &crate::page::PageBody::Plugins;
-                // The caret always occupies its 2px of layout and only its
-                // colour changes. Appearing and disappearing would shove the
-                // text sideways twice a second, which is far more distracting
-                // than the blink itself.
-                // Only the search box takes typing; a caret on a page label
-                // would advertise an editable field that does not exist.
-                let caret_color = if self.caret_on && on_home {
-                    color(theme.input_text)
-                } else {
-                    gpui::rgba(0x00000000)
-                };
-                let caret = || {
+        //
+        // On home and the plugin manager it is a real gpui-kit Input (wave 6):
+        // the kit owns the editing surface - caret, selection, undo, IME - and
+        // the view mirrors its value into `state.input`. Settings and attached
+        // plugin pages keep the static header row, since typing there is not
+        // for the search box.
+        let input = if self.search_box_editable() {
+            let search_input = self
+                .search_input
+                .as_ref()
+                .expect("search input synced above")
+                .clone();
+            div()
+                .flex()
+                .items_center()
+                .h(px(INPUT_HEIGHT))
+                .pl(px(INPUT_PADDING_X))
+                .pr(px(INPUT_PADDING_X))
+                .gap_3()
+                .child(
+                    // The flame mark rather than the character: it is the same
+                    // artwork as the app icon, and it picks the light or dark
+                    // variant so it reads on either panel.
+                    gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
+                        theme.appearance,
+                    )))
+                    .w(px(19.0))
+                    .h(px(19.0))
+                    .flex_shrink_0(),
+                )
+                .child(
                     div()
-                        .w(px(1.5))
-                        .h(px(21.0))
-                        .mx(px(0.5))
-                        .rounded(px(1.0))
-                        .bg(caret_color)
-                };
-
-                let label = div()
-                    .text_size(px(19.0))
-                    .text_color(color(if empty {
-                        theme.input_placeholder
-                    } else {
-                        theme.input_text
-                    }))
-                    .child(
-                        if self.state.active_body() == &crate::page::PageBody::Settings {
-                            if self.hotkey_panel.is_some() {
-                                "插件快捷键".to_string()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(INPUT_HEIGHT))
+                        .child(
+                            Input::new(&search_input)
+                                .appearance(false)
+                                .focus_bordered(false)
+                                .p_0()
+                                .text_size(px(19.0)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(theme.hint_text))
+                        .child(
+                            if self.state.took_us == 0 {
+                                String::new()
                             } else {
-                                "设置".to_string()
+                                format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
                             }
-                        } else if empty
-                            && self.state.active_body() == &crate::page::PageBody::Plugins
-                        {
-                            "搜索插件…".to_string()
-                        } else if empty {
-                            "搜索应用与文件…".to_string()
-                        } else {
-                            search.clone()
-                        }
-                        .to_string(),
-                    );
+                            .to_string(),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .h(px(INPUT_HEIGHT))
+                .pl(px(INPUT_PADDING_X))
+                .pr(px(INPUT_PADDING_X))
+                .gap_3()
+                .child(
+                    // The flame mark rather than the character: it is the same
+                    // artwork as the app icon, and it picks the light or dark
+                    // variant so it reads on either panel.
+                    gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
+                        theme.appearance,
+                    )))
+                    .w(px(19.0))
+                    .h(px(19.0))
+                    .flex_shrink_0(),
+                )
+                .child({
+                    // Committed text plus any input-method composition, so the
+                    // user sees the pinyin they are still choosing from.
+                    let search = self.state.display_text();
+                    let empty = search.is_empty();
+                    // The caret always occupies its 2px of layout and only its
+                    // colour changes. Appearing and disappearing would shove the
+                    // text sideways twice a second, which is far more distracting
+                    // than the blink itself.
+                    // Only the search box takes typing; a caret on a page label
+                    // would advertise an editable field that does not exist.
+                    let on_home = self.state.is_home()
+                        || self.state.active_body() == &crate::page::PageBody::Plugins;
+                    let caret_color = if self.caret_on && on_home {
+                        color(theme.input_text)
+                    } else {
+                        gpui::rgba(0x00000000)
+                    };
+                    let caret = || {
+                        div()
+                            .w(px(1.5))
+                            .h(px(21.0))
+                            .mx(px(0.5))
+                            .rounded(px(1.0))
+                            .bg(caret_color)
+                    };
 
-                // The text hugs its content so the caret can sit immediately
-                // beside it; the outer row still takes the remaining width.
-                //
-                // An empty box puts the caret *before* the placeholder: the
-                // caret marks where typing lands, and typing lands at the start.
-                let mut row = div().flex_1().flex().items_center();
-                if empty {
-                    row = row.child(caret()).child(label);
-                } else {
-                    row = row.child(label).child(caret());
-                }
-                row
-            })
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(color(theme.hint_text))
-                    .child(
-                        if self.state.took_us == 0 {
-                            String::new()
+                    let label = div()
+                        .text_size(px(19.0))
+                        .text_color(color(if empty {
+                            theme.input_placeholder
                         } else {
-                            format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
-                        }
-                        .to_string(),
-                    ),
-            );
+                            theme.input_text
+                        }))
+                        .child(
+                            if self.state.active_body() == &crate::page::PageBody::Settings {
+                                if self.hotkey_panel.is_some() {
+                                    "插件快捷键".to_string()
+                                } else {
+                                    "设置".to_string()
+                                }
+                            } else if empty
+                                && self.state.active_body() == &crate::page::PageBody::Plugins
+                            {
+                                "搜索插件…".to_string()
+                            } else if empty {
+                                "搜索应用与文件…".to_string()
+                            } else {
+                                search.clone()
+                            }
+                            .to_string(),
+                        );
+
+                    // The text hugs its content so the caret can sit immediately
+                    // beside it; the outer row still takes the remaining width.
+                    //
+                    // An empty box puts the caret *before* the placeholder: the
+                    // caret marks where typing lands, and typing lands at the start.
+                    let mut row = div().flex_1().flex().items_center();
+                    if empty {
+                        row = row.child(caret()).child(label);
+                    } else {
+                        row = row.child(label).child(caret());
+                    }
+                    row
+                })
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(theme.hint_text))
+                        .child(
+                            if self.state.took_us == 0 {
+                                String::new()
+                            } else {
+                                format!("{:.1} ms", self.state.took_us as f64 / 1000.0)
+                            }
+                            .to_string(),
+                        ),
+                )
+        };
 
         let body = self.list_body_height();
         let mut list = div().flex().flex_col().h(px(body));
@@ -1401,10 +1612,41 @@ impl Render for LauncherView {
 
             return div()
                 .id("plugins")
+                .key_context("Launcher LauncherPlugins")
+                .on_action(cx.listener(Self::on_toggle_theme))
                 .track_focus(&self.focus_handle)
                 .on_key_down(
                     cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
                         view.on_key(&event.keystroke, window, cx);
+                    }),
+                )
+                // Delete / ⌘⌫ remove the selected plugin instead of editing
+                // the filter: the search Input's own binding would win at the
+                // same context depth without this later, more specific
+                // binding (see `RemoveSelectedPlugin`).
+                .on_action(cx.listener(
+                    |view: &mut Self,
+                     _: &RemoveSelectedPlugin,
+                     window: &mut Window,
+                     cx: &mut Context<Self>| {
+                        let rows = view.plugin_rows();
+                        let selected = view.state.pages.active().state.selection;
+                        if let Some(PluginListRow::Installed(info)) = plugin_row_at(&rows, selected)
+                        {
+                            view.remove_plugin(&info.id);
+                            view.sync_window_size(window);
+                        }
+                        cx.notify();
+                    },
+                ))
+                // A click on a row or blank space moves focus off the Input;
+                // the next keystroke should keep filtering.
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _event, window, cx| {
+                        if view.search_box_editable() {
+                            view.refocus_search_input(window, cx);
+                        }
                     }),
                 )
                 .flex()
@@ -1486,6 +1728,8 @@ impl Render for LauncherView {
 
             return div()
                 .id("switcher")
+                .key_context("Launcher")
+                .on_action(cx.listener(Self::on_toggle_theme))
                 .track_focus(&self.focus_handle)
                 .on_key_down(
                     cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
@@ -1589,6 +1833,8 @@ impl Render for LauncherView {
 
                 return div()
                     .id("settings-hotkeys")
+                    .key_context("Launcher")
+                    .on_action(cx.listener(Self::on_toggle_theme))
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(
                         |view: &mut Self, event: &KeyDownEvent, window, cx| {
@@ -1645,6 +1891,8 @@ impl Render for LauncherView {
 
             return div()
                 .id("settings")
+                .key_context("Launcher")
+                .on_action(cx.listener(Self::on_toggle_theme))
                 .track_focus(&self.focus_handle)
                 .on_key_down(
                     cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
@@ -1701,12 +1949,18 @@ impl Render for LauncherView {
 
             return div()
                 .id("plugin-page")
+                .key_context("Launcher")
+                .on_action(cx.listener(Self::on_toggle_theme))
                 .track_focus(&self.focus_handle)
                 .on_key_down(
                     cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
                         view.on_key(&event.keystroke, window, cx);
                     }),
                 )
+                // The attached plugin page's own input is still handled by the
+                // launcher (EntityInputHandler below): register it here too,
+                // now that the kit Input only covers the search box.
+                .child(input_canvas)
                 .flex()
                 .flex_col()
                 .w(px(PANEL_WIDTH))
@@ -1802,10 +2056,21 @@ impl Render for LauncherView {
 
         div()
             .id("launcher")
+            .key_context("Launcher")
+            .on_action(cx.listener(Self::on_toggle_theme))
             .track_focus(&self.focus_handle)
             .on_key_down(
                 cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
                     view.on_key(&event.keystroke, window, cx);
+                }),
+            )
+            // Clicking a result row should not leave focus off the search box.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view: &mut Self, _event, window, cx| {
+                    if view.search_box_editable() {
+                        view.refocus_search_input(window, cx);
+                    }
                 }),
             )
             .flex()
@@ -2752,9 +3017,9 @@ impl ListDelegate for SettingsDelegate {
             .h(px(ROW_HEIGHT))
             .px(px(INPUT_PADDING_X))
             .when(selected, |el| el.bg(color(theme.item_selected_bg)))
-            .when(!selected, |el| {
-                el.hover(move |style| style.bg(color(theme.item_selected_bg)))
-            })
+            // ListItem registers its own hover style (list_hover). Adding a
+            // second `.hover` here trips GPUI's "hover style already set"
+            // debug assertion the moment the settings page renders.
             .on_click(move |_e, _window, cx| {
                 view.update(cx, |v, cx| {
                     v.activate_setting(index, cx);
@@ -3458,6 +3723,21 @@ impl LauncherView {
         if let Err(error) = flint_config::persist::save(&path, setting) {
             tracing::warn!(target: "flint", %error, path = %path.display(), "could not save the setting");
         }
+    }
+
+    /// Tab cycles light/dark in Flint. The kit Root binds Tab to focus
+    /// traversal while the search Input binds it to an editing action that a
+    /// single-line field ignores, so a launcher-level binding keeps the key
+    /// reaching the pill instead of vanishing into focus traversal.
+    fn on_toggle_theme(
+        &mut self,
+        _: &ToggleLauncherTheme,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.toggle_appearance();
+        self.persist_look();
+        cx.notify();
     }
 
     /// Persist the appearance and glass as they currently stand.
@@ -4259,8 +4539,15 @@ impl LauncherView {
                     self.pending_hide = true;
                     return;
                 }
-                // Returning home should show recents again, not a stale list.
-                self.refresh_idle();
+                // Returning home shows the restored query's results again;
+                // an empty home box falls back to recents. Clearing the list
+                // regardless would leave the search box full of text above
+                // "没有匹配项" after leaving a page.
+                if self.state.is_home() && !self.state.input.trim().is_empty() {
+                    self.run_query(cx);
+                } else {
+                    self.refresh_idle();
+                }
                 self.sync_width(window);
             }
             Some(Action::OpenSettings) => {
@@ -4284,7 +4571,11 @@ impl LauncherView {
                 }
                 if self.state.close_active_page() {
                     self.save_pages();
-                    self.refresh_idle();
+                    if self.state.is_home() && !self.state.input.trim().is_empty() {
+                        self.run_query(cx);
+                    } else {
+                        self.refresh_idle();
+                    }
                     self.sync_window_size(window);
                 }
             }
@@ -4537,6 +4828,28 @@ pub fn run(
         // component renders. Flint's palette is pushed over the kit theme
         // later, on the first render, through `theme_bridge`.
         gpui_component::init(cx);
+        // The plugin manager's search row is a kit Input, whose own Delete /
+        // ⌘⌫ bindings would edit the filter. A later binding at the same
+        // context depth restores row removal while the plugin manager's root
+        // carries the LauncherPlugins context (RemoveSelectedPlugin).
+        let remove_shortcut = if cfg!(target_os = "macos") {
+            "cmd-backspace"
+        } else {
+            "ctrl-backspace"
+        };
+        cx.bind_keys([
+            KeyBinding::new(
+                "delete",
+                RemoveSelectedPlugin,
+                Some("LauncherPlugins > Input"),
+            ),
+            KeyBinding::new(
+                remove_shortcut,
+                RemoveSelectedPlugin,
+                Some("LauncherPlugins > Input"),
+            ),
+            KeyBinding::new("tab", ToggleLauncherTheme, Some("Launcher")),
+        ]);
         let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
 
         // The menu bar icon. Created on the main thread, before the window, so a
@@ -4983,6 +5296,15 @@ fn controller_tick(
         });
     }
 
+    // Move keyboard focus between the kit search box and the launcher root
+    // when the live surface changed (page switch, first frame after the
+    // search Input was created). Happens here rather than in render: calling
+    // `window.focus` during a render pass re-enters GPUI's draw cycle.
+    let focus_change = state.view.update(cx, |view, cx| view.take_focus_change(cx));
+    if let Some(handle) = focus_change {
+        window.focus(&handle, cx);
+    }
+
     // A prompt that just appeared needs the taller modal window; the flag
     // is set by the prompt drain below, the size applies on this frame.
     let prompt_just_shown = state
@@ -5361,7 +5683,9 @@ fn controller_tick(
         // say the app has no touch bar again, right at the churn moment.
         crate::mac_window::disable_touch_bar();
         cx.activate(true);
-        let handle = state.view.update(cx, |view, _cx| view.focus_handle.clone());
+        let handle = state
+            .view
+            .update(cx, |view, cx| view.active_focus_handle(cx));
         window.activate_window();
         window.focus(&handle, cx);
         window.refresh();
