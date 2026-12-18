@@ -1,5 +1,20 @@
 # 变更日志
 
+## 1.3.12 · 2026-12-18
+
+**gpui-kit 波次 5：Root / 通知 / 输入框 / 对话框与 Lucide 图标；插件窗口与剪贴板体验修复；macOS 27 TouchBar 崩溃兜底。**
+
+- **窗口根挂 kit `Root` + 通知**：启动器与插件窗口都包进 `gpui_component::Root`（透明表面，原手绘面板/圆角/毛玻璃不变）；插件状态提示（已复制到剪贴板、复制失败等）改为 kit `Notification` toast（右下角，按文案分 success/error），输入/筛选会清旧状态避免误弹。
+- **插件窗口搜索行换 kit `Input`**：IME、选区、撤销、粘贴由 kit 引擎接管；点列表行、操作 chip、筛选 chip 或空白处后焦点自动回到输入框；`Esc` 走 kit Escape action 关窗。
+- **图标统一到 Lucide**：`ui_icons` 改为 Flint 名称 → Lucide 映射（49 个名称 + 旧协议名 `puzzlepiece`/`braces`/`gearshape`/`magnifyingglass`）；`kit_assets.rs` 用 `icon_assets!` 显式内嵌默认 101 个组件图标之外的 Lucide 图标并与默认 `Assets` 组合成 `AppAssets`；标题栏图钉 emoji 换 Lucide `Pin`/`PinOff`；设置页、页签条、通知、权限提示、安装警告全部 Lucide。
+- **权限确认 / 安装确认 / 更新提示 → kit `AlertDialog`**：控制器 tick 把提示状态镜像为 Root 对话框；权限确认用自定义 footer（拒绝 / 始终允许 / 允许一次），更新与安装用默认 footer（本地化按钮文案）；Enter/Esc 由对话框 Confirm/Cancel 绑定处理，launcher 在提示期间忽略按键；对话框仅在窗口可见时打开，重新唤起时重开以把焦点落在对话框上；窗口在提示期间预留 440px。
+- **设置页与插件管理列表**：设置行与插件管理列表改用 gpui-kit `List`（虚拟滚动、选中高亮、键盘导航来自组件）；修复 kit `List` 把子元素竖排的问题与插件管理 List 高度塌陷空白。
+- **主题桥接修复**：`theme_bridge::unpack` 按 Flint 的 `0xRRGGBBAA` 读取（此前误按 ARGB，选中行背景渲染成不透明亮黄）；选中背景调淡为白色 4% alpha。
+- **插件列表**：行统一 48px 高（kit List 统一测量，混合高度会重叠），图片条目 40px 块状缩略图，标题/副标题/操作单行排列；行内动作 chip（删除）可点击并发送带 item id 的 action，按压时间戳抑制行 confirm 误触发复制。
+- **插件窗口控件**：标题栏新增图钉按钮（仅 view 声明 pin/unpin 时显示，发送正确 action），激活状态用 accent 背景；拖拽区收窄到标题左侧，点击窗口控件不再触发窗口移动。
+- **剪贴板插件**（配套提交）：点击历史行复制不再改变顺序；复制成功 toast 提示；输入/筛选清状态；默认窗口 560×360；热键改为聚焦已有窗口。
+- **macOS 27 TouchBar finder 崩溃兜底**：`touchbar_guard.m` + `build.rs` 用 `@try/@catch` 包裹 `_NSTouchBarFinderObservation invalidate`（关闭插件窗口时系统会移除未注册的 KVO 观察者抛 NSRangeException 导致进程 abort）；窗口创建处补 `disable_touch_bar_for_window`；Windows 补 stub。
+
 ## 1.3.11 · 2026-12-18
 
 **gpui-kit 迁移四波全部落地，编辑器错误提示修复。**

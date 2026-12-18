@@ -62,9 +62,12 @@
 插件不能画像素，只能返回结构化内容（文本 / 列表 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
 
 - **两种呈现**：附着在启动器里，或开自己的 OS 窗口。设置里可切换，插件代码不用改。
-- **窗口有自己的输入区**，和搜索框互不影响。搜索框永远是搜索框。
-- **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走。
+- **窗口有自己的输入区**（gpui-kit `Input`：IME、选区、撤销、粘贴），和搜索框互不影响；点列表行/筛选/空白处后焦点自动回到输入框。
+- **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走；右上角图钉（Lucide `pin` / `pin-off`）可把窗口置顶。
 - 输入事件 80 ms 防抖后发给插件，传**全量文本**；插件慢或超时不闪屏，保留上一次结果。
+- 列表行统一 48px 高、图片条目 40px 块状缩略图；行内动作（如「删除」）可点击且不触发整行确认。
+- 插件状态提示（如「已复制到剪贴板」）以 gpui-kit `Notification` toast 浮在窗口右下角，不再占用工具栏。
+- 权限确认、安装确认与更新提示都是 gpui-kit `AlertDialog` 对话框（`Enter` 确认、`Esc` 取消）。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 插件能做事了
 
@@ -78,7 +81,7 @@
 - 身份由**宿主指定**，插件不能在请求里自称是谁。
 - 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
 - 每一次请求都进审计日志，**包括被拒绝的**。
-- 高风险能力（删除、执行命令）每次都要用户确认；确认界面还没做，所以目前一律拒绝。
+- 高风险能力（删除、执行命令）每次都要用户确认——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
 - 当前可用：`storage.kv`（插件私有键值存储，有大小上限）、`ui.window`。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
@@ -239,24 +242,26 @@ capabilities = ["ui.window", "storage.kv"]
 
 ### 界面图标
 
-49 枚 24x24 线条图标，明暗各一套，覆盖功能入口、文件对象与常见文件格式。矢量源在 [packaging/brand/](packaging/brand/)，生成物在 [packaging/icons/ui-dark/](packaging/icons/ui-dark) 与 [ui-light/](packaging/icons/ui-light)。
+界面功能图标统一使用 **Lucide**（经 gpui-kit 的 `Icon` 组件与 `gpui-kit-assets` 资产渲染，跟随主题文字色着色）。Flint 的历史图标名（`settings`、`folder`、`doc`、`warning`…）在 `ui_icons::lucide` 中映射到 Lucide 图标，插件通过 `Icon::Symbol` 指名的旧协议名（`puzzlepiece` / `braces` / `gearshape` / `magnifyingglass`）继续有效。
+
+gpui-kit 默认资产只带 101 个组件图标；Flint 额外用到的 Lucide 图标在 `crates/flint-ui/src/kit_assets.rs` 中用 `icon_assets!` 显式内嵌，并与默认 `Assets` 组合成 `AppAssets` 作为应用资产源。
 
 落在这些地方：
 
-| 位置 | 用到的图标 |
+| 位置 | 图标 |
 | --- | --- |
-| 结果行 | 按扩展名取 doc / txt / pdf / sheet / slides / image / video / audio / archive / code / config / font / link / db / package / executable；文件夹取 folder |
-| 应用包 | **保留系统图标** —— 真实的 .app 图标比任何通用图形都好看 |
-| 设置页 | power、sun / moon、layers、window |
-| 页面标签 | search、window |
-| 通知 | check、warning、error、info |
-| 权限提示 | shield |
+| 结果行 | 按类型取 `folder` / `file` / `doc` / `txt` / `pdf` / `sheet` / `slides` / `image` / `video` / `audio` / `archive` / `code` / `config` / `font` / `link` / `db` / `package` / `executable`；应用包保留系统图标 |
+| 设置页 | `power`、`sun` / `moon`、`layers`、`refresh`、`font`、`keyboard` |
+| 页面标签 | `search`、`window` |
+| 通知 | `info`、`check`、`warning`、`error` |
+| 权限提示 | `shield` |
+| 窗口控件 | `pin` / `pin-off`、最小化 / 关闭（kit 组件图标） |
 
-插件通过 Icon::Symbol 指名要哪一枚，名字就是文件名（plugin、settings、config……）。全部编译进二进制：少一张图是编译错误，而不是界面上的空洞。
+品牌图形（火焰标志、应用图标、托盘模板图）仍是自绘矢量，生成物在 `packaging/icons/`，**改图标改 SVG，不要改 PNG**。
 
 ### 一个教训
 
-品牌包里附带的 PNG **右下角烧了「AI 生成」水印**，而 SVG 是干净的。所以这些图标不是直接拷贝，而是从矢量重新渲染——见 [`scripts/build-icons.sh`](scripts/build-icons.sh)。
+品牌包里附带的 PNG **右下角烧了「AI 生成」水印**，而 SVG 是干净的。所以品牌图标不是直接拷贝，而是从矢量重新渲染——见 [`scripts/build-icons.sh`](scripts/build-icons.sh)。
 
 GPUI 的图片是 **BGRA** 不是 RGBA。忘了换通道不会报错，只会把橙色火焰渲染成蓝色。
 
@@ -305,7 +310,7 @@ crates/
   flint-platform/   平台边界：扫描、数据目录、单实例锁、原生窗口
   flint-host/       Provider 注册表、查询引擎、能力网关、审计
   flint-config/     TOML 配置、快捷键解析与匹配
-  flint-ui/         主题、视图状态机、GPUI 窗口、图标、热键、双击 Shift
+  flint-ui/         主题、视图状态机、GPUI 窗口、gpui-kit 组件桥接（Root/List/Input/Editor/AlertDialog）、Lucide 图标、热键、双击 Shift
   flint-app/        flint 命令行
 plugins/
   flint-plugin-files/  内置文件搜索插件（Provider 参考实现）
