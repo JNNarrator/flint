@@ -18,8 +18,8 @@
 |---|---|---|
 | 1 | 主题桥接 + 原子组件（Button/Icon） | ✅ 已提交 `30de572` |
 | 2a | `View::List` → kit `List` + ListDelegate | ✅ 已提交 `30de572` |
-| 2b | 设置页表单组件 | ⏸ 评估后不做（kit Form/Field 是数据录入组件，与「点击整行切换」的开关行语义不匹配；搜索框是标志性自绘体验不换） |
-| 3 | 插件管理列表 / modal | ⏸ 评估后缓做（嵌在 LauncherView 里、选中滚动是手写纯函数，回调要穿回启动器复杂状态，风险高收益低） |
+| 2b | 设置页表单组件 | ✅ 已落地（`908433c`）：SettingsDelegate + kit List，ListItem on_click 触发 activate_setting；选中高亮来自 kit，键盘导航保留 on_settings_key |
+| 3 | 插件管理列表 / modal | ✅ 已落地（`908433c`）：PluginManagerDelegate + kit List，两 section（已安装/可安装）+ section header，虚拟滚动与选中高亮来自 kit；行渲染通过 view 调用现有 plugin_row/available_plugin_row |
 | 4 | 编辑器（方案 A） | ✅ spike + 增量 1（`9aff06c`）+ 增量 2/3（`70adf2b`）落地：kit `Editor` 接管面板（-790 行）、closer 反缩进补齐（`InputEditsEvent` 后处理 + 纯函数单测）、双栏滚动跟随恢复（kit 滚动 API）、`Cmd+F`/`Esc` 走 kit action 分发。剩余：反缩进的真机手测（模拟按键与用户应用冲突，已停） |
 
 ## 波次 1+2 落地内容（`30de572`）
