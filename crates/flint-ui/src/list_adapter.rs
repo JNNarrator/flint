@@ -49,6 +49,10 @@ pub struct PluginListDelegate {
     rows: Vec<Row>,
     /// The host palette. Refreshed by the view.
     theme: Theme,
+    /// When a row's own action chip was pressed (e.g. 删除). The List turns
+    /// any click inside a row into its confirm (the primary action), so a
+    /// recent press tells `confirm` the click belonged to the chip instead.
+    action_press: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
 }
 
 impl PluginListDelegate {
@@ -67,6 +71,7 @@ impl PluginListDelegate {
                     selected: None,
                     rows: Vec::new(),
                     theme: Theme::dark(),
+                    action_press: std::rc::Rc::new(std::cell::Cell::new(None)),
                 },
                 window,
                 cx,
@@ -129,6 +134,9 @@ impl ListDelegate for PluginListDelegate {
     ) -> Option<ListItem> {
         let row = self.row(ix)?;
         let theme = self.theme;
+        let row_id = row.id;
+        let action_press = self.action_press.clone();
+        let view_weak = self.view.clone();
         // ListItem wraps its children in a block div, which stacks them
         // vertically. One row-direction child is what puts the icon, the text
         // and the row actions on a single line.
@@ -194,8 +202,12 @@ impl ListDelegate for PluginListDelegate {
         content = content.child(texts);
 
         for action in &row.actions {
+            let action_id = action.id.clone();
+            let view = view_weak.clone();
+            let press = action_press.clone();
             content = content.child(
                 div()
+                    .id(format!("plugin-list-action-{}-{}", row.id, action.id))
                     .flex_shrink_0()
                     .cursor_pointer()
                     .px(px(6.0))
@@ -203,7 +215,20 @@ impl ListDelegate for PluginListDelegate {
                     .rounded(px(5.0))
                     .text_size(px(11.0))
                     .text_color(color(theme.accent))
-                    .child(action.title.clone()),
+                    .child(action.title.clone())
+                    .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, _cx| {
+                        // Remember that this press belongs to the chip so the
+                        // row's confirm (primary copy) is skipped on mouse-up.
+                        press.set(Some(std::time::Instant::now()));
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        if let Some(view) = view.upgrade() {
+                            let action_id = action_id.clone();
+                            view.update(cx, |view, _cx| {
+                                view.send_action_silent(Some(action_id), Some(row_id));
+                            });
+                        }
+                    }),
             );
         }
         Some(
@@ -251,6 +276,13 @@ impl ListDelegate for PluginListDelegate {
         _window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
+        // A click on a row's own action chip (e.g. 删除) is the action, not
+        // the row's primary confirm. The chip's press left a timestamp.
+        if let Some(pressed) = self.action_press.replace(None)
+            && pressed.elapsed() < std::time::Duration::from_millis(400)
+        {
+            return;
+        }
         let Some(ix) = self.selected else {
             return;
         };
