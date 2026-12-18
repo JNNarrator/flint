@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 /// Bumped to 4 when pinyin aliases (ASCII spellings of Chinese app names) were
 /// added. An older index simply fails to load, which makes the app rebuild
 /// rather than silently lacking the new search terms.
-const MAGIC: &[u8; 8] = b"FLNTSLB4";
+const MAGIC: &[u8; 8] = b"FLNTSLB5";
 /// One record per entry, written field by field, little-endian.
 const NODE_BYTES: usize = 20;
 
@@ -91,6 +91,24 @@ fn rank(hits: &mut Vec<Hit>) {
     });
 }
 
+/// Case-insensitive equality for one candidate against the query. ASCII
+/// names (the common case) fold without allocating.
+fn same_text(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+/// Whether `name` ends in `.ext` (either case), as a file name and not a
+/// dot-prefixed one.
+fn has_extension(name: &str, ext: &str) -> bool {
+    name.len() > ext.len() + 1
+        && name.as_bytes()[name.len() - ext.len() - 1] == b'.'
+        && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+}
+
 /// How much to distrust a match purely because of where it lives.
 ///
 /// Indexing the whole disk is the right default - people keep things in
@@ -132,6 +150,19 @@ fn path_penalty(dir: &str) -> i16 {
     }
     if dir.starts_with("/System/") {
         return HARD;
+    }
+    // Windows has the same trees under drive roots. Only the top of the drive
+    // counts: `\Windows\` anywhere would also hit the Start Menu, which lives
+    // under `Microsoft\Windows` and is exactly what someone is searching.
+    let bytes = dir.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+        let top = dir[3..].split('\\').next().unwrap_or("");
+        if top.eq_ignore_ascii_case("Windows") || top.eq_ignore_ascii_case("$Recycle.Bin") {
+            return HARD;
+        }
+        if top.eq_ignore_ascii_case("ProgramData") {
+            return SOFT;
+        }
     }
     0
 }
@@ -509,18 +540,7 @@ impl SlabIndex {
             let Some(base) = crate::ranking::fuzzy_score_ci(name, needle) else {
                 continue;
             };
-
-            let mut score = base as f32;
-            // Applications are what a launcher is for. A directory that happens
-            // to be called "chrome" is a better *string* match than
-            // "Google Chrome.app", so the type bonus has to be decisive.
-            match self.kind(node) {
-                Kind::App => score += 120.0,
-                Kind::Dir => score += 4.0,
-                Kind::File => {}
-            }
-            // Where the file lives matters as much as what it is called.
-            score -= self.dir_penalty[self.parent(node) as usize] as f32;
+            let score = self.score_match(node, name, needle, base);
             hits.push(Hit { node, score });
 
             // Stop scoring once the candidate cap is reached. The substring
@@ -555,19 +575,51 @@ impl SlabIndex {
         let (off, len) = self.name_span(node);
         let name = std::str::from_utf8(&self.names[off..off + len]).ok()?;
         let base = crate::ranking::fuzzy_score_ci(name, needle)?;
+        Some(self.score_match(node, name, needle, base))
+    }
+
+    /// Turn a name's letter score into the score the list is ordered by:
+    /// type bonus, name rules, location penalty.
+    ///
+    /// Shared by the prefix view and the substring scan, so a query ranks
+    /// the same whichever of the two paths it takes.
+    fn score_match(&self, node: u32, name: &str, needle: &str, base: i32) -> f32 {
         let mut score = base as f32;
-        match self.kind(node) {
+        // Applications are what a launcher is for. A directory that happens
+        // to be called "chrome" is a better *string* match than
+        // "Google Chrome.app", so the type bonus has to be decisive.
+        let kind = self.kind(node);
+        match kind {
             Kind::App => score += 120.0,
             Kind::Dir => score += 4.0,
             Kind::File => {}
         }
         // A name that is nothing but the query ("a", "chrome") is almost never
         // what was meant: it is a build artefact or a vendored folder.
-        if len == needle.len() {
+        if name.len() == needle.len() {
             score -= 30.0;
         }
+        // Of two entries that both contain the query, the one the query
+        // spells outright is what was meant: "zcode" names `Zcode.exe`, it
+        // only occurs in `zcode-python.exe`. Their letter scores are equal
+        // (the first five characters are the same), so without this the
+        // order fell to index position. Only a name with an extension
+        // counts: a bare `zcode` folder is the artefact the rule above
+        // distrusts.
+        let stem = Path::new(name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(name);
+        if stem.len() != name.len() && same_text(stem, needle) {
+            score += 60.0;
+        }
+        // And between a program and a shortcut of the same name, the program.
+        if kind == Kind::App && has_extension(name, "exe") {
+            score += 10.0;
+        }
+        // Where the file lives matters as much as what it is called.
         score -= self.dir_penalty[self.parent(node) as usize] as f32;
-        Some(score)
+        score
     }
 
     /// Prefix search: binary-search the sorted view for the range of names that
@@ -854,6 +906,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_system_folders_rank_below_the_rest() {
+        // Only the top of a drive counts: the Start Menu lives under
+        // `Microsoft\Windows` and must not be punished for it.
+        let windows = path_penalty(r"C:\Windows\System32");
+        let program_data = path_penalty(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs");
+        assert!(windows > program_data, "{windows} vs {program_data}");
+        assert!(program_data > 0);
+        assert_eq!(path_penalty(r"C:\Program Files\OpenIDEA"), 0);
+        assert_eq!(
+            path_penalty(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu"),
+            0
+        );
+        assert_eq!(path_penalty(r"D:\proj\Windows\out"), 0);
+        assert_eq!(path_penalty(r"C:\$Recycle.BIN\S-1-5-21"), windows);
+    }
+
+    #[test]
     fn search_finds_and_ranks() {
         let index = index_with(&[("report.md", Kind::File), ("Report.app", Kind::App)]);
         let hits = index.search("rep", 10);
@@ -866,6 +935,25 @@ mod tests {
         let index = index_with(&[("README.md", Kind::File)]);
         assert_eq!(index.search("readme", 5).len(), 1);
         assert_eq!(index.search("ReAdMe", 5).len(), 1);
+    }
+
+    #[test]
+    fn the_name_the_query_spells_outright_wins() {
+        // "zcode" is the whole name of one program and the start of another's.
+        let index = index_with(&[("zcode-python.exe", Kind::App), ("Zcode.exe", Kind::App)]);
+        let hits = index.search("zcode", 10);
+        assert_eq!(index.name(hits[0].node), "Zcode.exe");
+
+        // A program outranks a shortcut of the same name.
+        let index = index_with(&[("Zcode.lnk", Kind::App), ("Zcode.exe", Kind::App)]);
+        let hits = index.search("zcode", 10);
+        assert_eq!(index.name(hits[0].node), "Zcode.exe");
+
+        // An exactly named file still loses to a program that only contains
+        // the query: the type bonus is the larger signal.
+        let index = index_with(&[("zcode.md", Kind::File), ("zcode-python.exe", Kind::App)]);
+        let hits = index.search("zcode", 10);
+        assert_eq!(index.name(hits[0].node), "zcode-python.exe");
     }
 
     #[test]

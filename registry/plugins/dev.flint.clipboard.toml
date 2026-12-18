@@ -3,9 +3,9 @@ id = "dev.flint.clipboard"
 name = "剪贴板"
 summary = "剪贴板历史：文字与图片、来源应用、搜索筛选、置顶窗口、独立全局快捷键"
 repo = "https://github.com/JNNarrator/flint-plugin-clipboard"
-version = "0.2.0"
-release = "v0.2.0"
-commit = "462edc9"
+version = "0.3.1"
+release = "v0.3.1"
+commit = "fc13614"
 protocol = 1
 license = "MIT"
 maintainer = "JNNarrator"
@@ -13,15 +13,15 @@ capabilities = ["ui.window", "clipboard.read", "clipboard.write", "clipboard.wat
 
 [[assets]]
 platform = "macos-aarch64"
-file = "dev.flint.clipboard-0.2.0-macos-universal.flintplugin"
-sha256 = "6fe052ed90b5054e8d3e2cd8debbcef9eb26251811b261db4907d9e1ffacf2ac"
+file = "dev.flint.clipboard-0.3.1-macos-universal.flintplugin"
+sha256 = "84e92732cb38710fb3e31c928d60aebc74adb0967f6f2e3028da2e0cb9943b65"
 
 [[assets]]
 platform = "macos-x86_64"
-file = "dev.flint.clipboard-0.2.0-macos-universal.flintplugin"
-sha256 = "6fe052ed90b5054e8d3e2cd8debbcef9eb26251811b261db4907d9e1ffacf2ac"
+file = "dev.flint.clipboard-0.3.1-macos-universal.flintplugin"
+sha256 = "84e92732cb38710fb3e31c928d60aebc74adb0967f6f2e3028da2e0cb9943b65"
 
 [[assets]]
 platform = "windows-x86_64"
-file = "dev.flint.clipboard-0.2.0-windows-x86_64.flintplugin"
-sha256 = "8a0632357ba1346f8af558c6c15bde904f8eb804412439b103216cd5f5c2e1b9"
+file = "dev.flint.clipboard-0.3.1-windows-x86_64.flintplugin"
+sha256 = "2fd65bfba7d4f61375813cd2b363e9c943f1b91bcf1796a0d8807486f1cf277b"

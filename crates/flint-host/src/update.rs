@@ -196,7 +196,12 @@ pub fn download_installer(
         .ok_or_else(|| UpdateError::NoAsset(platform.to_string()))?;
     std::fs::create_dir_all(dest_dir)?;
     let path = dest_dir.join(&asset.name);
-    flint_platform::fetch::to_file(&asset.browser_download_url, &path)?;
+    // curl leaves whatever it had fetched when the clock runs out. A half
+    // installer under the real name is worse than no file at all.
+    if let Err(error) = flint_platform::fetch::to_file(&asset.browser_download_url, &path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
 
     let mut verified = false;
     if let Some(checksums) = release.checksums() {

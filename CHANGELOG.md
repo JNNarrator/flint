@@ -1,5 +1,24 @@
 # 变更日志
 
+## 1.3.13 · 2026-12-19
+
+**Windows 手测回归修复：全盘应用搜索与系统自带项、开机启动、字号设置、窗口拖动、原生剪贴板与实时刷新的剪贴板窗口、Windows 应用图标、丢输入修复。**
+
+- **应用搜索（Windows）**：`full_disk_roots()` 之前只扫 `/`（当前盘的根），C 盘整个没进索引，`AppData` 被剪枝也把用户级开始菜单挡在外面。改为全部固定盘 + 用户开始菜单；watcher 与扫描共用同一套剪枝/分类规则（按相对根的路径判断）；新增 Windows 系统目录剪枝（`WinSxS`/`Prefetch`/`SoftwareDistribution` 等）；`path_penalty` 认盘根下的 `Windows`/`$Recycle.Bin`/`ProgramData`。索引格式升到 `FLNTSLB5`（旧索引自动重建）。
+- **Windows 自带项**：新 `flint_platform::system`（系统位置 + 工具表，按本机实际存在的程序过滤，标题随系统 UI 语言，别名含中/英/拼音）+ `flint_ui::system_provider`：控制面板、此电脑、网络、回收站、任务管理器、设备管理器、服务、注册表编辑器、计算器等可搜可开。
+- **排序**：`SlabIndex::score_match`（前缀视图与子串扫描共用）给「文件名词干与查询完全相等」+60 分、`.exe` 比同名 `.lnk` +10 分——搜 `zcode` 现在 `Zcode.exe` 排第一（`zcode-python.exe` 之后）。
+- **Windows 应用图标**：新 `flint_platform::icon_win` 用 `SHGetFileInfoW` + GDI 取 `.exe`/`.lnk`/`.appref-ms` 的图标转 PNG；`IconCache` 线程安全化，后台线程提取、tick 唤醒刷新，未就绪先显示通用应用字形。
+- **路径前缀**：`platform::plain_path` 去掉 watcher 根被 `canonicalize()` 带来的 `\\?\`；索引与结果路径显示为普通路径。
+- **开机启动（Windows）**：读 `StartupApproved\Run`，被任务管理器关掉时显示「被系统禁用」，重新开启一并恢复；登录项为 `"flint.exe" gui --autostart`（隐藏启动等热键）；GUI 独占控制台时释放它；设置页切换后标签即时刷新。
+- **字号设置**：`←`/`→`（或 `-`/`=`）沿 11–20 档位步进，行内 `−`/`+` 按钮（数字居中），也可直接输入数字回车；提示改为 2.5 秒自动消失，换页/隐藏时清除。
+- **窗口拖动（Windows）**：搜索行与插件窗标题栏补 `window_control_area(Drag)`。
+- **丢输入修复**：每帧回调持着 GPUI `App` 借用时调用原生窗口函数（`ShowWindow`/`SetForegroundWindow`）或起进程（`cmd /C start`、`clip`、PowerShell）会泵 Win32 消息队列，把排队的输入重入分发后丢弃（手测日志 20 次 `RefCell already borrowed`）。原生 show/hide 改到 `foreground_executor`，打开/定位路径放独立线程。
+- **剪贴板（宿主，Windows）**：新 `clipboard_win` 直接走 Win32 `CF_UNICODETEXT`/`CF_DIB`/`PNG` 读写（取代 PowerShell `GetText` / `clip.exe`，修中文乱码与回读字节漂移）；`clipboard.write` 返回写后的剪贴板序号 `sequence`。
+- **剪贴板插件 0.3.x**：按 `sequence` 识别自身回声（点历史复制不再多出一条）；`LauncherItem` 新增 `caption` 字段，「来自 xxx」占固定列并与时间列一起固定列宽对齐；新复制到达时清掉旧「已复制到剪贴板」提示。插件 v0.3.1（双平台包）。
+- **剪贴板窗口实时刷新**：协议 `WindowEventKind::Refresh`；宿主在 `clipboard_event` 送达后置 refresh 标志，分离插件窗口的 worker 轮询到后发 `Refresh` 事件并应用新视图（保留当前搜索/筛选）。
+- **界面细节**：页面条目标签下移 2px 并定高（选中下划线不再顶字）；混合来源结果高度计入分组标题；`recents.json` 文件名恢复（自动迁移被误改的 `·ents.json`）；检查更新：本平台无资产时不弹窗、下载失败清理半截文件、安装包下载超时 900s。
+- **插件**：jsonfmt v0.3.0 补 Windows x86_64 包（双平台发布流程）；剪贴板 v0.3.1。
+
 ## 1.3.12 · 2026-12-18
 
 **gpui-kit 波次 5：Root / 通知 / 输入框 / 对话框与 Lucide 图标；插件窗口与剪贴板体验修复；macOS 27 TouchBar 崩溃兜底。**

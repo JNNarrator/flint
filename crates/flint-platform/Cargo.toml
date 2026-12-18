@@ -7,10 +7,12 @@ license.workspace = true
 repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-base64 = { workspace = true }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_Memory", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_System_Com"] }
 dirs = "6"
 winreg = "0.55"
+# The clipboard speaks DIB and PNG; the image crate encodes one and decodes
+# the other so a pasted image stays byte-stable.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(not(windows))'.dependencies]
 dirs = "6"

@@ -95,6 +95,14 @@ impl Engine {
         }
     }
 
+    /// Whether the provider behind `source` has something new for an open
+    /// window to show (see [`Provider::take_window_refresh`]). True once.
+    pub fn take_window_refresh(&self, source: &str) -> bool {
+        self.registry
+            .get(source)
+            .is_some_and(|provider| provider.take_window_refresh())
+    }
+
     /// Detect a `keyword rest` query.
     ///
     /// The space is required: without it, typing "f" on the way to "finder"
@@ -310,6 +318,36 @@ mod tests {
         // Unknown sources are a no-op.
         engine.close_window("dev.gone", 1);
         assert_eq!(*closed.lock().unwrap(), vec![42]);
+    }
+
+    /// A provider that reports one out-of-band change, then nothing.
+    struct Changed(std::sync::atomic::AtomicBool);
+
+    impl Provider for Changed {
+        fn id(&self) -> &str {
+            "dev.test.changed"
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            Vec::new()
+        }
+        fn take_window_refresh(&self) -> bool {
+            self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+    }
+
+    #[test]
+    fn a_window_refresh_is_reported_once_per_change() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry.register(Arc::new(Changed(std::sync::atomic::AtomicBool::new(true))));
+        let engine = Engine::new(registry);
+
+        assert!(engine.take_window_refresh("dev.test.changed"));
+        assert!(
+            !engine.take_window_refresh("dev.test.changed"),
+            "the host asks once per change"
+        );
+        // Unknown sources and providers that never push anything: nothing.
+        assert!(!engine.take_window_refresh("dev.gone"));
     }
 
     struct Keyworded(&'static str, &'static str);

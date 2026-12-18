@@ -23,6 +23,9 @@ pub enum AutostartState {
     /// Registered, but the user has to approve it in System Settings. Only
     /// macOS has this state.
     RequiresApproval,
+    /// Registered, but switched off in Task Manager's startup list, which
+    /// Windows obeys over the registration itself. Only Windows has this.
+    DisabledBySystem,
     /// This build cannot manage autostart, with the reason.
     Unsupported(String),
 }
@@ -38,6 +41,7 @@ impl AutostartState {
             AutostartState::Enabled => "开",
             AutostartState::Disabled => "关",
             AutostartState::RequiresApproval => "待授权",
+            AutostartState::DisabledBySystem => "被系统禁用",
             AutostartState::Unsupported(_) => "不可用",
         }
     }
@@ -186,23 +190,46 @@ mod platform {
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const VALUE_NAME: &str = "Flint";
+    /// Where Task Manager's startup list keeps the user's verdict. An entry
+    /// can sit in `Run` and still never start: disabling it there records a
+    /// value here, and Explorer obeys this key over `Run`.
+    const APPROVAL_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    /// The record Windows writes for an enabled startup entry. A disabled one
+    /// is the same with a first byte of 3.
+    const APPROVED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const SUPPRESSED: u8 = 3;
 
     pub fn state() -> AutostartState {
         match read_value() {
-            Ok(Some(_)) => AutostartState::Enabled,
-            Ok(None) => AutostartState::Disabled,
-            Err(error) => AutostartState::Unsupported(error.to_string()),
+            Ok(Some(_)) => {}
+            Ok(None) => return AutostartState::Disabled,
+            Err(error) => return AutostartState::Unsupported(error.to_string()),
         }
+        if read_approval().is_some_and(|record| record.first() == Some(&SUPPRESSED)) {
+            return AutostartState::DisabledBySystem;
+        }
+        AutostartState::Enabled
     }
 
     pub fn set(enabled: bool) -> Result<(), AutostartError> {
         if enabled {
             let exe =
                 std::env::current_exe().map_err(|error| AutostartError::Os(error.to_string()))?;
-            write_value(&format!("\"{}\"", exe.display()))
+            // `gui --autostart`: the launcher with no panel on screen, waiting
+            // for its hotkey. Without the flag a plain `flint.exe` would also
+            // open the window over whatever the user was doing at login.
+            write_value(&format!("\"{}\" gui --autostart", exe.display()))?;
+            // Re-enabling has to undo the Task Manager verdict as well, or the
+            // entry is registered and still ignored. No verdict means enabled.
+            if read_approval().is_some_and(|record| record.first() == Some(&SUPPRESSED)) {
+                write_approval(&APPROVED)?;
+            }
         } else {
-            delete_value()
+            delete_value()?;
+            let _ = delete_approval();
         }
+        Ok(())
     }
 
     fn read_value() -> Result<Option<String>, AutostartError> {
@@ -239,6 +266,52 @@ mod platform {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let Ok(key) = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) else {
             // No key at all means nothing to remove.
+            return Ok(());
+        };
+        match key.delete_value(VALUE_NAME) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AutostartError::Os(error.to_string())),
+        }
+    }
+
+    fn read_approval() -> Option<Vec<u8>> {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        hkcu.open_subkey(APPROVAL_KEY)
+            .ok()?
+            .get_raw_value(VALUE_NAME)
+            .ok()
+            .map(|value| value.bytes)
+    }
+
+    fn write_approval(record: &[u8]) -> Result<(), AutostartError> {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+        use winreg::{RegValue, enums::RegType};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey_with_flags(APPROVAL_KEY, KEY_SET_VALUE)
+            .map_err(|error| AutostartError::Os(error.to_string()))?;
+        key.set_raw_value(
+            VALUE_NAME,
+            &RegValue {
+                bytes: record.to_vec(),
+                vtype: RegType::REG_BINARY,
+            },
+        )
+        .map_err(|error| AutostartError::Os(error.to_string()))
+    }
+
+    fn delete_approval() -> Result<(), AutostartError> {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(key) = hkcu.open_subkey_with_flags(APPROVAL_KEY, KEY_SET_VALUE) else {
             return Ok(());
         };
         match key.delete_value(VALUE_NAME) {

@@ -14,18 +14,18 @@ use flint_protocol::ActionKind;
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image,
     ImageSource, KeyBinding, KeyDownEvent, Keystroke, ParentElement, Render, SharedString,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, img, point, prelude::*, px, size,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions, div, img, point, prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
 use crate::theme::{Theme, rgba};
-use gpui_component::Sizable;
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{AlertDialog, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
+use gpui_component::{IconName, Sizable};
 
 // The launcher's plugin manager keeps its row-removal key even though the
 // search box is now a kit Input whose own Delete / ⌘⌫ bindings would otherwise
@@ -113,17 +113,33 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The font sizes the settings page cycles through: the common readable
-/// steps, small enough to walk with Enter rather than a separate stepper UI.
+/// The font sizes the settings page steps through: the common readable sizes.
+/// Left/Right (or `-`/`=`) walk them one step at a time; a typed number lands
+/// anywhere in their range.
 const FONT_STEPS: &[u32] = &[11, 12, 13, 14, 15, 16, 18, 20];
 
-/// The next size in the cycle, wrapping around at the top.
-fn next_font_size(current: u32) -> u32 {
-    FONT_STEPS
-        .iter()
-        .find(|&&size| size > current)
-        .copied()
-        .unwrap_or(FONT_STEPS[0])
+/// The settings rows whose value is one of the two font sizes: the editor's
+/// and the tree's, in that order.
+fn is_font_row(index: usize) -> bool {
+    matches!(index, 4 | 5)
+}
+
+/// One step up or down the ladder. The ends are hard stops: stepping past the
+/// largest size used to wrap around to the smallest, which turned "a little
+/// bigger" into "tiny".
+fn stepped_font_size(current: u32, up: bool) -> u32 {
+    let mut steps = FONT_STEPS.iter().copied();
+    let found = if up {
+        steps.find(|size| *size > current)
+    } else {
+        steps.rev().find(|size| *size < current)
+    };
+    found.unwrap_or(current)
+}
+
+/// A typed size, held to the ladder's range.
+fn typed_font_size(raw: u32) -> u32 {
+    raw.clamp(FONT_STEPS[0], FONT_STEPS[FONT_STEPS.len() - 1])
 }
 
 pub struct LauncherView {
@@ -148,7 +164,10 @@ pub struct LauncherView {
     /// Resolved during `run_query`, never during `render`: the AppKit call
     /// behind it re-enters the run loop, and GPUI panics with "RefCell already
     /// borrowed" if that happens inside a render pass.
-    icons: crate::icons::IconCache,
+    /// Shared with the Windows icon worker, which answers into it.
+    icons: std::sync::Arc<crate::icons::IconCache>,
+    /// The Windows icon worker: requests go out on it, wake-ups come back.
+    icon_worker: Option<crate::icons::IconWorker>,
     /// Icons aligned with `state.results`, so rendering is a plain lookup.
     row_icons: Vec<Option<RowIcon>>,
     /// How many plugins contributed to the current results. Section headers
@@ -172,10 +191,10 @@ pub struct LauncherView {
     pending_show: bool,
     /// Cached autostart state.
     ///
-    /// Reading it runs `launchctl list`, which is a process spawn - far too
-    /// expensive to do per frame. It is refreshed when the settings page opens
-    /// and after a toggle, which are the only moments it can change while the
-    /// launcher is on screen.
+    /// Reading it runs `launchctl list` on macOS, which is a process spawn -
+    /// far too expensive to do per frame. It is refreshed when the settings
+    /// page opens and after a toggle, which are the only moments it can
+    /// change while the launcher is on screen.
     autostart: flint_platform::autostart::AutostartState,
     /// Recently opened pages, shown when the query is empty.
     recents: crate::recents::Recents,
@@ -228,6 +247,9 @@ pub struct LauncherView {
         Option<std::sync::mpsc::Receiver<Result<flint_host::update::Downloaded, String>>>,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
+    /// A font size being typed on the settings page: the row and the digits
+    /// so far. Committed by Enter, dropped by anything else that moves on.
+    font_edit: Option<(usize, String)>,
     /// Plugin windows that live in their own OS window.
     ///
     /// They are not pages: their content is not rendered here, and the strip
@@ -507,6 +529,8 @@ impl LauncherView {
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()
             .register(Arc::new(crate::plugins_provider::PluginsProvider));
+        host.registry()
+            .register(Arc::new(crate::system_provider::SystemProvider::new()));
         host.discover();
         host.start_watcher();
         tracing::info!(
@@ -530,7 +554,8 @@ impl LauncherView {
             focus_handle: cx.focus_handle(),
             keymap,
             index_watcher,
-            icons: crate::icons::IconCache::new(),
+            icons: std::sync::Arc::new(crate::icons::IconCache::new()),
+            icon_worker: None,
             row_icons: Vec::new(),
             source_count: 0,
             scope: None,
@@ -539,7 +564,9 @@ impl LauncherView {
             pending_hide: false,
             pending_show: false,
             autostart: flint_platform::autostart::AutostartState::Disabled,
-            recents: crate::recents::Recents::load(flint_platform::data_dir().join("·ents.json")),
+            recents: crate::recents::Recents::load(crate::recents::path_in(
+                &flint_platform::data_dir(),
+            )),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
             check_updates: settings.check_updates,
@@ -559,6 +586,7 @@ impl LauncherView {
             update_prompt: None,
             update_download_rx: None,
             notice_until: None,
+            font_edit: None,
             focus_prompt: false,
             prompts,
             detached: Vec::new(),
@@ -572,6 +600,10 @@ impl LauncherView {
             focus_surface: None,
             pending_page_event: None,
         };
+
+        // Windows: the shell extracts program icons on this thread (see
+        // `icons::start_worker`); elsewhere there is nothing for it to do.
+        view.icon_worker = crate::icons::start_worker(view.icons.clone());
 
         // Pages left open last time come back as tabs, with home active.
         let snapshot = crate::page_store::load(&view.pages_path);
@@ -923,30 +955,34 @@ impl LauncherView {
     /// result set, extracting icons for rows the user will never scroll to is
     /// pure latency.
     fn refresh_icons(&mut self) {
-        // Reading a bundle's .icns is plain file IO of a few kilobytes, so this
-        // runs inline. It must not happen during `render` (a read there can
-        // stall a frame), which is why results resolve it here instead.
+        // Reading a bundle's .icns is plain file IO of a few kilobytes, so on
+        // macOS this runs inline. On Windows the shell extracts the icon of a
+        // program on a worker thread; until it answers the row shows the
+        // generic glyph. Nothing here may happen during `render` (a read there
+        // can stall a frame), which is why results resolve icons here.
+        let worker = self.icon_worker.as_ref();
         let needed = (self.state.scroll + WINDOW_ROWS).min(self.state.results.len());
         self.row_icons = self.state.results[..needed]
             .iter()
             .map(|item| {
                 // Three sources, in order of how much they know:
                 //
-                // 1. an application bundle gets the system icon, because the
-                //    real artwork of the app beats any generic glyph;
+                // 1. an application gets the system icon, because the real
+                //    artwork of the app beats any generic glyph;
                 // 2. a file or folder gets the glyph for its kind;
                 // 3. a plugin that named a symbol gets that symbol.
                 if let Some(path) = item.path.as_deref() {
                     let path = std::path::Path::new(path);
                     return match crate::file_icons::glyph_for(path) {
                         Some(name) => crate::ui_icons::lucide(name).map(RowIcon::Symbol),
-                        // `.app`: ask the system, and fall back to the
-                        // generic application glyph when the bundle carries no
-                        // icon - some prebuilt bundles do not, and a blank slot
-                        // reads as "broken" rather than "no artwork".
-                        None => self
-                            .icons
-                            .get(path)
+                        // An application: ask for its icon, and fall back to
+                        // the generic application glyph when it carries none
+                        // (some prebuilt bundles do not) or it has not been
+                        // extracted yet - a blank slot reads as "broken"
+                        // rather than "no artwork".
+                        None => worker
+                            .and_then(|worker| self.icons.get_or_request(path, &worker.requests))
+                            .or_else(|| self.icons.get(path))
                             .map(|image| RowIcon::Image(ImageSource::Image(image)))
                             .or_else(|| crate::ui_icons::lucide("app").map(RowIcon::Symbol)),
                     };
@@ -1009,7 +1045,25 @@ impl LauncherView {
         if self.showing_recents() {
             rows_height + SECTION_HEADER_HEIGHT
         } else {
-            rows_height
+            // Every header is drawn inside this height: a list that mixes
+            // two sources used to overflow by one header, and its last row
+            // was cut off.
+            rows_height + self.section_headers().len() as f32 * SECTION_HEADER_HEIGHT
+        }
+    }
+
+    /// Offsets into `visible()` that a section header is drawn above.
+    ///
+    /// Headers appear only when the results genuinely mix sources, before
+    /// the first row of each group. A group that began above the window
+    /// (scrolled past) is a continuation and gets none; which row is
+    /// selected makes no difference - a header used to move below the
+    /// group's first row whenever that row was the selection.
+    fn section_headers(&self) -> Vec<usize> {
+        if self.source_count <= 1 || self.showing_recents() {
+            Vec::new()
+        } else {
+            section_header_offsets(self.state.visible(), self.state.scroll)
         }
     }
 
@@ -1068,7 +1122,12 @@ impl LauncherView {
             // The strip and its hairline.
             PAGE_STRIP_HEIGHT + 1.0
         };
-        INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + FOOTER_HEIGHT
+        let notice = if self.state.notice.is_some() {
+            NOTICE_HEIGHT
+        } else {
+            0.0
+        };
+        INPUT_HEIGHT + 1.0 + strip + 12.0 + rows as f32 * ROW_HEIGHT + notice + FOOTER_HEIGHT
     }
 
     /// Height of the plugin-shortcut list inside settings: input, strip, the
@@ -1334,7 +1393,14 @@ impl Render for LauncherView {
                 .as_ref()
                 .expect("search input synced above")
                 .clone();
+            // The row doubles as the title bar, so it is the drag surface.
+            // Windows moves a window only through a registered drag area
+            // (macOS drags from its transparent title bar on its own); the
+            // Input on top blocks the area under itself, so a click there
+            // still places the caret.
             div()
+                .id("search-row")
+                .window_control_area(WindowControlArea::Drag)
                 .flex()
                 .items_center()
                 .h(px(INPUT_HEIGHT))
@@ -1382,6 +1448,8 @@ impl Render for LauncherView {
                 )
         } else {
             div()
+                .id("search-row-static")
+                .window_control_area(WindowControlArea::Drag)
                 .flex()
                 .items_center()
                 .h(px(INPUT_HEIGHT))
@@ -1508,30 +1576,20 @@ impl Render for LauncherView {
         } else {
             // Section headers only when the list genuinely mixes sources.
             // A single-source list is the common case and a header there would
-            // be a line of chrome that says nothing.
-            let show_headers = self.source_count > 1;
-            let mut previous_source: Option<&str> = None;
-            if let Some(source) = visible
-                .first()
-                .and_then(|item| item.source.as_deref())
-                .filter(|_| show_headers && scroll == 0)
-            {
-                list = list.child(section_header(self.source_label(source), theme));
-                previous_source = Some(source);
-            }
+            // be a line of chrome that says nothing. The offsets come from
+            // the same rule the height is computed with (`section_headers`),
+            // so a header can never push a row out of the panel.
+            let headers = self.section_headers();
 
             for (offset, item) in visible.iter().enumerate() {
                 let absolute = scroll + offset;
                 let selected = absolute == self.state.selected;
                 let icon = self.row_icons.get(absolute).cloned().flatten();
 
-                if let Some(source) = item.source.as_deref().filter(|source| {
-                    show_headers
-                        && absolute != self.state.selected
-                        && previous_source != Some(*source)
-                }) {
+                if let Some(source) = item.source.as_deref()
+                    && headers.contains(&offset)
+                {
                     list = list.child(section_header(self.source_label(source), theme));
-                    previous_source = Some(source);
                 }
 
                 // Clicking a result does what Enter does. A launcher that
@@ -2214,6 +2272,24 @@ fn data_dir_tmp() -> std::path::PathBuf {
     dir
 }
 
+/// Offsets into the home list's window of rows that a section header is
+/// drawn above: before the first row of each source, except for a group that
+/// began above the window (the list is scrolled past its first row).
+fn section_header_offsets(rows: &[flint_protocol::LauncherItem], scroll: usize) -> Vec<usize> {
+    let mut headers = Vec::new();
+    let mut previous: Option<&str> = None;
+    for (offset, item) in rows.iter().enumerate() {
+        let Some(source) = item.source.as_deref() else {
+            continue;
+        };
+        if previous != Some(source) && (scroll == 0 || offset > 0) {
+            headers.push(offset);
+        }
+        previous = Some(source);
+    }
+    headers
+}
+
 /// The strip of open pages under the search box.
 ///
 /// Deliberately thin: it is orientation, not content. Only the pages other than
@@ -2257,12 +2333,17 @@ fn page_strip(
     theme: Theme,
     cx: &mut Context<LauncherView>,
 ) -> impl IntoElement {
+    // The label sits in a box of its own height (18px, below) so the strip
+    // reads the same whatever font the platform falls back to, and the
+    // whole tab is 2px lower than it used to be: with 3px under the
+    // underline the label had 2px of air above it and looked squeezed up
+    // against the search box by the underline beneath it.
     let mut strip = div()
         .flex()
         .items_end()
         .gap(px(18.0))
         .h(px(PAGE_STRIP_HEIGHT))
-        .pb(px(3.0))
+        .pb(px(2.0))
         .px(px(INPUT_PADDING_X))
         .overflow_hidden();
 
@@ -2305,6 +2386,7 @@ fn page_strip(
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .h(px(18.0))
                     .when_some(crate::ui_icons::icon(glyph, color(ink)), |el, icon| {
                         el.child(icon.with_size(px(12.0)))
                     })
@@ -2900,6 +2982,58 @@ fn tree_outline(node: &flint_protocol::TreeNode, theme: Theme, depth: usize) -> 
     block
 }
 
+/// A font row's value with a step button on each side. The buttons stop their
+/// own click: the row's click is "one step up", and a click on minus must not
+/// count as one.
+fn font_stepper(
+    index: usize,
+    value: String,
+    view: WeakEntity<LauncherView>,
+    theme: Theme,
+    selected: bool,
+) -> impl IntoElement {
+    let step = |up: bool, glyph: IconName, label: &'static str| {
+        let view = view.clone();
+        Button::new(format!(
+            "font-step-{index}-{}",
+            if up { "up" } else { "down" }
+        ))
+        .ghost()
+        .with_size(px(18.0))
+        .icon(glyph)
+        .accessibility_label(label)
+        .on_click(move |_event, _window, cx| {
+            cx.stop_propagation();
+            view.update(cx, |view, cx| {
+                view.step_font_size(index, up, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .child(step(false, IconName::Minus, "减小"))
+        .child(
+            div()
+                // One fixed box for the number so it sits in the middle of
+                // the two buttons whatever its width (12 vs 16.5).
+                .w(px(46.0))
+                .text_size(px(12.0))
+                .text_center()
+                .text_color(color(if selected {
+                    theme.accent
+                } else {
+                    theme.item_subtitle
+                }))
+                .child(value),
+        )
+        .child(step(true, IconName::Plus, "增大"))
+}
+
 /// The settings rows as a gpui-kit List (wave 2b). Selection highlight and
 /// keyboard navigation come from the component; clicking a row triggers the
 /// setting directly - the settings page is "click to toggle", not
@@ -3001,7 +3135,9 @@ impl ListDelegate for SettingsDelegate {
                     }))
                     .child(label.clone()),
             )
-            .child(
+            .child(if is_font_row(index) {
+                font_stepper(index, value.clone(), view.clone(), theme, selected).into_any_element()
+            } else {
                 div()
                     .flex_none()
                     .text_size(px(12.0))
@@ -3010,8 +3146,9 @@ impl ListDelegate for SettingsDelegate {
                     } else {
                         theme.item_subtitle
                     }))
-                    .child(value.clone()),
-            );
+                    .child(value.clone())
+                    .into_any_element()
+            });
         let item = ListItem::new(format!("setting-{}", index))
             .min_w(px(0.0))
             .h(px(ROW_HEIGHT))
@@ -3513,6 +3650,7 @@ impl LauncherView {
             ));
             return;
         }
+        self.forget_page_feedback();
         self.recents.record(body.clone(), now_ms());
         if body == crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
@@ -3925,6 +4063,20 @@ impl LauncherView {
             return;
         }
 
+        // A system place or tool opens through the shell, not as a file: what
+        // the item carries in `path` is what `open` takes.
+        if item.source.as_deref() == Some(crate::system_provider::PLUGIN_ID) {
+            if let Some(target) = item.path.clone() {
+                off_ui_thread("system-open", move || {
+                    if let Err(error) = flint_platform::system::open(&target) {
+                        tracing::error!(target: "flint", %error, %target, "system entry failed to open");
+                    }
+                });
+            }
+            self.pending_hide = true;
+            return;
+        }
+
         // The idle list is made of pages, not files.
         if item.source.as_deref() == Some(RECENTS_SOURCE) {
             if let Some(body) = crate::page::PageBody::host_pages()
@@ -3956,18 +4108,22 @@ impl LauncherView {
         };
         match kind {
             ActionKind::Open => {
-                if let Err(error) = flint_platform::open_path(&path) {
-                    tracing::error!(target: "flint", %error, "open failed");
-                }
+                off_ui_thread("open", move || {
+                    if let Err(error) = flint_platform::open_path(&path) {
+                        tracing::error!(target: "flint", %error, "open failed");
+                    }
+                });
                 // Hide, never quit. A launcher that exits after opening one
                 // file takes its hotkey with it, and the user has to start it
                 // again to open a second thing.
                 self.pending_hide = true;
             }
             ActionKind::Reveal => {
-                if let Err(error) = flint_platform::reveal_path(&path) {
-                    tracing::error!(target: "flint", %error, "reveal failed");
-                }
+                off_ui_thread("reveal", move || {
+                    if let Err(error) = flint_platform::reveal_path(&path) {
+                        tracing::error!(target: "flint", %error, "reveal failed");
+                    }
+                });
                 self.pending_hide = true;
             }
             ActionKind::CopyPath | ActionKind::Copy => {
@@ -4025,16 +4181,8 @@ impl LauncherView {
                 if self.check_updates { "开" } else { "关" }.to_string(),
                 "refresh",
             ),
-            (
-                "编辑器字号".to_string(),
-                format!("{} px", self.editor_font_size),
-                "font",
-            ),
-            (
-                "树形字号".to_string(),
-                format!("{} px", self.tree_font_size),
-                "font",
-            ),
+            ("编辑器字号".to_string(), self.font_row_value(4), "font"),
+            ("树形字号".to_string(), self.font_row_value(5), "font"),
             (
                 "插件快捷键".to_string(),
                 match self.plugin_hotkeys.records().len() {
@@ -4046,15 +4194,26 @@ impl LauncherView {
         ]
     }
 
-    /// Enter on a settings row: cycle or toggle it.
+    /// Enter or a click on a settings row: toggle it, or step it.
     fn activate_setting(&mut self, index: usize, cx: &mut Context<Self>) {
         match index {
-            0 => match flint_platform::autostart::toggle() {
-                Ok(state) => {
-                    tracing::info!(target: "flint", state = state.label(), "autostart toggled")
+            0 => {
+                // The label is the state read back from the OS, so a toggle
+                // that changed nothing (a refusal, a policy) cannot look like
+                // it worked, and a failure is said out loud instead of only
+                // reaching the log.
+                match flint_platform::autostart::toggle() {
+                    Ok(state) => {
+                        tracing::info!(target: "flint", state = state.label(), "autostart toggled");
+                        self.notify(format!("开机启动：{}", state.label()));
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "flint", %error, "autostart toggle failed");
+                        self.notify(format!("开机启动设置失败：{error}"));
+                    }
                 }
-                Err(error) => tracing::warn!(target: "flint", %error, "autostart toggle failed"),
-            },
+                self.autostart = flint_platform::autostart::state();
+            }
             1 => {
                 self.state.toggle_appearance();
                 self.persist_look();
@@ -4076,19 +4235,18 @@ impl LauncherView {
                     "不再自动检查更新"
                 });
             }
-            4 => {
-                self.editor_font_size = next_font_size(self.editor_font_size);
-                self.persist(flint_config::persist::Setting::EditorFontSize(
-                    self.editor_font_size,
-                ));
-                self.notify(format!("编辑器字号 {}", self.editor_font_size));
-            }
-            5 => {
-                self.tree_font_size = next_font_size(self.tree_font_size);
-                self.persist(flint_config::persist::Setting::TreeFontSize(
-                    self.tree_font_size,
-                ));
-                self.notify(format!("树形字号 {}", self.tree_font_size));
+            // A font row commits what was typed into it, or steps up when
+            // nothing was: Enter was "bigger" before numbers could be typed.
+            index if is_font_row(index) => {
+                let typed = self
+                    .font_edit
+                    .take()
+                    .filter(|(row, _)| *row == index)
+                    .and_then(|(_, text)| text.parse::<u32>().ok());
+                match typed {
+                    Some(raw) => self.set_font_size(index, typed_font_size(raw), cx),
+                    None => self.step_font_size(index, true, cx),
+                }
             }
             6 => {
                 self.hotkey_panel = Some(HotkeyPanel {
@@ -4101,6 +4259,65 @@ impl LauncherView {
             _ => {}
         }
         cx.notify();
+    }
+
+    fn font_size(&self, index: usize) -> u32 {
+        if index == 4 {
+            self.editor_font_size
+        } else {
+            self.tree_font_size
+        }
+    }
+
+    /// Set one of the two font sizes and persist it. Windows that are already
+    /// open keep the size they opened with.
+    fn set_font_size(&mut self, index: usize, size: u32, cx: &mut Context<Self>) {
+        if index == 4 {
+            self.editor_font_size = size;
+            self.persist(flint_config::persist::Setting::EditorFontSize(size));
+        } else {
+            self.tree_font_size = size;
+            self.persist(flint_config::persist::Setting::TreeFontSize(size));
+        }
+        cx.notify();
+    }
+
+    /// One step up or down. Anything typed into the row is discarded: the
+    /// arrows are an explicit "the next size", not "apply what I typed".
+    fn step_font_size(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        self.font_edit = None;
+        let current = self.font_size(index);
+        let next = stepped_font_size(current, up);
+        if next != current {
+            self.set_font_size(index, next, cx);
+        }
+    }
+
+    /// A digit typed into a font row. Two digits is as much as the range has,
+    /// and a lone leading zero is not a size anyone means.
+    fn type_font_digit(&mut self, index: usize, digit: char, cx: &mut Context<Self>) {
+        let (_, text) = self.font_edit.get_or_insert((index, String::new()));
+        if text.len() < 2 && !(text.is_empty() && digit == '0') {
+            text.push(digit);
+        }
+        cx.notify();
+    }
+
+    /// What a font row shows: its size, or the number being typed over it.
+    fn font_row_value(&self, index: usize) -> String {
+        match &self.font_edit {
+            Some((row, text)) if *row == index => format!("{text}▏"),
+            _ => format!("{} px", self.font_size(index)),
+        }
+    }
+
+    /// Drop whatever the current page was saying. A notice belongs to the page
+    /// that raised it and a half-typed size to its row; neither should follow
+    /// the user to the next one.
+    fn forget_page_feedback(&mut self) {
+        self.state.clear_notice();
+        self.notice_until = None;
+        self.font_edit = None;
     }
 
     /// Keys the settings page interprets itself.
@@ -4120,12 +4337,37 @@ impl LauncherView {
             return self.on_hotkey_panel_key(keystroke, window, cx);
         }
         let rows = self.settings_rows().len();
+        let before = self.state.settings_selection();
         match keystroke.key.as_str() {
             "up" => self.state.move_settings_selection(-1, rows),
             "down" => self.state.move_settings_selection(1, rows),
             "enter" => {
                 let selected = self.state.settings_selection();
                 self.activate_setting(selected, cx);
+            }
+            // A font row is a number: the arrows (and `-` / `=`) step it, the
+            // digits replace it, Backspace edits what was typed.
+            key if is_font_row(before)
+                && !keystroke.modifiers.platform
+                && !keystroke.modifiers.control
+                && !keystroke.modifiers.alt =>
+            {
+                match key {
+                    "left" | "-" => self.step_font_size(before, false, cx),
+                    "right" | "=" | "+" => self.step_font_size(before, true, cx),
+                    "backspace" => {
+                        if let Some((_, text)) = &mut self.font_edit {
+                            text.pop();
+                            if text.is_empty() {
+                                self.font_edit = None;
+                            }
+                        }
+                    }
+                    digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                        self.type_font_digit(before, digit.chars().next().expect("one digit"), cx)
+                    }
+                    _ => return false,
+                }
             }
             // Plain keys are not text on the settings page: there is nothing to
             // type into. Modifier combinations are left for the keymap.
@@ -4136,6 +4378,14 @@ impl LauncherView {
                 return false;
             }
             _ => return false,
+        }
+        // A number being typed belongs to its row: moving off the row drops it.
+        if self
+            .font_edit
+            .as_ref()
+            .is_some_and(|(row, _)| *row != self.state.settings_selection())
+        {
+            self.font_edit = None;
         }
         self.sync_window_size(window);
         cx.notify();
@@ -4539,6 +4789,9 @@ impl LauncherView {
                     self.pending_hide = true;
                     return;
                 }
+                // Leaving a page drops what it was saying; so does clearing the
+                // query, which is a dismissal of everything on screen.
+                self.forget_page_feedback();
                 // Returning home shows the restored query's results again;
                 // an empty home box falls back to recents. Clearing the list
                 // regardless would leave the search box full of text above
@@ -4570,6 +4823,7 @@ impl LauncherView {
                     self.queue_page_close(closing.id, id.clone());
                 }
                 if self.state.close_active_page() {
+                    self.forget_page_feedback();
                     self.save_pages();
                     if self.state.is_home() && !self.state.input.trim().is_empty() {
                         self.run_query(cx);
@@ -4781,10 +5035,14 @@ pub(crate) fn color(packed: u32) -> gpui::Rgba {
 }
 
 /// Open the launcher window. Blocks until the app quits.
+///
+/// `hidden` is the login launch: everything starts - index, hotkey, tray,
+/// plugins - but the panel stays off screen until something summons it.
 pub fn run(
     index: Arc<std::sync::RwLock<SlabIndex>>,
     config: flint_config::Config,
     needs_build: bool,
+    hidden: bool,
 ) -> anyhow::Result<()> {
     let (keymap, problems) = config.keymap();
     let initial = InitialSettings {
@@ -4862,6 +5120,11 @@ pub fn run(
             }
         };
 
+        // Plugin hotkey registration arrives on sidecar threads but must run
+        // on this one on Windows (see `plugin_hotkeys::on_ui_thread`).
+        #[cfg(target_os = "windows")]
+        crate::plugin_hotkeys::install_ui_executor(cx);
+
         // Registered before the window so a failure is visible in the log rather
         // than presenting as "the hotkey just doesn't work".
         // A refused hotkey must not leave the launcher unreachable: the first
@@ -4927,10 +5190,18 @@ pub fn run(
 
         // Keep the index current for the life of the process. Created here so
         // the handle outlives the window closure and is dropped exactly once.
+        //
+        // The roots are resolved because change events carry resolved paths,
+        // then put back in plain form: `canonicalize` on Windows returns
+        // `\\?\C:\` verbatim paths, and whatever the scan stores is what a
+        // result row shows.
         let mut watcher = {
             let roots: Vec<std::path::PathBuf> = flint_platform::full_disk_roots()
                 .into_iter()
-                .map(|root| root.path.canonicalize().unwrap_or(root.path))
+                .map(|root| {
+                    flint_platform::plain_path(&root.path.canonicalize().unwrap_or(root.path))
+                })
+                .filter(|root| root.is_dir())
                 .collect();
 
             // First launch with no index: build it now, in the background, and
@@ -5005,8 +5276,8 @@ pub fn run(
                     traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
                 }),
                 kind: WindowKind::PopUp,
-                focus: true,
-                show: true,
+                focus: !hidden,
+                show: !hidden,
                 is_movable: true,
                 is_resizable: false,
                 // Blurred rather than Transparent: this is what creates the
@@ -5296,6 +5567,23 @@ fn controller_tick(
         });
     }
 
+    // A notice is a message, not a state: once its moment has passed it goes
+    // away by itself. Checked here because the frame source is what is already
+    // running; nothing else has to be woken for it. Without this the deadline
+    // was written and never read, and "树形字号 16" outlived the settings page.
+    let notice_expired = state.view.update(cx, |view, cx| {
+        if view.notice_until.is_some_and(|until| now >= until) && view.state.clear_notice() {
+            view.notice_until = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    });
+    if notice_expired {
+        state.view.read(cx).sync_window_size(window);
+    }
+
     // Move keyboard focus between the kit search box and the launcher root
     // when the live surface changed (page switch, first frame after the
     // search Input was created). Happens here rather than in render: calling
@@ -5471,6 +5759,22 @@ fn controller_tick(
         });
     }
 
+    // Program icons (Windows): the extraction worker answered since the
+    // last frame. One wake-up per frame is enough - the refresh re-reads
+    // every visible row, so the rest of the queue resolves with it.
+    if state
+        .view
+        .read(cx)
+        .icon_worker
+        .as_ref()
+        .is_some_and(|worker| worker.updates.try_recv().is_ok())
+    {
+        state.view.update(cx, |view, cx| {
+            view.refresh_icons();
+            cx.notify();
+        });
+    }
+
     // Host confirmations: the worker pushed a request; show it as the modal
     // prompt, one at a time - the prompt UI is single-request.
     state.view.update(cx, |view, cx| {
@@ -5605,16 +5909,26 @@ fn controller_tick(
             release,
         }) = update_result
         {
-            state.view.update(cx, |view, cx| {
-                if view.update_prompt.is_none() {
-                    view.update_prompt = Some(UpdatePrompt {
-                        current,
-                        latest,
-                        release,
-                    });
-                    cx.notify();
-                }
-            });
+            // A release with nothing for this platform has nothing to offer:
+            // the dialog's only button would end in "no asset for …".
+            if release.asset_for(flint_platform::platform_key()).is_none() {
+                tracing::info!(
+                    target: "flint",
+                    latest = ?latest,
+                    "a newer Flint exists but ships no package for this platform"
+                );
+            } else {
+                state.view.update(cx, |view, cx| {
+                    if view.update_prompt.is_none() {
+                        view.update_prompt = Some(UpdatePrompt {
+                            current,
+                            latest,
+                            release,
+                        });
+                        cx.notify();
+                    }
+                });
+            }
         }
 
         let download_result = state.view.update(cx, |view, _cx| {
@@ -5634,17 +5948,27 @@ fn controller_tick(
             state.view.update(cx, |view, cx| {
                 match result {
                     Ok(downloaded) => {
-                        let _ = flint_platform::reveal_path(&downloaded.path);
+                        // Say what happened, not what was meant to happen:
+                        // the old message claimed the folder was opened
+                        // whether or not the reveal worked. The reveal runs
+                        // off the UI thread (`off_ui_thread`), so its result
+                        // is logged rather than guessed at here.
                         let name = downloaded
                             .path
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        view.notify(if downloaded.verified {
-                            format!("已下载并校验：{name}，已打开所在文件夹")
+                        let saved = if downloaded.verified {
+                            format!("已下载并校验：{name}")
                         } else {
                             format!("已下载：{name}（无校验文件，仅靠 HTTPS）")
+                        };
+                        off_ui_thread("reveal-download", move || {
+                            if let Err(error) = flint_platform::reveal_path(&downloaded.path) {
+                                tracing::debug!(target: "flint", %error, "downloaded installer folder not revealed");
+                            }
                         });
+                        view.notify(format!("{saved}，在「下载」文件夹里，运行它即可升级"));
                     }
                     Err(error) => view.notify(format!("更新下载失败：{error}")),
                 }
@@ -5669,16 +5993,22 @@ fn controller_tick(
         return;
     }
 
-    // Borrow released - safe to touch AppKit now.
+    // The native calls go through `native_show` / `native_hide`: on Windows
+    // they must not run inside this frame's App borrow (see there).
     if hide {
-        crate::mac_window::hide_raw(state.native_slot.get());
+        // Whatever the closing page said stays with it: a notice is not a
+        // greeting for the next summon.
+        state
+            .view
+            .update(cx, |view, _cx| view.forget_page_feedback());
+        native_hide(state.native_slot.get(), cx);
     }
     if show {
         let detected = std::time::Instant::now();
         // Order the window in first, then activate the app. Activating first
         // makes the still-hidden window report itself inactive, which the
         // blur observer treats as a dismissal and hides it again.
-        crate::mac_window::show_raw(state.native_slot.get());
+        native_show(state.native_slot.get(), cx);
         // The activation churn wakes the touch bar finder (macOS 27 bug):
         // say the app has no touch bar again, right at the churn moment.
         crate::mac_window::disable_touch_bar();
@@ -5700,13 +6030,72 @@ fn controller_tick(
     // kit alert dialog over the launcher. Runs after the show/hide focus
     // handling so a prompt dialog opened on the summon tick keeps focus. The
     // dialog owns Enter/Esc and its buttons; the view state stays the single
-    // source of truth.
-    if crate::mac_window::is_visible(window) {
+    // source of truth. Not on a hide: `native_hide` may still be pending, so
+    // the window can report itself visible for this one frame.
+    if !hide && crate::mac_window::is_visible(window) {
         reconcile_prompt_dialog(state, window, cx, show);
     }
 
     // Re-arm for the next frame.
     rearm(state, window);
+}
+
+/// Show the window natively from the controller tick.
+///
+/// Windows: the frame callback that runs the tick still holds GPUI's App
+/// borrow, and `ShowWindow` / `SetForegroundWindow` hand keyboard focus over
+/// through the input method and the shell, which pump the Win32 message
+/// queue while they follow. A keystroke queued at that moment was dispatched
+/// re-entrantly into the borrow and dropped ("RefCell already borrowed" - in
+/// one manual session, twenty times). A foreground task runs the same call
+/// once the borrow is gone; the summon path has already shown the window
+/// natively from the watcher thread, so nothing in this frame depends on
+/// the call having run.
+#[cfg(target_os = "windows")]
+fn native_show(native: crate::mac_window::NativeWindow, cx: &mut gpui::App) {
+    cx.foreground_executor()
+        .spawn(async move {
+            crate::mac_window::show_raw(native);
+        })
+        .detach();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn native_show(native: crate::mac_window::NativeWindow, _cx: &mut gpui::App) {
+    crate::mac_window::show_raw(native);
+}
+
+/// Hide the window natively from the controller tick; see `native_show`.
+#[cfg(target_os = "windows")]
+fn native_hide(native: crate::mac_window::NativeWindow, cx: &mut gpui::App) {
+    cx.foreground_executor()
+        .spawn(async move {
+            crate::mac_window::hide_raw(native);
+        })
+        .detach();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn native_hide(native: crate::mac_window::NativeWindow, _cx: &mut gpui::App) {
+    crate::mac_window::hide_raw(native);
+}
+
+/// Run one blocking platform call on its own thread.
+///
+/// Opening a path and revealing a folder shell out, and on Windows
+/// `CreateProcessW` (and the shell behind it) pumps the Win32 message loop.
+/// Pumped inside an App borrow - a key handler is one - a queued keystroke
+/// or click is dispatched re-entrantly and dropped. The call also blocked
+/// the UI for the lifetime of the helper process; out here it blocks
+/// nobody. Errors are logged, not returned: by the time they are known the
+/// launcher has usually hidden itself.
+fn off_ui_thread(name: &'static str, work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("flint-{name}"))
+        .spawn(work)
+    {
+        tracing::error!(target: "flint", %error, "could not start the {name} thread");
+    }
 }
 
 /// Register the next tick on the window's frame source.
@@ -6158,6 +6547,33 @@ mod tests {
             matches!(plugin_row_at(&rows, 1), Some(PluginListRow::Available(entry)) if entry.id == "dev.b")
         );
         assert!(plugin_row_at(&rows, 2).is_none());
+    }
+
+    #[test]
+    fn section_headers_open_each_group_once() {
+        let item =
+            |id: u64, source: &str| flint_protocol::LauncherItem::new(id, "row").source(source);
+        // "服务" matches the system entries and a file: two groups.
+        let rows = vec![
+            item(1, "dev.flint.system"),
+            item(2, "dev.flint.system"),
+            item(3, "dev.flint.files"),
+        ];
+        assert_eq!(section_header_offsets(&rows, 0), vec![0, 2]);
+
+        // One source is one group; the view hides its header because the
+        // results do not mix (`section_headers` only asks when they do).
+        let rows = vec![item(1, "dev.flint.system"), item(2, "dev.flint.system")];
+        assert_eq!(section_header_offsets(&rows, 0), vec![0]);
+
+        // Scrolled one row down, the first group is a continuation of what
+        // is above the window; the second still opens inside it.
+        let rows = vec![
+            item(2, "dev.flint.system"),
+            item(3, "dev.flint.files"),
+            item(4, "dev.flint.files"),
+        ];
+        assert_eq!(section_header_offsets(&rows, 1), vec![1]);
     }
     #[test]
     fn plugin_updates_only_go_forward_in_version_order() {

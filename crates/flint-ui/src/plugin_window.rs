@@ -214,17 +214,46 @@ impl PluginWindowView {
 
         // Same shape as the attached mode's worker: the plugin call must never
         // run on the UI thread, or a slow plugin freezes the window mid-word.
+        //
+        // The worker also carries the host's push signal: when something
+        // outside the window changed the plugin's state (a clipboard change
+        // delivered to a `clipboard.watch` subscriber), the engine raises a
+        // refresh flag. The worker turns it into an ordinary `Refresh` event
+        // and applies the answer like any other view - one request in flight
+        // at a time, so a refresh can never overtake the answer to what the
+        // user just typed.
         {
             let engine = engine.clone();
             let source = source.clone();
             std::thread::Builder::new()
                 .name("flint-plugin-window-detached".to_string())
                 .spawn(move || {
-                    while let Ok(event) = request_rx.recv() {
-                        if let Some(response) = engine.window_event(&source, window, &event)
-                            && result_tx.send(response.view).is_err()
-                        {
-                            break;
+                    loop {
+                        if engine.take_window_refresh(&source) {
+                            let event = WindowEvent {
+                                window,
+                                kind: WindowEventKind::Refresh,
+                                text: String::new(),
+                                item: None,
+                                action: None,
+                            };
+                            if let Some(response) = engine.window_event(&source, window, &event)
+                                && result_tx.send(response.view).is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        match request_rx.recv_timeout(std::time::Duration::from_millis(40)) {
+                            Ok(event) => {
+                                if let Some(response) = engine.window_event(&source, window, &event)
+                                    && result_tx.send(response.view).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 })
@@ -1403,6 +1432,10 @@ impl Render for PluginWindowView {
             .px(px(14.0))
             .child(
                 div()
+                    .id("plugin-title-drag")
+                    // Windows moves a window only through a registered drag
+                    // area; `start_window_move` below is the macOS half.
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .flex()
                     .flex_1()
                     .h_full()

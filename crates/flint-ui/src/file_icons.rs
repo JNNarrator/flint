@@ -17,6 +17,13 @@ pub fn glyph_for(path: &Path) -> Option<&'static str> {
     if has_extension(path, &["app"]) {
         return None;
     }
+    // Windows: a program keeps its artwork in the file itself and a shortcut
+    // shows its target's; the shell's icon is the real thing, the glyph only
+    // a stand-in (see `icons::IconCache::get_or_request`).
+    #[cfg(target_os = "windows")]
+    if has_extension(path, &["exe", "lnk", "appref-ms"]) {
+        return None;
+    }
 
     if path.is_dir() {
         return Some("folder");

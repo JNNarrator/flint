@@ -17,12 +17,24 @@ use crate::gpui_window::color;
 use crate::theme::Theme;
 use crate::ui_icons;
 
+/// The caption column: wide enough for "来自 " plus an application's name,
+/// and the same for every row, which is the point of it.
+const CAPTION_WIDTH: f32 = 112.0;
+/// The subtitle column beside a caption. Fixed as well: the title is the
+/// flexible cell, so a subtitle that sizes to its own text ("刚刚 · 2 字"
+/// next to "12 分钟前 · 1234 字") would drag the caption column left or
+/// right from one row to the next and undo the alignment.
+const SUBTITLE_WIDTH: f32 = 108.0;
+
 /// One rendered row's data, snapshotted from the view.
 #[derive(Clone)]
 struct Row {
     id: u64,
     title: String,
     subtitle: Option<String>,
+    /// A label with its own fixed-width column, so it lines up from row to
+    /// row (a source app, a status).
+    caption: Option<String>,
     /// The primary action id, for Enter/click confirmation.
     primary: Option<String>,
     /// Non-primary actions, rendered as chips on the row.
@@ -94,6 +106,7 @@ impl PluginListDelegate {
                 id: item.id,
                 title: item.title.clone(),
                 subtitle: item.subtitle.clone(),
+                caption: item.caption.clone(),
                 primary: item.primary_action().map(|action| action.id.clone()),
                 actions: item
                     .actions
@@ -188,7 +201,31 @@ impl ListDelegate for PluginListDelegate {
                     .text_ellipsis()
                     .child(row.title.clone()),
             );
-        if let Some(subtitle) = &row.subtitle {
+        if let Some(caption) = &row.caption {
+            texts = texts.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(CAPTION_WIDTH))
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.item_subtitle))
+                    .text_ellipsis()
+                    .child(caption.clone()),
+            );
+            // The subtitle column is fixed too, and present even when this
+            // row has no subtitle: both columns are measured from the same
+            // right edge on every row, so the caption lines up.
+            texts = texts.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(SUBTITLE_WIDTH))
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.item_subtitle))
+                    .text_ellipsis()
+                    .child(row.subtitle.clone().unwrap_or_default()),
+            );
+        } else if let Some(subtitle) = &row.subtitle {
             texts = texts.child(
                 div()
                     .flex_shrink_0()

@@ -104,7 +104,12 @@ enum Command {
     },
     /// Open the graphical launcher.
     #[cfg(feature = "gui")]
-    Gui,
+    Gui {
+        /// Start without showing the panel: the login launch, which waits for
+        /// its hotkey instead of opening over whatever the user was doing.
+        #[arg(long)]
+        autostart: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -198,7 +203,7 @@ fn main() -> Result<()> {
     let default_command = {
         #[cfg(feature = "gui")]
         {
-            Command::Gui
+            Command::Gui { autostart: false }
         }
         #[cfg(not(feature = "gui"))]
         {
@@ -221,7 +226,7 @@ fn main() -> Result<()> {
         Command::Autostart { action } => cmd_autostart(action),
         Command::Audit { plugin, limit } => cmd_audit(plugin, limit),
         #[cfg(feature = "gui")]
-        Command::Gui => cmd_gui(),
+        Command::Gui { autostart } => cmd_gui(autostart),
     }
 }
 
@@ -860,18 +865,25 @@ fn cmd_plugin(action: PluginAction) -> Result<()> {
 }
 
 #[cfg(feature = "gui")]
-fn cmd_gui() -> Result<()> {
+fn cmd_gui(autostart: bool) -> Result<()> {
     // A launcher must exist exactly once: two processes would fight over the
     // global hotkey and each hold a full copy of the index. If an instance is
     // already running, ask it to show itself and exit quietly - that is what
     // "open the app again" should mean.
+    //
+    // The one exception is the login launch: the instance that is already up
+    // is doing the job, and a panel popping up at login is never wanted.
     let data_dir = platform::data_dir();
     let _guard = match platform::instance::acquire(&data_dir) {
         Ok(guard) => guard,
         Err(_) => {
-            match platform::instance::notify_existing(&data_dir) {
-                Ok(()) => eprintln!("Flint is already running; asked it to show its window"),
-                Err(error) => eprintln!("Flint is already running (could not signal it: {error})"),
+            if !autostart {
+                match platform::instance::notify_existing(&data_dir) {
+                    Ok(()) => eprintln!("Flint is already running; asked it to show its window"),
+                    Err(error) => {
+                        eprintln!("Flint is already running (could not signal it: {error})")
+                    }
+                }
             }
             return Ok(());
         }
@@ -892,7 +904,11 @@ fn cmd_gui() -> Result<()> {
         eprintln!("wrote default config to {}", config_path.display());
     }
     let (index, needs_build) = load_index_for_gui();
-    flint_ui::run(index, config, needs_build)
+    // Started from a shortcut or at login, this process owns a console window
+    // nobody asked for. Everything the launcher prints goes through tracing,
+    // which takes the loss quietly.
+    platform::release_own_console();
+    flint_ui::run(index, config, needs_build, autostart)
 }
 
 fn truncate(value: &str, max: usize) -> String {

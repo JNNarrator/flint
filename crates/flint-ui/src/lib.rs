@@ -17,6 +17,7 @@ pub mod plugins_provider;
 pub mod recents;
 pub mod settings_provider;
 pub mod state;
+pub mod system_provider;
 pub mod theme;
 #[cfg(feature = "gui")]
 pub mod ui_icons;

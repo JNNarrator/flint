@@ -18,6 +18,22 @@ use crate::manifest::Manifest;
 /// Extension for a packed plugin.
 pub const EXTENSION: &str = "flintplugin";
 
+/// The file a manifest's `entry` names inside a plugin directory.
+///
+/// Manifests name the entry without a suffix, and Cargo's Windows output is
+/// `<entry>.exe`. `Command::new` does not append it to a path that already
+/// names a file, so the spawner and the packaging checks both go through
+/// here instead of each guessing.
+pub fn entry_binary(entry: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if entry.extension().is_none() {
+        let mut with_exe = entry.to_path_buf();
+        with_exe.set_extension("exe");
+        return with_exe;
+    }
+    entry.to_path_buf()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PackageError {
     #[error("io: {0}")]
@@ -58,7 +74,7 @@ pub fn pack(dir: &Path, out: Option<&Path>) -> Result<PathBuf, PackageError> {
         .compression_method(zip::CompressionMethod::Deflated);
 
     // The entry binary must be in the archive, or the plugin cannot start.
-    let entry_path = dir.join(&manifest.entry);
+    let entry_path = entry_binary(&dir.join(&manifest.entry));
     if !entry_path.is_file() {
         return Err(PackageError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -210,7 +226,7 @@ pub fn install_dir(
     // Check the entry before touching the plugins directory. Installing a
     // plugin whose binary is missing "succeeds" and then fails to load, which
     // reads as a broken launcher rather than a broken package.
-    if !source.join(&manifest.entry).is_file() {
+    if !entry_binary(&source.join(&manifest.entry)).is_file() {
         return Err(PackageError::MissingEntry(manifest.entry.clone()));
     }
 
@@ -260,7 +276,9 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::write(dir.join("bin"), b"#!/bin/sh\n").unwrap();
+        // What the manifest's unsuffixed `entry` refers to on this platform:
+        // `bin` on Unix, the `bin.exe` Cargo builds on Windows.
+        std::fs::write(entry_binary(&dir.join("bin")), b"#!/bin/sh\n").unwrap();
     }
 
     #[test]
@@ -277,7 +295,7 @@ mod tests {
         std::fs::create_dir_all(&plugins).unwrap();
         let manifest = install(&archive, &plugins, false).unwrap();
         assert_eq!(manifest.id, "dev.test.pack");
-        assert!(plugins.join("dev.test.pack/bin").is_file());
+        assert!(entry_binary(&plugins.join("dev.test.pack/bin")).is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -372,6 +390,24 @@ mod tests {
         let manifest = install_dir(&source, &plugins, false).unwrap();
         assert_eq!(manifest.id, "dev.test.dir");
         assert!(plugins.join("dev.test.dir/plugin.toml").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_directory_built_on_windows_packs_and_installs() {
+        // Cargo names the entry `bin.exe` here while the manifest still says
+        // `entry = "bin"`. Both paths used to look for the bare name and
+        // refuse a directory that was perfectly installable.
+        let base = temp("windows-entry");
+        let source = base.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        plugin(&source, "dev.test.exe");
+        assert!(source.join("bin.exe").is_file());
+
+        pack(&source, Some(&base.join("p.flintplugin"))).unwrap();
+        install_dir(&source, &base.join("plugins"), false).unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
     }

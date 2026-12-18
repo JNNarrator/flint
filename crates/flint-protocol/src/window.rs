@@ -199,6 +199,10 @@ pub enum WindowEventKind {
     Action,
     /// The window is being closed.
     Close,
+    /// Something outside the window changed the plugin's state (a clipboard
+    /// change, a background result). The host asks for a fresh view; a plugin
+    /// that does not know this kind still answers with its current view.
+    Refresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

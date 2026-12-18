@@ -68,6 +68,12 @@ pub struct LauncherItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    /// A short label that gets a column of its own between the title and
+    /// the subtitle, so that it lines up from row to row where a free-form
+    /// `subtitle` would not. For what every row has one of: a source, a
+    /// status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
     #[serde(default)]
     pub icon: Icon,
     #[serde(default)]
@@ -89,6 +95,7 @@ impl LauncherItem {
             id,
             title: title.into(),
             subtitle: None,
+            caption: None,
             icon: Icon::None,
             actions: Vec::new(),
             score: 0.0,
@@ -99,6 +106,11 @@ impl LauncherItem {
 
     pub fn subtitle(mut self, value: impl Into<String>) -> Self {
         self.subtitle = Some(value.into());
+        self
+    }
+
+    pub fn caption(mut self, value: impl Into<String>) -> Self {
+        self.caption = Some(value.into());
         self
     }
 

@@ -10,13 +10,20 @@
 //! verbatim. Parsing it is pure file IO - no AppKit, no threads, no re-entrancy,
 //! and it is fast enough to run inline.
 //!
+//! Windows has no such file: a program's artwork sits inside the `.exe`, and
+//! a shortcut's in whatever it points at, and only the shell can read either.
+//! That call is slow enough to matter (it can load the whole file), so there
+//! the cache hands the path to a worker thread and answers "not yet" until
+//! the pixels come back.
+//!
 //! Applications are the case that matters: a launcher's results are mostly apps,
 //! and an app without its real icon is unrecognisable. Documents fall back to
 //! no icon for now.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use gpui::{Image, ImageFormat, ImageSource, RenderImage};
 use image::Frame;
@@ -26,9 +33,19 @@ const CACHE_CAPACITY: usize = 512;
 
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+/// What the cache knows about one path.
+#[derive(Clone)]
+enum Entry {
+    /// Answered: the icon, or the knowledge that there is none.
+    Ready(Option<Arc<Image>>),
+    /// Asked for, not back yet.
+    Pending,
+}
+
+/// Icons by path. Shared with the Windows extraction worker, hence the lock.
 #[derive(Default)]
 pub struct IconCache {
-    entries: HashMap<PathBuf, Option<Arc<Image>>>,
+    entries: Mutex<HashMap<PathBuf, Entry>>,
 }
 
 impl IconCache {
@@ -36,35 +53,119 @@ impl IconCache {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Entry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The answer for `path` if there is one yet: `Some(None)` means "no icon".
+    fn answered(&self, path: &Path) -> Option<Option<Arc<Image>>> {
+        match self.lock().get(path)? {
+            Entry::Ready(image) => Some(image.clone()),
+            Entry::Pending => None,
+        }
+    }
+
+    fn insert(&self, path: &Path, entry: Entry) {
+        let mut entries = self.lock();
+        if entries.len() >= CACHE_CAPACITY {
+            entries.clear();
+        }
+        entries.insert(path.to_path_buf(), entry);
+    }
+
     /// Icon for a path, loading on first use.
     ///
     /// Only file IO happens here, so it is safe to call from an event handler -
     /// but not from `render`, where an unexpected read could stall a frame.
-    pub fn get(&mut self, path: &Path) -> Option<Arc<Image>> {
-        if let Some(cached) = self.entries.get(path) {
-            return cached.clone();
-        }
-        if self.entries.len() >= CACHE_CAPACITY {
-            self.entries.clear();
+    /// This is the macOS path: a few kilobytes of `.icns`.
+    pub fn get(&self, path: &Path) -> Option<Arc<Image>> {
+        if let Some(answered) = self.answered(path) {
+            return answered;
         }
         let image =
             icon_png(path).map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-        self.entries.insert(path.to_path_buf(), image.clone());
+        self.insert(path, Entry::Ready(image.clone()));
         image
+    }
+
+    /// Icon for a path, asking `worker` for it if it is not in yet.
+    ///
+    /// Returns the icon when it is already known, and `None` both for "no
+    /// icon" and "still being extracted" - the caller shows a stand-in
+    /// either way and asks again when the worker reports back.
+    pub fn get_or_request(&self, path: &Path, worker: &Sender<PathBuf>) -> Option<Arc<Image>> {
+        if let Some(answered) = self.answered(path) {
+            return answered;
+        }
+        self.insert(path, Entry::Pending);
+        let _ = worker.send(path.to_path_buf());
+        None
+    }
+
+    /// The worker's answer for a path.
+    pub fn resolve(&self, path: &Path, image: Option<Arc<Image>>) {
+        self.insert(path, Entry::Ready(image));
     }
 
     /// Cache lookup only.
     pub fn peek(&self, path: &Path) -> Option<Arc<Image>> {
-        self.entries.get(path).cloned().flatten()
+        self.answered(path).flatten()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.lock().is_empty()
     }
+}
+
+/// The channel a row's icon is requested through, and the one the worker
+/// wakes the UI on.
+pub struct IconWorker {
+    pub requests: Sender<PathBuf>,
+    pub updates: std::sync::mpsc::Receiver<()>,
+}
+
+/// Start the icon extraction worker (Windows; elsewhere there is nothing
+/// for it to do, and every icon is read inline).
+#[cfg(target_os = "windows")]
+pub fn start_worker(cache: Arc<IconCache>) -> Option<IconWorker> {
+    let (requests, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (updates, wake) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name("flint-icons".to_string())
+        .spawn(move || {
+            if let Err(error) = flint_platform::init_icon_thread() {
+                tracing::debug!(target: "flint", %error, "icon worker runs without COM");
+            }
+            for path in rx {
+                let image = flint_platform::file_icon_png(&path)
+                    .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                cache.resolve(&path, image);
+                // Coalesce: the UI re-reads every visible row, one wake-up
+                // per answer is all it needs.
+                let _ = updates.send(());
+            }
+        });
+    match started {
+        Ok(_) => Some(IconWorker {
+            requests,
+            updates: wake,
+        }),
+        Err(error) => {
+            tracing::error!(target: "flint", %error, "could not start the icon worker");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_worker(_cache: Arc<IconCache>) -> Option<IconWorker> {
+    None
 }
 
 /// PNG bytes for a plugin's declared icon.

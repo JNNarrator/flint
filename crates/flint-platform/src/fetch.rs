@@ -14,6 +14,9 @@ use std::process::Command;
 /// looking at the spinner, not after they have moved on.
 const CONNECT_TIMEOUT: &str = "10";
 const MAX_TIME: &str = "120";
+/// A download is an installer: tens of megabytes from GitHub, which on a slow
+/// link is minutes. The same cap as a feed fetch cut real downloads short.
+const DOWNLOAD_MAX_TIME: &str = "900";
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
@@ -26,7 +29,7 @@ pub enum FetchError {
 }
 
 #[cfg(target_os = "windows")]
-fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
+fn curl_command(args: &[&str], max_time: &str) -> Result<std::process::Output, FetchError> {
     use std::os::windows::process::CommandExt;
     Command::new("curl")
         .args([
@@ -37,7 +40,7 @@ fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
             "--connect-timeout",
             CONNECT_TIMEOUT,
             "--max-time",
-            MAX_TIME,
+            max_time,
         ])
         .args(args)
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
@@ -49,7 +52,7 @@ fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
+fn curl_command(args: &[&str], max_time: &str) -> Result<std::process::Output, FetchError> {
     Command::new("curl")
         .args([
             "--fail",
@@ -59,7 +62,7 @@ fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
             "--connect-timeout",
             CONNECT_TIMEOUT,
             "--max-time",
-            MAX_TIME,
+            max_time,
         ])
         .args(args)
         .output()
@@ -69,8 +72,8 @@ fn curl_command(args: &[&str]) -> Result<std::process::Output, FetchError> {
         })
 }
 
-fn curl(args: &[&str]) -> Result<std::process::Output, FetchError> {
-    let output = curl_command(args)?;
+fn curl(args: &[&str], max_time: &str) -> Result<std::process::Output, FetchError> {
+    let output = curl_command(args, max_time)?;
 
     if output.status.success() {
         Ok(output)
@@ -86,7 +89,7 @@ fn curl(args: &[&str]) -> Result<std::process::Output, FetchError> {
 
 /// Fetch a small file into memory. For the index, which is a few kilobytes.
 pub fn text(url: &str) -> Result<String, FetchError> {
-    let output = curl(&[url])?;
+    let output = curl(&[url], MAX_TIME)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -96,6 +99,6 @@ pub fn to_file(url: &str, dest: &Path) -> Result<(), FetchError> {
         std::fs::create_dir_all(parent)?;
     }
     let dest = dest.to_string_lossy().into_owned();
-    curl(&["--output", dest.as_str(), url])?;
+    curl(&["--output", dest.as_str(), url], DOWNLOAD_MAX_TIME)?;
     Ok(())
 }

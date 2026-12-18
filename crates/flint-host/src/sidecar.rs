@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -170,22 +170,11 @@ pub struct Sidecar {
     handler: Arc<Mutex<Option<RequestHandler>>>,
 }
 
-/// Command::new on Windows does not append `.exe` to a path that already
-/// names a file, and plugin manifests name their entry without the suffix.
-/// Add it, so `entry = "flint-plugin-jsonfmt"` spawns the binary Cargo
-/// actually produced.
+/// The entry is spawned through [`crate::package::entry_binary`]: on Windows
+/// the manifest's unsuffixed name names `entry.exe`, which `Command::new`
+/// would not find on its own.
 fn plugin_command(entry: &std::path::Path) -> Command {
-    #[cfg(target_os = "windows")]
-    let entry = if entry.extension().is_none() {
-        let mut with_exe = entry.to_path_buf();
-        with_exe.set_extension("exe");
-        with_exe
-    } else {
-        entry.to_path_buf()
-    };
-    #[cfg(not(target_os = "windows"))]
-    let entry = entry.to_path_buf();
-    Command::new(entry)
+    Command::new(crate::package::entry_binary(entry))
 }
 
 impl Sidecar {
@@ -599,11 +588,19 @@ fn write_frame_to(process: &Mutex<Option<Process>>, value: &Value) -> Result<(),
 pub struct SidecarProvider {
     manifest: Manifest,
     sidecar: Arc<Sidecar>,
+    /// Set when an out-of-band event (a clipboard change) was delivered: the
+    /// plugin's state moved without a window event asking for it, so an open
+    /// window should be told to ask for a fresh view.
+    refresh_pending: AtomicBool,
 }
 
 impl SidecarProvider {
     pub fn new(manifest: Manifest, sidecar: Arc<Sidecar>) -> Self {
-        Self { manifest, sidecar }
+        Self {
+            manifest,
+            sidecar,
+            refresh_pending: AtomicBool::new(false),
+        }
     }
 
     /// Install the handler for requests from this plugin.
@@ -665,6 +662,9 @@ impl Provider for SidecarProvider {
     }
 
     fn open_window(&self, item: &LauncherItem) -> Option<WindowRequest> {
+        // A fresh window starts from the view `open_window` returns; a refresh
+        // left over from before it opened has nothing to show.
+        self.refresh_pending.store(false, Ordering::Release);
         // The whole item, not just its id: a plugin usually needs the path or
         // title to decide what the window should contain, and asking for it in
         // a second round trip would double the open latency.
@@ -719,6 +719,7 @@ impl Provider for SidecarProvider {
     }
 
     fn close_window(&self, window: u64) {
+        self.refresh_pending.store(false, Ordering::Release);
         // Fire and forget: the trait returns nothing because nothing the user
         // sees depends on the answer, and a closing window must not wait.
         let params = serde_json::json!({ "window": window });
@@ -728,12 +729,22 @@ impl Provider for SidecarProvider {
     }
 
     fn clipboard_event(&self, event: &Value) {
-        if let Err(error) =
-            self.sidecar
-                .call_with_timeout("clipboard_event", event.clone(), Duration::from_secs(3))
-        {
-            tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "clipboard_event failed");
+        match self.sidecar.call_with_timeout(
+            "clipboard_event",
+            event.clone(),
+            Duration::from_secs(3),
+        ) {
+            // The plugin recorded something new; a window it has open should
+            // show it without waiting for the next keystroke.
+            Ok(_) => self.refresh_pending.store(true, Ordering::Release),
+            Err(error) => {
+                tracing::debug!(target: "flint", plugin = %self.manifest.id, %error, "clipboard_event failed");
+            }
         }
+    }
+
+    fn take_window_refresh(&self) -> bool {
+        self.refresh_pending.swap(false, Ordering::AcqRel)
     }
 
     fn hotkey_event(&self, action: &str) -> crate::provider::HotkeyOutcome {

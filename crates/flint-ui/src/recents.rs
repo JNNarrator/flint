@@ -15,6 +15,24 @@ use crate::page::PageBody;
 /// file stays trivial.
 pub const MAX_RECENTS: usize = 20;
 
+/// The file's name inside the data directory.
+pub const FILE: &str = "recents.json";
+/// What a scripted edit renamed it to by accident (its first letters were
+/// eaten along with a word being removed nearby), unnoticed because load
+/// and save agreed. Anyone who ran that build has their history under it.
+pub const LEGACY_FILE: &str = "·ents.json";
+
+/// The recents file of a data directory, moving the misnamed one into place
+/// the first time it is seen.
+pub fn path_in(dir: &Path) -> PathBuf {
+    let path = dir.join(FILE);
+    let legacy = dir.join(LEGACY_FILE);
+    if !path.exists() && legacy.is_file() {
+        let _ = std::fs::rename(&legacy, &path);
+    }
+    path
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecentEntry {
     pub body: PageBody,
@@ -158,6 +176,27 @@ mod tests {
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded.list()[0].body, PageBody::Settings);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_misnamed_file_is_carried_over() {
+        let dir = std::env::temp_dir().join(format!("flint-recents-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(LEGACY_FILE);
+        std::fs::write(&legacy, r#"[{"body":"Settings","opened_ms":5,"count":1}]"#).unwrap();
+
+        let path = path_in(&dir);
+        assert_eq!(path, dir.join(FILE));
+        assert!(!legacy.exists(), "the misnamed file is moved, not copied");
+        assert_eq!(Recents::load(&path).len(), 1);
+
+        // A current file is never touched, whatever else lies around.
+        std::fs::write(&legacy, "[]").unwrap();
+        std::fs::write(&path, "[]").unwrap();
+        let _ = path_in(&dir);
+        assert!(legacy.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

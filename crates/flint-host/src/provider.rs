@@ -73,6 +73,16 @@ pub trait Provider: Send + Sync {
     /// A clipboard change pushed by the host after `clipboard.watch`.
     fn clipboard_event(&self, _event: &serde_json::Value) {}
 
+    /// Whether something outside the window changed this provider's state
+    /// since the last check - a clipboard change delivered through
+    /// [`clipboard_event`](Self::clipboard_event), say. The host answers a
+    /// `true` once with a `flint_protocol::WindowEventKind::Refresh` for the
+    /// open window, so the new state reaches the screen without waiting for
+    /// the next keystroke.
+    fn take_window_refresh(&self) -> bool {
+        false
+    }
+
     /// One of this provider's registered global shortcuts was pressed.
     fn hotkey_event(&self, _action: &str) -> HotkeyOutcome {
         HotkeyOutcome::None

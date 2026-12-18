@@ -25,3 +25,8 @@ sha256 = "98903e32cde0a002d141d0fe36990b309778099ea1b600d550cccaa9df2d017f"
 platform = "macos-x86_64"
 file = "jsonfmt-0.3.0-macos-universal.flintplugin"
 sha256 = "98903e32cde0a002d141d0fe36990b309778099ea1b600d550cccaa9df2d017f"
+
+[[assets]]
+platform = "windows-x86_64"
+file = "jsonfmt-0.3.0-windows-x86_64.flintplugin"
+sha256 = "62d5f69c95f8b43c7bffbb9aea3405002729ef5bdb16d681313c18c7733eed6d"

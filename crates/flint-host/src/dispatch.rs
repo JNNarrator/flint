@@ -402,7 +402,12 @@ impl Dispatcher {
             }
             Capability::ClipboardWrite => {
                 use base64::Engine as _;
-                if let Some(image) = args.get("image_png").and_then(Value::as_str) {
+                // `sequence` is the clipboard's change counter right after
+                // the write. A plugin that also watches the clipboard gets
+                // the counter with every change event, so it can tell its
+                // own write coming back from a copy the user made - without
+                // guessing by content, which a DIB round trip alters.
+                let written = if let Some(image) = args.get("image_png").and_then(Value::as_str) {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(image)
                         .map_err(|error| format!("image_png is not valid base64: {error}"))?;
@@ -415,13 +420,15 @@ impl Dispatcher {
                     }
                     flint_platform::clipboard_write_image(&bytes)
                         .map_err(|error| format!("could not write the clipboard: {error}"))?;
-                    Ok(serde_json::json!({ "written": bytes.len() }))
+                    bytes.len()
                 } else {
                     let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                     flint_platform::copy_to_clipboard(text)
-                        .map(|()| serde_json::json!({ "written": text.chars().count() }))
-                        .map_err(|error| format!("could not write the clipboard: {error}"))
-                }
+                        .map_err(|error| format!("could not write the clipboard: {error}"))?;
+                    text.chars().count()
+                };
+                let sequence = flint_platform::clipboard_change_count().unwrap_or(0);
+                Ok(serde_json::json!({ "written": written, "sequence": sequence }))
             }
             Capability::ClipboardWatch => {
                 let Some(monitor) = &self.clipboard_watch else {
@@ -1087,23 +1094,35 @@ mod tests {
             &[Capability::ClipboardWrite, Capability::ClipboardRead],
             None,
         );
-        let marker = format!("flint-clipboard-probe-{}", std::process::id());
+        // Chinese, quotes, a newline and an emoji: text that the shell-based
+        // Windows path mangled through the console code page.
+        let marker = format!(
+            "flint-剪贴板探针-{}-\u{1F680}\n第二行 \"'` \u{1F600}",
+            std::process::id()
+        );
 
-        d.dispatch(
-            "dev.demo",
-            "clipboard.write",
-            &serde_json::json!({ "text": marker }),
-        )
-        .unwrap();
+        let written = d
+            .dispatch(
+                "dev.demo",
+                "clipboard.write",
+                &serde_json::json!({ "text": marker }),
+            )
+            .unwrap();
 
         let read = d
             .dispatch("dev.demo", "clipboard.read", &Value::Null)
             .unwrap();
         assert_eq!(
-            read["text"].as_str().unwrap_or("").trim_end(),
+            read["text"].as_str().unwrap_or(""),
             marker,
-            "the clipboard must hold what was just written"
+            "the clipboard must hold exactly what was just written"
         );
+        // The write reports the change counter, and it is the one a watcher
+        // would echo for this very change.
+        let sequence = written["sequence"]
+            .as_i64()
+            .expect("clipboard.write reports a sequence number");
+        assert_eq!(read["change_count"].as_i64(), Some(sequence));
     }
 
     #[test]

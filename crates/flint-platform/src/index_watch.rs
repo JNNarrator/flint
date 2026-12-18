@@ -38,20 +38,6 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 /// How often a dirty index is written back to disk.
 const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Directories that produce more noise than signal. Watched roots are pruned
-/// the same way the scanner prunes them, so the two agree about what is indexed.
-const IGNORED_NAMES: &[&str] = &[
-    "node_modules",
-    ".git",
-    "target",
-    ".cargo",
-    ".rustup",
-    "__pycache__",
-    ".venv",
-    "Caches",
-    "DerivedData",
-];
-
 pub struct IndexWatcher {
     index: Arc<RwLock<SlabIndex>>,
     roots: Vec<PathBuf>,
@@ -99,11 +85,12 @@ impl IndexWatcher {
         }
 
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+        let watched = self.roots.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let Ok(event) = event else { return };
                 for path in event.paths {
-                    if !is_ignored(&path) {
+                    if !is_ignored(&path, &watched) {
                         let _ = tx.send(path);
                     }
                 }
@@ -206,30 +193,27 @@ fn classify(path: &Path) -> Kind {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Kind::File;
     };
-    if metadata.is_dir() {
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            return Kind::App;
-        }
-        Kind::Dir
-    } else if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("app") || ext.eq_ignore_ascii_case("exe"))
-    {
-        Kind::App
-    } else {
-        Kind::File
-    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    crate::classify(path, name, metadata.is_dir())
 }
 
-fn is_ignored(path: &Path) -> bool {
-    path.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy();
-        IGNORED_NAMES
-            .iter()
-            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+/// Whether a change under `path` matters, judged the way the scanner judges
+/// where to descend: by the directory names *below the watched root*. A root
+/// may itself sit under a pruned name (the user's Start Menu lives under
+/// `AppData`); what lies above it is none of the watcher's business.
+fn is_ignored(path: &Path, roots: &[PathBuf]) -> bool {
+    let below_root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len())
+        .and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| path.to_path_buf());
+    below_root.ancestors().skip(1).any(|dir| {
+        dir.file_name()
+            .is_some_and(|name| crate::is_pruned_name(&name.to_string_lossy()))
     })
 }
 
@@ -415,18 +399,66 @@ mod tests {
 
     #[test]
     fn noisy_directories_are_ignored() {
-        assert!(is_ignored(Path::new(
-            "/Users/x/project/node_modules/react/index.js"
-        )));
-        assert!(is_ignored(Path::new("/Users/x/project/.git/HEAD")));
-        assert!(!is_ignored(Path::new("/Users/x/Documents/notes.md")));
+        let roots = [PathBuf::from("/")];
+        assert!(is_ignored(
+            Path::new("/Users/x/project/node_modules/react/index.js"),
+            &roots
+        ));
+        assert!(is_ignored(Path::new("/Users/x/project/.git/HEAD"), &roots));
+        assert!(!is_ignored(
+            Path::new("/Users/x/Documents/notes.md"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn a_root_under_a_pruned_name_is_still_watched() {
+        // The per-user Start Menu lives under `AppData`. Only what is below
+        // the root counts, or every shortcut would be dropped.
+        #[cfg(target_os = "windows")]
+        let (root, changed) = (
+            PathBuf::from(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu"),
+            PathBuf::from(
+                r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Flint.lnk",
+            ),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (root, changed) = (
+            PathBuf::from("/Users/x/AppData/Start Menu"),
+            PathBuf::from("/Users/x/AppData/Start Menu/Programs/Flint.lnk"),
+        );
+        assert!(!is_ignored(&changed, std::slice::from_ref(&root)));
+
+        // Seen through the drive root alone the same change is pruned,
+        // which is why the Start Menu is a root of its own; with both roots
+        // in play the nearer one decides.
+        let drives = [PathBuf::from(if cfg!(target_os = "windows") {
+            r"C:\"
+        } else {
+            "/"
+        })];
+        assert!(is_ignored(&changed, &drives));
+        assert!(!is_ignored(&changed, &[drives[0].clone(), root]));
     }
 
     #[test]
     fn classify_distinguishes_apps_and_directories() {
         let base = temp("classify");
-        let app = base.join("Thing.app");
-        std::fs::create_dir_all(&app).unwrap();
+        // Each platform marks an application its own way: a bundle on macOS,
+        // a shortcut or a program on Windows.
+        #[cfg(target_os = "macos")]
+        let app = {
+            let app = base.join("Thing.app");
+            std::fs::create_dir_all(&app).unwrap();
+            app
+        };
+        #[cfg(target_os = "windows")]
+        let app = {
+            let app = base.join("Thing.lnk");
+            std::fs::write(&app, b"L").unwrap();
+            app
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert_eq!(classify(&app), Kind::App);
 
         let plain = base.join("plain");

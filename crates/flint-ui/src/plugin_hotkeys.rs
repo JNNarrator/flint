@@ -22,6 +22,8 @@ use flint_host::dispatch::HostService;
 use flint_host::provider::HotkeyOutcome;
 use global_hotkey::GlobalHotKeyManager;
 use global_hotkey::hotkey::HotKey;
+#[cfg(target_os = "windows")]
+use gpui::App;
 use serde_json::{Value, json};
 
 /// The one Carbon hotkey manager of the process, shared with the launcher's
@@ -47,6 +49,40 @@ impl SharedHandle {
     fn and_then<T>(self, f: impl FnOnce(&GlobalHotKeyManager) -> Option<T>) -> Option<T> {
         self.with(f).flatten()
     }
+}
+
+/// The UI thread's executor, installed once by `install_ui_executor`.
+///
+/// Windows is the reason it exists: `RegisterHotKey` must run on the thread
+/// that owns the hotkey window, and the shared manager's window belongs to
+/// the UI thread that created it. `plugin_windows::on_main` runs inline on
+/// Windows, so without this hop a capability call would register from a
+/// sidecar reader thread and fail with ERROR_INVALID_WINDOW_HANDLE (1408).
+#[cfg(target_os = "windows")]
+static UI_EXECUTOR: std::sync::OnceLock<gpui::SendForegroundExecutor> = std::sync::OnceLock::new();
+
+/// Remember the UI thread's executor. Call once, on the UI thread.
+#[cfg(target_os = "windows")]
+pub fn install_ui_executor(cx: &App) {
+    let _ = UI_EXECUTOR.set(cx.foreground_executor().to_send());
+}
+
+/// Run `f` on the UI thread and wait briefly for its result.
+///
+/// A process without the executor (a CLI, a test) runs `f` inline, which is
+/// what `plugin_windows::on_main` does there anyway.
+#[cfg(target_os = "windows")]
+fn on_ui_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let Some(executor) = UI_EXECUTOR.get().cloned() else {
+        return Some(f());
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    executor
+        .spawn(async move {
+            let _ = tx.send(f());
+        })
+        .detach();
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,13 +239,21 @@ impl PluginHotkeys {
             let plugin = plugin.to_string();
             let args = args.clone();
             let inner = inner.clone();
-            // OS registration on macOS must happen on the main thread. The
-            // capability call itself arrives on a sidecar reader thread.
-            crate::plugin_windows::on_main(move || {
+            // OS registration must happen on the UI thread: on macOS Carbon
+            // requires it, on Windows the shared manager's hotkey window
+            // belongs to that thread. The capability call itself arrives on a
+            // sidecar reader thread.
+            let work = move || {
                 let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 handle_capability(&inner, &mut state, &plugin, &args)
-            })
-            .ok_or_else(|| "the hotkey service did not answer in time".to_string())?
+            };
+            // `on_main` runs inline on Windows, so that platform hops through
+            // the UI executor instead.
+            #[cfg(target_os = "windows")]
+            let result = on_ui_thread(work);
+            #[cfg(not(target_os = "windows"))]
+            let result = crate::plugin_windows::on_main(work);
+            result.ok_or_else(|| "the hotkey service did not answer in time".to_string())?
         })
     }
 

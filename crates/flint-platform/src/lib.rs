@@ -5,10 +5,17 @@
 //! API directly, and this crate never knows about UI.
 
 pub mod autostart;
+#[cfg(windows)]
+mod clipboard_win;
 pub mod fetch;
+#[cfg(windows)]
+mod icon_win;
+#[cfg(windows)]
+pub use icon_win::{file_icon_png, init_icon_thread};
 pub mod fsevents;
 pub mod index_watch;
 pub mod instance;
+pub mod system;
 pub mod usn;
 
 use std::path::{Path, PathBuf};
@@ -58,6 +65,10 @@ const PRUNED_PATHS: &[&str] = &[
 /// Directory *names* skipped anywhere in the tree. A launcher result is a name
 /// a person recognises; nobody searches for a file inside `node_modules`, and
 /// those trees are where most of the entry count lives.
+///
+/// The Windows ones are the system's own churn: a full scan of `C:` otherwise
+/// spends most of its time and memory on component manifests, driver packages
+/// and prefetch records that are only ever noise in a result list.
 const PRUNED_NAMES: &[&str] = &[
     "node_modules",
     ".git",
@@ -78,6 +89,13 @@ const PRUNED_NAMES: &[&str] = &[
     "AppData",
     "$RECYCLE.BIN",
     "System Volume Information",
+    "WinSxS",
+    "Prefetch",
+    "SoftwareDistribution",
+    "FileRepository",
+    "DriverStore",
+    "Catroot",
+    "Catroot2",
 ];
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -89,18 +107,22 @@ pub struct ScanStats {
     pub roots: usize,
 }
 
-fn is_pruned_path(path: &Path) -> bool {
+pub(crate) fn is_pruned_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     PRUNED_PATHS
         .iter()
         .any(|p| text == *p || text.starts_with(&format!("{p}/")))
 }
 
-fn is_pruned_name(name: &str) -> bool {
+/// Whether a directory *name* is skipped anywhere in the tree. The scanner
+/// stops descending there and the watcher drops what happens below.
+pub(crate) fn is_pruned_name(name: &str) -> bool {
     PRUNED_NAMES.iter().any(|p| name.eq_ignore_ascii_case(p))
 }
 
-fn classify(_path: &Path, name: &str, is_dir: bool) -> flint_core::Kind {
+/// What a filesystem entry is. The scanner and the watcher both ask here, so
+/// a shortcut can never be an application to one and a file to the other.
+pub(crate) fn classify(_path: &Path, name: &str, is_dir: bool) -> flint_core::Kind {
     #[cfg(target_os = "macos")]
     {
         if is_dir && name.ends_with(".app") {
@@ -182,8 +204,7 @@ fn app_display_names(path: &Path) -> Option<Vec<String>> {
 /// Returns an empty vector for a name with no Han character: an English name is
 /// already indexed, and transliterating it would only add a lowercase
 /// duplicate.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn pinyin_aliases(name: &str) -> Vec<String> {
+pub fn pinyin_aliases(name: &str) -> Vec<String> {
     use pinyin::ToPinyin;
 
     let mut full = String::new();
@@ -349,10 +370,119 @@ pub fn scan_into(
     stats
 }
 
-/// One root, everything below it: the whole disk.
+/// Everything a launch-worthy file lives under: the whole disk.
+///
+/// macOS has one filesystem root. Windows has one per drive, and `/` there is
+/// only the root of *the current drive* - whichever the working directory
+/// happens to be on - so a launcher started from D: never saw anything on
+/// C:, which is where installed applications live. Every fixed drive is a
+/// root, plus the signed-in user's Start Menu: it sits under `AppData`,
+/// which the drive scan prunes by name. (The all-users Start Menu is under
+/// `ProgramData`, which the drive scan reaches.)
 pub fn full_disk_roots() -> Vec<Root> {
-    vec![Root::new("/", 96)]
+    #[cfg(target_os = "macos")]
+    {
+        vec![Root::new("/", 96)]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut roots: Vec<Root> = fixed_drives()
+            .into_iter()
+            .map(|drive| Root::new(drive, 96))
+            .collect();
+        if roots.is_empty() {
+            roots.push(Root::new("/", 96));
+        }
+        if let Some(start_menu) = user_start_menu() {
+            roots.push(Root::new(start_menu, 8));
+        }
+        roots
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        vec![Root::new("/", 96)]
+    }
 }
+
+/// The local hard drives, as `C:\` style roots.
+///
+/// Removable, network and optical drives are left out: their contents come
+/// and go, and a launcher that lists a disconnected drive's files is lying.
+#[cfg(target_os = "windows")]
+fn fixed_drives() -> Vec<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+    // `DRIVE_FIXED` in the SDK, spelled out because the constant lives behind
+    // a windows-sys feature nothing else needs.
+    const DRIVE_FIXED: u32 = 3;
+
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|&index| mask & (1 << index) != 0)
+        .map(|index| format!("{}:\\", (b'A' + index as u8) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            (unsafe { GetDriveTypeW(wide.as_ptr()) }) == DRIVE_FIXED
+        })
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The signed-in user's Start Menu, where per-user installs put their
+/// shortcuts, named the way people know the application.
+#[cfg(target_os = "windows")]
+fn user_start_menu() -> Option<PathBuf> {
+    let menu = dirs::data_dir()?.join(r"Microsoft\Windows\Start Menu");
+    menu.is_dir().then_some(menu)
+}
+
+/// A path in the form every other API, and the user, expects.
+///
+/// `std::fs::canonicalize` on Windows returns verbatim paths (`\\?\C:\...`).
+/// They are what the watcher needs to compare against, but they read badly
+/// in a result row and `cmd /C start` is not fond of them either. A drive
+/// path loses the prefix and a UNC path gets its `\\` back; anything else
+/// (a volume GUID, a device path) has no plain form and is returned as is.
+pub fn plain_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let text = path.as_os_str().to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Let go of the console this process was given, when it is ours alone.
+///
+/// `flint.exe` is a console program so that `flint search` and friends print
+/// normally. Started from a shortcut or at login, Windows gives it a console
+/// nobody asked for: a terminal window that sits open for as long as the
+/// launcher runs. When this process is the console's only client, that
+/// console exists only for it, so releasing it closes the window. A launcher
+/// started from a terminal shares that terminal's console with the shell and
+/// keeps it. Output redirected to a pipe or a file is unaffected either way.
+#[cfg(target_os = "windows")]
+pub fn release_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    let mut clients = [0u32; 4];
+    // Zero means no console at all (pipes, a pty); more than one means the
+    // console is someone else's too.
+    let count = unsafe { GetConsoleProcessList(clients.as_mut_ptr(), clients.len() as u32) };
+    if count == 1 && clients[0] == std::process::id() {
+        unsafe { FreeConsole() };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn release_own_console() {}
 
 /// Open a path with the OS default handler.
 ///
@@ -402,6 +532,18 @@ pub fn reveal_path(path: &std::path::Path) -> std::io::Result<()> {
     open_path(parent)
 }
 
+/// Encode top-down RGBA rows as PNG. The one image form the UI accepts
+/// from this crate; shared by the clipboard (a pasted DIB) and file icons.
+#[cfg(windows)]
+pub(crate) fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let mut out = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
 /// A clipboard image, normalised to PNG plus its dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardImage {
@@ -441,18 +583,7 @@ pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
 
 #[cfg(target_os = "windows")]
 pub fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    // `clip` ships with Windows; passing stdin avoids quoting the text into a
-    // command line, where a quote or newline would corrupt it.
-    let mut child = std::process::Command::new("clip")
-        .stdin(std::process::Stdio::piped())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(text.as_bytes())?;
-    }
-    child.wait().map(|_| ())
+    clipboard_win::write_text(text)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -480,26 +611,7 @@ pub fn clipboard_write_image(png: &[u8]) -> std::io::Result<()> {
 
 #[cfg(target_os = "windows")]
 pub fn clipboard_write_image(png: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png);
-    let script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b64 = [Console]::In.ReadToEnd(); $bytes = [Convert]::FromBase64String($b64); $ms = New-Object System.IO.MemoryStream(,$bytes); $img = [System.Drawing.Image]::FromStream($ms); [System.Windows.Forms.Clipboard]::SetImage($img)";
-    let mut child = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .stdin(std::process::Stdio::piped())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(encoded.as_bytes())?;
-    }
-    let status = child.wait()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "PowerShell could not write the clipboard image",
-        ))
-    }
+    clipboard_win::write_image(png)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -559,35 +671,7 @@ fn clipboard_image_from_data(data: &objc2_foundation::NSData) -> Option<Clipboar
 
 #[cfg(target_os = "windows")]
 pub fn clipboard_read() -> std::io::Result<ClipboardContent> {
-    use std::os::windows::process::CommandExt;
-    let script = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $b64 = [Convert]::ToBase64String($ms.ToArray()); Write-Output ('IMG:' + $img.Width + 'x' + $img.Height + ':' + $b64) } else { $t = [System.Windows.Forms.Clipboard]::GetText(); if ($t -ne $null) { Write-Output ('TXT:' + $t) } }";
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let text = text.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = text.strip_prefix("IMG:") {
-        let mut parts = rest.splitn(3, ':');
-        let dims = parts.next().unwrap_or_default();
-        let data = parts.next().unwrap_or_default();
-        let (_w, _h) = dims.split_once('x').unwrap_or((dims, "0"));
-        let width = _w.parse().unwrap_or(0);
-        let height = _h.parse().unwrap_or(0);
-        let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
-            .map_err(|error| std::io::Error::other(format!("bad clipboard image: {error}")))?;
-        return Ok(ClipboardContent {
-            text: None,
-            image: Some(ClipboardImage { png, width, height }),
-        });
-    }
-    if let Some(rest) = text.strip_prefix("TXT:") {
-        return Ok(ClipboardContent {
-            text: Some(rest.to_string()),
-            image: None,
-        });
-    }
-    Ok(ClipboardContent::default())
+    clipboard_win::read()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -688,12 +772,7 @@ pub fn clipboard_text() -> std::io::Result<String> {
 
 #[cfg(target_os = "windows")]
 pub fn clipboard_text() -> std::io::Result<String> {
-    use std::os::windows::process::CommandExt;
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(clipboard_read()?.text.unwrap_or_default())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
