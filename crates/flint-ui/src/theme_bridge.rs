@@ -121,20 +121,20 @@ pub fn appearance_of(appearance: Appearance) -> gpui_component::ThemeMode {
     }
 }
 
-/// ARGB (Flint's storage) → (r, g, b, a) as floats.
-fn unpack(argb: u32) -> (f32, f32, f32, f32) {
+/// `0xRRGGBBAA` (Flint's storage) → (r, g, b, a) as floats.
+fn unpack(packed: u32) -> (f32, f32, f32, f32) {
     (
-        ((argb >> 16) & 0xFF) as f32 / 255.0,
-        ((argb >> 8) & 0xFF) as f32 / 255.0,
-        (argb & 0xFF) as f32 / 255.0,
-        ((argb >> 24) & 0xFF) as f32 / 255.0,
+        ((packed >> 24) & 0xFF) as f32 / 255.0,
+        ((packed >> 16) & 0xFF) as f32 / 255.0,
+        ((packed >> 8) & 0xFF) as f32 / 255.0,
+        (packed & 0xFF) as f32 / 255.0,
     )
 }
 
-/// ARGB → Hsla. Flint's palette is authored in RGB while the kit stores Hsla;
-/// the conversion is exact, hue included.
-fn unpack_hsla(argb: u32) -> Hsla {
-    let (r, g, b, a) = unpack(argb);
+/// `0xRRGGBBAA` → Hsla. Flint's palette is authored in RGB while the kit
+/// stores Hsla; the conversion is exact, hue included.
+fn unpack_hsla(packed: u32) -> Hsla {
+    let (r, g, b, a) = unpack(packed);
     let (h, s, l) = rgb_to_hsl(r, g, b);
     hsla(h, s, l, a)
 }
@@ -161,4 +161,27 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         ((r - g) / d + 4.0) / 6.0
     };
     (h, s, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpack_reads_rgba_not_argb() {
+        // 0xFFFFFF0A is white at 4% alpha, not an opaque yellow: the
+        // alpha byte is the last one.
+        let (r, g, b, a) = unpack(0xFFFFFF0A);
+        assert_eq!((r, g, b), (1.0, 1.0, 1.0));
+        assert!((a - 10.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn accent_keeps_its_hue() {
+        let hsla = unpack_hsla(0xE8743BFF);
+        assert!((hsla.a - 1.0).abs() < 1e-6);
+        // Orange: hue in the 0.0..0.1 range, not a blue-violet.
+        assert!(hsla.h > 0.0 && hsla.h < 0.12, "hue was {}", hsla.h);
+        assert!(hsla.s > 0.5 && hsla.l > 0.3 && hsla.l < 0.7);
+    }
 }

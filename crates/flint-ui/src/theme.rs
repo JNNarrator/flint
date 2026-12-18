@@ -184,7 +184,7 @@ impl Theme {
                 input_text: 0xF5F5F7FF,
                 input_placeholder: 0x98989DFF,
                 caret: 0xE8743BFF,
-                item_selected_bg: 0xFFFFFF1F,
+                item_selected_bg: 0xFFFFFF0A,
                 item_selected_text: 0xFFFFFFFF,
                 item_text: 0xE8E8EDFF,
                 item_subtitle: 0x9A9AA0FF,

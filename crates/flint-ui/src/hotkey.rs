@@ -35,8 +35,8 @@ pub(crate) struct MainThread<T> {
 unsafe impl<T> Send for MainThread<T> {}
 unsafe impl<T> Sync for MainThread<T> {}
 
-pub(crate) fn shared_manager()
--> &'static std::sync::Mutex<Option<MainThread<GlobalHotKeyManager>>> {
+pub(crate) fn shared_manager() -> &'static std::sync::Mutex<Option<MainThread<GlobalHotKeyManager>>>
+{
     static SHARED: std::sync::OnceLock<std::sync::Mutex<Option<MainThread<GlobalHotKeyManager>>>> =
         std::sync::OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(None))
@@ -233,7 +233,8 @@ impl HotkeyManager {
             }
         };
         manager.register(hotkey)?;
-        *shared_manager().lock().unwrap_or_else(|e| e.into_inner()) = Some(MainThread { inner: manager });
+        *shared_manager().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(MainThread { inner: manager });
         Ok(Self { hotkey, chord })
     }
 

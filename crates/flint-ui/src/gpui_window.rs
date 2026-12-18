@@ -12,10 +12,10 @@ use flint_host::{Engine, Host};
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
-    App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image, ImageSource,
-    KeyDownEvent, Keystroke, ParentElement, Render, SharedString, TitlebarOptions, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::*, px, size,
+    App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image,
+    ImageSource, KeyDownEvent, Keystroke, ParentElement, Render, SharedString, TitlebarOptions,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    img, point, prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
@@ -1189,15 +1189,27 @@ impl Render for LauncherView {
         // Tell the platform where our text field is. Text arrives through this
         // handler, and so does the input method: it uses `bounds_for_range` to
         // place the candidate window, which otherwise lands in a corner.
+        // Registered in a canvas paint callback (not render): the platform
+        // needs the element's final bounds, which are only known at paint time.
         let input_bounds = Bounds::new(
             point(px(0.0), px(0.0)),
             size(px(PANEL_WIDTH), px(INPUT_HEIGHT)),
         );
-        window.handle_input(
-            &self.focus_handle,
-            gpui::ElementInputHandler::new(input_bounds, cx.entity()),
-            cx,
-        );
+        let focus_handle = self.focus_handle.clone();
+        let view = cx.entity();
+        let input_canvas = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _t, window, cx| {
+                let _ = bounds;
+                window.handle_input(
+                    &focus_handle,
+                    gpui::ElementInputHandler::new(input_bounds, view),
+                    cx,
+                );
+            },
+        )
+        .w(px(0.0))
+        .h(px(0.0));
 
         // A newer-release prompt covers the panel, like a permission prompt:
         // it asks a question that comes before any search.
@@ -1414,10 +1426,18 @@ impl Render for LauncherView {
                     self.plugins_list = Some(state.clone());
                     state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
                 }
-                let state = self.plugins_list.as_ref().expect("plugins list just created");
+                let state = self
+                    .plugins_list
+                    .as_ref()
+                    .expect("plugins list just created");
                 state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
 
-                let mut body = div().flex().flex_col().child(List::new(state));
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(div().flex_1().min_h(px(0.0)).child(List::new(state)));
                 if let Some(error) = &self.registry_error {
                     let shown: String = error.chars().take(72).collect();
                     let ellipsis = if error.chars().count() > 72 {
@@ -1857,7 +1877,10 @@ impl Render for LauncherView {
                 self.settings_list = Some(state.clone());
                 state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
             }
-            let state = self.settings_list.as_ref().expect("settings list just created");
+            let state = self
+                .settings_list
+                .as_ref()
+                .expect("settings list just created");
             state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
             let body = List::new(state);
 
@@ -2036,6 +2059,7 @@ impl Render for LauncherView {
             .border_color(color(theme.panel_border))
             .shadow_2xl()
             .overflow_hidden()
+            .child(input_canvas)
             .child(glass_overlay(theme))
             .child(body_row)
             .child(footer(
@@ -3060,7 +3084,9 @@ impl SettingsDelegate {
         self.theme = view.state.theme();
         // Sync the kit's selection with the view's stored selection so
         // returning to the page keeps the cursor where it was.
-        self.selected = Some(gpui_component::IndexPath::new(view.state.settings_selection()));
+        self.selected = Some(gpui_component::IndexPath::new(
+            view.state.settings_selection(),
+        ));
     }
 }
 
@@ -3086,10 +3112,55 @@ impl ListDelegate for SettingsDelegate {
         let selected = self.selected == Some(ix);
         let index = ix.row;
         let view = self.view.clone();
-        let mut item = ListItem::new(format!("setting-{}", index))
+        // ListItem wraps its children in a block div, which stacks them
+        // vertically. One row-direction child keeps the icon, label and value
+        // on a single line.
+        let icon = div()
+            .flex_none()
+            .w(px(UI_ICON_SIZE))
+            .h(px(UI_ICON_SIZE))
             .flex()
             .items_center()
-            .justify_between()
+            .justify_center()
+            .when_some(
+                crate::ui_icons::icon(
+                    glyph,
+                    crate::brand::Artwork::for_appearance(theme.appearance),
+                ),
+                |el, icon| el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE))),
+            );
+        let content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .w_full()
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(13.5))
+                    .text_color(color(if selected {
+                        theme.item_selected_text
+                    } else {
+                        theme.item_text
+                    }))
+                    .child(label.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(color(if selected {
+                        theme.accent
+                    } else {
+                        theme.item_subtitle
+                    }))
+                    .child(value.clone()),
+            );
+        let item = ListItem::new(format!("setting-{}", index))
+            .min_w(px(0.0))
             .h(px(ROW_HEIGHT))
             .px(px(INPUT_PADDING_X))
             .when(selected, |el| el.bg(color(theme.item_selected_bg)))
@@ -3102,49 +3173,8 @@ impl ListDelegate for SettingsDelegate {
                     cx.notify();
                 })
                 .ok();
-            });
-        // The glyph icon slot.
-        item = item.child(
-            div()
-                .flex_none()
-                .w(px(UI_ICON_SIZE))
-                .h(px(UI_ICON_SIZE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when_some(
-                    crate::ui_icons::icon(glyph, crate::brand::Artwork::for_appearance(theme.appearance)),
-                    |el, icon| {
-                        el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE)))
-                    },
-                ),
-        );
-        item = item.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(color(if selected {
-                            theme.item_selected_text
-                        } else {
-                            theme.item_text
-                        }))
-                        .child(label.clone()),
-                ),
-        );
-        item = item.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(color(if selected {
-                    theme.accent
-                } else {
-                    theme.item_subtitle
-                }))
-                .child(value.clone()),
-        );
+            })
+            .child(content);
         Some(item)
     }
 
@@ -3158,7 +3188,12 @@ impl ListDelegate for SettingsDelegate {
     }
 
     /// Enter on a selected row triggers the same action as clicking it.
-    fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<ListState<Self>>) {
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
         if let Some(ix) = self.selected {
             let view = self.view.clone();
             view.update(cx, |v, cx| {
@@ -3235,7 +3270,9 @@ impl PluginManagerDelegate {
             .unwrap_or_else(|e| e.into_inner())
             .always_all();
         self.theme = view.state.theme();
-        self.selected = Some(gpui_component::IndexPath::new(view.state.settings_selection()));
+        self.selected = Some(gpui_component::IndexPath::new(
+            view.state.settings_selection(),
+        ));
     }
 }
 
@@ -3277,9 +3314,7 @@ impl ListDelegate for PluginManagerDelegate {
         let selected = self.selected == Some(ix);
         let view = self.view.clone();
         if ix.section == 0 {
-            let Some(info) = self.installed.get(ix.row) else {
-                return None;
-            };
+            let info = self.installed.get(ix.row)?;
             let permanent: Vec<flint_protocol::Capability> = self
                 .permanent
                 .iter()
@@ -3287,7 +3322,7 @@ impl ListDelegate for PluginManagerDelegate {
                 .map(|(_, list)| list.clone())
                 .unwrap_or_default();
             let new_version = None; // update_available is a view method; the
-                                   // delegate reads the snapshot instead.
+            // delegate reads the snapshot instead.
             let busy = false;
             let item = ListItem::new(format!("plugin-{}", info.id))
                 .flex()
@@ -3301,9 +3336,7 @@ impl ListDelegate for PluginManagerDelegate {
                 );
             Some(item)
         } else {
-            let Some(entry) = self.available.get(ix.row) else {
-                return None;
-            };
+            let entry = self.available.get(ix.row)?;
             let installing = false;
             let item = ListItem::new(format!("available-{}", entry.id))
                 .flex()

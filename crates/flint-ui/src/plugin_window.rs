@@ -23,7 +23,9 @@ use gpui::{
 };
 use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{EditorState, Escape, InputEditsEvent, InputEvent, Search, set_language_config};
+use gpui_component::input::{
+    EditorState, Escape, InputEditsEvent, InputEvent, Search, set_language_config,
+};
 use gpui_component::list::{List, ListState};
 use gpui_component::{IconName, Sizable};
 use regex::Regex;
@@ -504,12 +506,12 @@ impl PluginWindowView {
                         .collect();
                     if !typed.is_empty() {
                         let chars: Vec<char> = typed.chars().collect();
-                    if let [ch] = chars[..] {
-                        self.editor.type_char(ch);
-                    } else {
-                        self.editor.insert_raw(&typed);
-                    }
-                    self.queue(cx);
+                        if let [ch] = chars[..] {
+                            self.editor.type_char(ch);
+                        } else {
+                            self.editor.insert_raw(&typed);
+                        }
+                        self.queue(cx);
                     }
                 }
             }
@@ -723,7 +725,11 @@ impl PluginWindowView {
             return;
         }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            self.set_input(&serde_json::to_string(&value).unwrap_or_default(), window, cx);
+            self.set_input(
+                &serde_json::to_string(&value).unwrap_or_default(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -816,7 +822,7 @@ impl PluginWindowView {
         let Some(range) = outdent_range(&text, caret) else {
             return;
         };
-        let Some(handle) = self.gpui_handle.clone() else {
+        let Some(handle) = self.gpui_handle else {
             return;
         };
         let state = state.clone();
@@ -859,7 +865,8 @@ impl PluginWindowView {
         if editor_moved && !tree_moved && editor_max > 1.0 && tree_max > 1.0 {
             // The editor scrolled: the tree follows at the same progress.
             let target = (editor_off / editor_max * tree_max).clamp(0.0, tree_max);
-            self.tree_scroll.set_offset(point(px(0.0), px(-target as f32)));
+            self.tree_scroll
+                .set_offset(point(px(0.0), px(-target as f32)));
             return true;
         }
         if tree_moved && !editor_moved && editor_max > 1.0 && tree_max > 1.0 {
@@ -875,11 +882,7 @@ impl PluginWindowView {
     /// text, caret, selection, scrolling, the gutter and highlighting; the
     /// theme bridge keeps its palette on Flint's. Created lazily - the view
     /// constructor has no `Window`, and `EditorState::new` wants one.
-    fn input_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn input_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         if self.editor_kit.is_none() {
             // One global language config: the bracket pairs and the two
             // indent regexes the spike validated. `IndentationRules::default()`
@@ -1018,7 +1021,10 @@ impl PluginWindowView {
                     };
                     (message.clone(), ink)
                 }
-                _ => ("输入 JSON 后在这里展示树形结构".to_string(), theme.hint_text),
+                _ => (
+                    "输入 JSON 后在这里展示树形结构".to_string(),
+                    theme.hint_text,
+                ),
             };
             pane = pane.child(
                 div().flex_1().items_center().child(
@@ -1091,13 +1097,6 @@ fn sanitize(id: &str) -> String {
     id.replace(['.', ':', '/'], "_")
 }
 
-/// Map a click's x offset from the line's left edge to a column, the way
-/// Zed's editor does it: layout the line with the real text system and take
-/// the closest character boundary. Dividing by an average character width
-/// drifts as soon as the line is not pure ASCII monospace - a CJK glyph in a
-/// JSON string is double-width, a digit is not - while the layout's glyph
-/// positions are exactly where the text is drawn.
-
 /// Is this keystroke a copy/paste modifier (⌘ on macOS, Ctrl elsewhere)?
 fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
     #[cfg(target_os = "macos")]
@@ -1110,13 +1109,6 @@ fn is_modifier(keystroke: &gpui::Keystroke) -> bool {
     }
 }
 
-/// Word motion: Option+arrows on macOS, Ctrl+arrows on Windows. On Windows
-/// the plain Ctrl+arrow is the word shortcut, so it must not also be read as
-/// the line-end command modifier.
-
-
-/// Every char offset of `query` in `text` (case-insensitive), for the
-/// search box's ↑↓ navigation and the editor's row filter.
 /// The indent to shed when the caret sits right after a `}` that is its
 /// line's first real character and carries at least one full indent level
 /// (Zed's auto-outdent; byte offsets, same unit as the kit's selection).
@@ -1139,6 +1131,8 @@ fn outdent_range(text: &str, caret: usize) -> Option<std::ops::Range<usize>> {
     Some((caret - 3)..(caret - 1))
 }
 
+/// Every char offset of `query` in `text` (case-insensitive), for the
+/// search box's ↑↓ navigation and the editor's row filter.
 fn match_occurrences(text: &str, query: &str) -> Vec<usize> {
     if query.is_empty() {
         return Vec::new();
@@ -1246,6 +1240,53 @@ impl Render for PluginWindowView {
 
         // Our own title bar. The OS one would be the single piece of chrome we
         // cannot theme, and it would sit above a panel that is otherwise ours.
+        // Pin button for the title bar: only when the view declared pin/unpin
+        // actions. Constructed before the div chain because Button has a
+        // lifetime that ties to &mut self.
+        let has_pin_action = match &self.view {
+            Some(View::List { actions, .. }) => {
+                actions.iter().any(|a| a.id == "pin" || a.id == "unpin")
+            }
+            _ => false,
+        };
+        let pin_button = if has_pin_action {
+            let has_unpin = match &self.view {
+                Some(View::List { actions, .. }) => actions.iter().any(|a| a.id == "unpin"),
+                _ => false,
+            };
+            let action_id = if has_unpin { "unpin" } else { "pin" };
+            let tx = self.tx.clone();
+            let window_id = self.window;
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .text_size(px(14.0))
+                    .text_color(color(if has_unpin {
+                        theme.accent
+                    } else {
+                        theme.hint_text
+                    }))
+                    .child(SharedString::from(if has_unpin { "📌" } else { "📍" }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |_view: &mut Self, _event, _window, _cx| {
+                            let _ = tx.send(WindowEvent {
+                                window: window_id,
+                                kind: WindowEventKind::Action,
+                                text: String::new(),
+                                item: None,
+                                action: Some(action_id.to_string()),
+                            });
+                        }),
+                    ),
+            )
+        } else {
+            None
+        };
         let title_bar = div()
             .flex()
             .items_center()
@@ -1278,13 +1319,14 @@ impl Render for PluginWindowView {
                     ),
             )
             .child(
-                // Minimize, then close: a window the user only wants out of
-                // the way should come back with its input intact, so minimize is
-                // not a loss.
+                // Pin, then minimize, then close: the pin button sits with the
+                // window controls in the top-right corner, not in the actions
+                // bar beside the list rows.
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .when_some(pin_button, |el, btn| el.child(btn))
                     .child(
                         // The id is per window: two plugin windows live in the
                         // same process, and a shared element id would collide.
@@ -1383,13 +1425,13 @@ impl Render for PluginWindowView {
                 view.match_index = 0;
                 cx.notify();
             }))
-            .on_action(cx.listener(
-                |view: &mut Self, _: &Escape, window: &mut Window, cx| {
+            .on_action(
+                cx.listener(|view: &mut Self, _: &Escape, window: &mut Window, cx| {
                     view.close_requested = true;
                     window.remove_window();
                     cx.notify();
-                },
-            ))
+                }),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -1566,8 +1608,7 @@ fn generic_text_body(content: &str, mono: bool, theme: Theme) -> gpui::Div {
 }
 
 /// One toolbar action, handed to a button as a boxed closure.
-type ToolAction =
-    Box<dyn Fn(&mut PluginWindowView, &mut Window, &mut Context<PluginWindowView>)>;
+type ToolAction = Box<dyn Fn(&mut PluginWindowView, &mut Window, &mut Context<PluginWindowView>)>;
 
 /// One small toolbar button.
 fn tool_button(
@@ -1989,6 +2030,9 @@ mod outdent_tests {
         let text = "{\n  \"键\": 1\n  }";
         let caret = text.len(); // the caret parked at the end
         // The shed range is the two spaces before the brace: caret-3..caret-1.
-        assert_eq!(outdent_range(text, caret), Some(text.len() - 3..text.len() - 1));
+        assert_eq!(
+            outdent_range(text, caret),
+            Some(text.len() - 3..text.len() - 1)
+        );
     }
 }

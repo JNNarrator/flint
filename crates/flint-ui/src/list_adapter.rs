@@ -129,21 +129,24 @@ impl ListDelegate for PluginListDelegate {
     ) -> Option<ListItem> {
         let row = self.row(ix)?;
         let theme = self.theme;
-        let mut item = ListItem::new(format!("plugin-list-row-{}", row.id))
+        // ListItem wraps its children in a block div, which stacks them
+        // vertically. One row-direction child is what puts the icon, the text
+        // and the row actions on a single line.
+        let mut content = div()
             .flex()
-            .min_w(px(0.0))
-            .px(px(14.0))
-            .py(px(8.0));
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .min_w(px(0.0));
 
         if let Some(icon) = row.icon.clone() {
-            item = item.child(
-                div().child(
-                    gpui::img(icon)
-                        .w(px(40.0))
-                        .h(px(40.0))
-                        .rounded(px(4.0))
-                        .flex_shrink_0(),
-                ),
+            content = content.child(
+                gpui::img(icon)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(4.0))
+                    .flex_shrink_0(),
             );
         } else if let Some(name) = &row.symbol
             && let Some(icon) = ui_icons::icon(
@@ -151,44 +154,60 @@ impl ListDelegate for PluginListDelegate {
                 crate::brand::Artwork::for_appearance(theme.appearance),
             )
         {
-            item = item.child(div().child(gpui::img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0()));
+            content = content.child(gpui::img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0());
         }
 
+        // Title and subtitle share one line: the title yields width to the
+        // subtitle and ellipsises, the subtitle stays whole.
         let mut texts = div()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
             .flex_1()
             .min_w(px(0.0))
-            .gap(px(2.0))
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .text_size(px(13.0))
                     .text_color(color(theme.item_text))
+                    .text_ellipsis()
                     .child(row.title.clone()),
             );
         if let Some(subtitle) = &row.subtitle {
             texts = texts.child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(color(theme.item_subtitle))
                     .child(subtitle.clone()),
             );
         }
-        item = item.child(texts);
+        content = content.child(texts);
 
         for action in &row.actions {
-            item = item.child(
+            content = content.child(
                 div()
+                    .flex_shrink_0()
                     .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(5.0))
                     .text_size(px(11.0))
                     .text_color(color(theme.accent))
                     .child(action.title.clone()),
             );
         }
-        Some(item)
+        Some(
+            ListItem::new(format!("plugin-list-row-{}", row.id))
+                .min_w(px(0.0))
+                .px(px(14.0))
+                .py(px(5.0))
+                .child(content),
+        )
     }
 
     fn render_empty(
