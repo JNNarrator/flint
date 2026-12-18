@@ -21,6 +21,9 @@ use gpui::{
 use crate::state::{LauncherState, WINDOW_ROWS};
 use crate::theme::{Theme, rgba};
 use gpui_component::Sizable;
+use gpui_component::WindowExt as _;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dialog::{AlertDialog, DialogFooter};
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
 
 /// What a launcher row's icon slot shows: a system application icon (a
@@ -56,10 +59,6 @@ const PAGE_STRIP_HEIGHT: f32 = 28.0;
 const SECTION_HEADER_HEIGHT: f32 = 30.0;
 /// One line of feedback under the window strip.
 const NOTICE_HEIGHT: f32 = 26.0;
-/// The permission prompt: header, capability, detail, footer.
-const PROMPT_BASE_HEIGHT: f32 = 210.0;
-/// One detail line in a permission prompt.
-const PROMPT_LINE_HEIGHT: f32 = 16.0;
 /// A plugin row: name, version, state, permissions.
 const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 /// Most rows the plugin manager shows at once. The rest scrolls: the registry
@@ -72,9 +71,6 @@ const MAX_HOTKEY_VISIBLE_ROWS: usize = 9;
 const REGISTRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Install-confirmation panel: chrome plus one line per capability.
 const INSTALL_PROMPT_BASE_HEIGHT: f32 = 150.0;
-/// New-release prompt: chrome plus up to three lines of notes.
-const UPDATE_PROMPT_BASE_HEIGHT: f32 = 190.0;
-const UPDATE_PROMPT_LINE_HEIGHT: f32 = 20.0;
 const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -306,6 +302,73 @@ struct UpdatePrompt {
     current: flint_host::update::Version,
     latest: flint_host::update::Version,
     release: flint_host::update::Release,
+}
+
+/// Identifies the prompt a kit dialog is showing, so a change in the view's
+/// prompt state replaces the dialog instead of stacking another.
+#[derive(Clone, PartialEq, Eq)]
+enum PromptDialogKey {
+    Permission {
+        plugin: String,
+        capability: String,
+        headline: String,
+    },
+    Update {
+        latest: String,
+    },
+    Install {
+        id: String,
+        version: String,
+        is_update: bool,
+    },
+}
+
+/// A snapshot of the modal prompt currently due, cloned out of the view so
+/// the kit dialog builder can be a `'static` closure.
+#[derive(Clone)]
+enum PromptSnapshot {
+    Permission {
+        plugin: String,
+        capability: String,
+        risk: &'static str,
+        headline: String,
+        details: Vec<String>,
+        consequence: String,
+    },
+    Update {
+        current: String,
+        latest: String,
+        notes: Vec<String>,
+    },
+    Install {
+        entry: flint_host::registry::Entry,
+        is_update: bool,
+    },
+}
+
+impl PromptSnapshot {
+    fn key(&self) -> PromptDialogKey {
+        match self {
+            PromptSnapshot::Permission {
+                plugin,
+                capability,
+                headline,
+                ..
+            } => PromptDialogKey::Permission {
+                plugin: plugin.clone(),
+                capability: capability.clone(),
+                headline: headline.clone(),
+            },
+            PromptSnapshot::Update { latest, .. } => PromptDialogKey::Update {
+                latest: latest.clone(),
+            },
+            PromptSnapshot::Install { entry, is_update } => PromptDialogKey::Install {
+                id: entry.id.clone(),
+                version: entry.version.clone(),
+                is_update: *is_update,
+            },
+        }
+    }
 }
 
 /// The plugin-shortcut list opened from a settings row.
@@ -567,6 +630,41 @@ impl LauncherView {
         self.install_prompt = Some(InstallPrompt { entry, is_update });
     }
 
+    /// A snapshot of the modal prompt currently due, if any. The controller
+    /// tick mirrors this into a kit alert dialog (permission > update >
+    /// install, the same priority the old full-panel prompts used).
+    fn prompt_snapshot(&self) -> Option<PromptSnapshot> {
+        if let Some(prompt) = &self.state.prompt {
+            let risk = match prompt.risk {
+                flint_protocol::Risk::Low => "低风险",
+                flint_protocol::Risk::Medium => "中风险",
+                flint_protocol::Risk::High => "高风险",
+                flint_protocol::Risk::Critical => "极高风险",
+            };
+            return Some(PromptSnapshot::Permission {
+                plugin: prompt.plugin_name.clone(),
+                capability: prompt.capability.as_str().to_string(),
+                risk,
+                headline: prompt.headline.clone(),
+                details: prompt.details.clone(),
+                consequence: prompt.consequence.clone(),
+            });
+        }
+        if let Some(prompt) = &self.update_prompt {
+            return Some(PromptSnapshot::Update {
+                current: prompt.current.to_string(),
+                latest: prompt.latest.to_string(),
+                notes: update_notes(&prompt.release),
+            });
+        }
+        self.install_prompt
+            .as_ref()
+            .map(|prompt| PromptSnapshot::Install {
+                entry: prompt.entry.clone(),
+                is_update: prompt.is_update,
+            })
+    }
+
     /// Install the plugin the user just confirmed, off the main thread: a
     /// release asset is megabytes, and a frozen panel while it downloads is
     /// worse than a short wait.
@@ -643,151 +741,6 @@ impl LauncherView {
             let _ = tx.send(result);
         });
         cx.notify();
-    }
-
-    /// The new-release prompt: version, release notes, and two answers.
-    fn update_prompt_panel(
-        &self,
-        prompt: &UpdatePrompt,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let notes = update_notes(&prompt.release);
-        let note_count = notes.len();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .px(px(INPUT_PADDING_X))
-            .py(px(12.0));
-        for line in notes {
-            body = body.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(theme.item_subtitle))
-                    .child(line),
-            );
-        }
-        body = body.child(
-            div()
-                .mt(px(2.0))
-                .text_size(px(11.0))
-                .text_color(color(theme.hint_text))
-                .child(
-                    "下载到「下载」文件夹并校验，随后手动安装；Flint 不会替换自身。".to_string(),
-                ),
-        );
-
-        let mut choices = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px(px(INPUT_PADDING_X))
-            .pb(px(10.0));
-        choices = choices.child(
-            div()
-                .id("update-download")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(color(theme.accent))
-                .text_size(px(11.0))
-                .text_color(color(theme.item_selected_text))
-                .child("下载安装包".to_string())
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view: &mut Self, _event, window, cx| {
-                        view.start_update_download(cx);
-                        view.sync_window_size(window);
-                        cx.notify();
-                    }),
-                ),
-        );
-        choices = choices.child(
-            div()
-                .id("update-later")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(color(theme.separator))
-                .text_size(px(11.0))
-                .text_color(color(theme.item_subtitle))
-                .child("稍后".to_string())
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view: &mut Self, _event, window, cx| {
-                        view.update_prompt = None;
-                        view.sync_window_size(window);
-                        cx.notify();
-                    }),
-                ),
-        );
-
-        div()
-            .id("update-prompt")
-            .track_focus(&self.focus_handle)
-            .on_key_down(
-                cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
-                    view.on_key(&event.keystroke, window, cx);
-                }),
-            )
-            .flex()
-            .flex_col()
-            .w(px(PANEL_WIDTH))
-            .h(px(
-                UPDATE_PROMPT_BASE_HEIGHT + note_count as f32 * UPDATE_PROMPT_LINE_HEIGHT
-            ))
-            .bg(color(theme.panel))
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(color(theme.accent))
-            .shadow_2xl()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(INPUT_HEIGHT))
-                    .px(px(INPUT_PADDING_X))
-                    .gap_3()
-                    .child(
-                        gpui::img(crate::brand::mark(crate::brand::Artwork::for_appearance(
-                            theme.appearance,
-                        )))
-                        .w(px(19.0))
-                        .h(px(19.0))
-                        .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(17.0))
-                            .text_color(color(theme.accent))
-                            .child("发现新版本".to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(color(theme.hint_text))
-                            .child(format!("{} → {}", prompt.current, prompt.latest)),
-                    ),
-            )
-            .child(div().h(px(1.0)).bg(color(theme.separator)))
-            .child(body)
-            .child(choices)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(FOOTER_HEIGHT))
-                    .px(px(INPUT_PADDING_X))
-                    .text_size(px(10.5))
-                    .text_color(color(theme.hint_text))
-                    .child("⏎ 下载安装包 · Esc 稍后".to_string())
-                    .child(concat!("Flint ", env!("CARGO_PKG_VERSION")).to_string()),
-            )
     }
 
     /// Ask for confirmation to update an installed plugin. Shared by the
@@ -995,22 +948,11 @@ impl LauncherView {
     /// The panel grows and shrinks with the result count instead of leaving a
     /// block of dead space under three matches.
     fn panel_height(&self) -> f32 {
-        // A permission prompt replaces everything and has its own size.
-        if self.state.prompt_open() {
-            let shown = self.state.prompt.as_ref().map_or(0, |prompt| {
-                prompt
-                    .details
-                    .len()
-                    .min(flint_host::ConfirmationRequest::MAX_DETAILS)
-            });
-            // One extra line for the consequence sentence: it is always
-            // shown, so the panel must always have room for it.
-            return PROMPT_BASE_HEIGHT + (shown + 1) as f32 * PROMPT_LINE_HEIGHT;
-        }
-        // A newer-release prompt covers the panel and sizes to its notes.
-        if let Some(prompt) = &self.update_prompt {
-            return UPDATE_PROMPT_BASE_HEIGHT
-                + update_notes(&prompt.release).len() as f32 * UPDATE_PROMPT_LINE_HEIGHT;
+        // Prompts render as kit alert dialogs over the panel: while one is
+        // open, give the dialog a comfortable window to sit in.
+        if self.state.prompt_open() || self.update_prompt.is_some() || self.install_prompt.is_some()
+        {
+            return 440.0;
         }
         // Settings has a fixed row count; the result list does not.
         if self.state.active_body() == &crate::page::PageBody::Settings {
@@ -1221,16 +1163,6 @@ impl Render for LauncherView {
         .w(px(0.0))
         .h(px(0.0));
 
-        // A newer-release prompt covers the panel, like a permission prompt:
-        // it asks a question that comes before any search.
-        if let Some(prompt) = &self.update_prompt
-            && !self.state.prompt_open()
-        {
-            return self
-                .update_prompt_panel(prompt, theme, cx)
-                .into_any_element();
-        }
-
         // The search row is now the topmost element of the panel - there is no
         // titlebar above it any more - so it carries the visual weight: more
         // vertical room, a larger type ramp, and even gutters. The timing readout
@@ -1421,9 +1353,7 @@ impl Render for LauncherView {
         // The plugin manager: installed plugins, what the registry offers, and
         // what each one was allowed to do.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            let body: gpui::AnyElement = if let Some(prompt) = &self.install_prompt {
-                install_prompt_body(prompt, theme, cx).into_any_element()
-            } else {
+            let body: gpui::AnyElement = {
                 // The plugin manager renders through gpui-kit's List (wave 3):
                 // two sections (installed / available), virtual scrolling and
                 // selection highlight from the component. Row rendering calls
@@ -1498,184 +1428,6 @@ impl Render for LauncherView {
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
                 .child(footer(theme, &self.keymap, true, false, true, false))
-                .into_any_element();
-        }
-
-        // A permission prompt covers everything: nothing behind it can be
-        // answered while a plugin is waiting on a yes or a no.
-        if let Some(prompt) = &self.state.prompt {
-            let plugin = prompt.plugin_name.clone();
-            let capability = prompt.capability.as_str().to_string();
-            let risk = match prompt.risk {
-                flint_protocol::Risk::Low => "低风险",
-                flint_protocol::Risk::Medium => "中风险",
-                flint_protocol::Risk::High => "高风险",
-                flint_protocol::Risk::Critical => "极高风险",
-            };
-            let headline = prompt.headline.clone();
-            let details = prompt.details.clone();
-            let consequence = prompt.consequence.clone();
-            let shown = details
-                .len()
-                .min(flint_host::ConfirmationRequest::MAX_DETAILS);
-
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .px(px(INPUT_PADDING_X))
-                .py(px(14.0));
-            body = body.child(
-                div()
-                    .text_size(px(15.0))
-                    .text_color(color(theme.item_text))
-                    .child(headline.to_string()),
-            );
-            for line in details.iter().take(shown) {
-                body = body.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.item_subtitle))
-                        .child(line.clone().to_string()),
-                );
-            }
-            // What the permission itself means, not just what this call does.
-            body = body.child(
-                div()
-                    .mt(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(color(theme.hint_text))
-                    .child(consequence.to_string()),
-            );
-            if details.len() > shown {
-                body = body.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(color(theme.hint_text))
-                        .child(format!("还有 {} 项", details.len() - shown).to_string()),
-                );
-            }
-
-            return div()
-                .id("prompt")
-                .track_focus(&self.focus_handle)
-                .on_key_down(
-                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
-                        view.on_key(&event.keystroke, window, cx);
-                    }),
-                )
-                .flex()
-                .flex_col()
-                .w(px(PANEL_WIDTH))
-                .h(px(
-                    PROMPT_BASE_HEIGHT + (shown + 1) as f32 * PROMPT_LINE_HEIGHT
-                ))
-                .bg(color(theme.panel))
-                .rounded(px(14.0))
-                .border_1()
-                .border_color(color(theme.accent))
-                .shadow_2xl()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(INPUT_HEIGHT))
-                        .px(px(INPUT_PADDING_X))
-                        .gap_3()
-                        .when_some(
-                            crate::ui_icons::icon("shield", color(theme.item_text)),
-                            |el, icon| el.child(icon.with_size(px(20.0))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(17.0))
-                                .text_color(color(theme.accent))
-                                .child("插件请求权限".to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(color(theme.hint_text))
-                                .child(plugin.to_string()),
-                        ),
-                )
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(INPUT_PADDING_X))
-                        .pt(px(10.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(color(theme.accent))
-                                .child(capability.to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(color(theme.hint_text))
-                                .child(risk.to_string()),
-                        ),
-                )
-                .child(body)
-                .child({
-                    // The three answers are buttons as well as keystrokes: a
-                    // prompt that only accepts the keyboard is a prompt that
-                    // gets answered wrong by anyone reaching for the mouse.
-                    let mut choices = div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px(px(INPUT_PADDING_X))
-                        .pb(px(10.0));
-                    for (index, (label, decision)) in [
-                        ("允许一次", flint_host::confirm::Decision::AllowOnce),
-                        ("始终允许", flint_host::confirm::Decision::AllowAlways),
-                        ("拒绝", flint_host::confirm::Decision::Deny),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let deny = decision == flint_host::confirm::Decision::Deny;
-                        choices = choices.child(
-                            div()
-                                .id(("choice", index))
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(color(if deny {
-                                    theme.separator
-                                } else {
-                                    theme.item_selected_bg
-                                }))
-                                .text_size(px(11.0))
-                                .text_color(color(if deny {
-                                    theme.item_subtitle
-                                } else {
-                                    theme.item_text
-                                }))
-                                .hover(move |style| style.bg(color(theme.accent)))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(
-                                        move |view: &mut LauncherView, _event, window, cx| {
-                                            view.state.answer_prompt(decision);
-                                            view.sync_window_size(window);
-                                            cx.notify();
-                                        },
-                                    ),
-                                )
-                                .child(label.to_string()),
-                        );
-                    }
-                    choices
-                })
-                .child(prompt_footer(theme, &self.keymap))
                 .into_any_element();
         }
 
@@ -2323,38 +2075,6 @@ fn page_strip(
 ///
 /// Deliberately separate from the launcher's search box: one box cannot be both
 /// a search field and a JSON editor without making "what am I typing into"
-/// The footer for a permission prompt.
-///
-/// Not the normal hints: "↓ select · ⏎ open" would be actively misleading on a
-/// panel whose only answers are yes and no.
-fn prompt_footer(theme: Theme, keymap: &Keymap) -> impl IntoElement {
-    let hint = |action: flint_config::Action, fallback: &str| {
-        keymap
-            .chord_for(action)
-            .map(|chord| chord.display())
-            .unwrap_or_else(|| fallback.to_string())
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .h(px(FOOTER_HEIGHT))
-        .px(px(INPUT_PADDING_X))
-        .text_size(px(10.5))
-        .text_color(color(theme.hint_text))
-        .child(
-            format!(
-                "{} 允许一次 · ⌘{} 始终允许 · {} 拒绝",
-                hint(flint_config::Action::Open, "⏎"),
-                hint(flint_config::Action::Open, "⏎"),
-                hint(flint_config::Action::Dismiss, "Esc"),
-            )
-            .to_string(),
-        )
-        .child("Flint".to_string())
-}
-
 /// One plugin: name and state on top, permissions underneath.
 ///
 /// Permissions are listed with their risk because "what can this thing do to my
@@ -2728,137 +2448,6 @@ fn available_plugin_row(
                 .text_color(color(theme.item_subtitle))
                 .child(entry.summary.clone()),
         )
-}
-
-/// The install/update confirmation: who it is, what it wants, and the two
-/// answers. The permissions are the point of this panel - a download should
-/// never start before the user has seen them.
-fn install_prompt_body(
-    prompt: &InstallPrompt,
-    theme: Theme,
-    cx: &mut Context<LauncherView>,
-) -> gpui::Div {
-    let entry = &prompt.entry;
-    let is_update = prompt.is_update;
-    let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .px(px(INPUT_PADDING_X))
-        .py(px(12.0));
-    body = body.child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .text_color(color(theme.item_text))
-                    .child(format!(
-                        "{} {} {}",
-                        if is_update { "更新" } else { "安装" },
-                        entry.name,
-                        entry.version
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(theme.hint_text))
-                    .child(entry.id.clone()),
-            ),
-    );
-    if !entry.summary.is_empty() {
-        body = body.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(color(theme.item_subtitle))
-                .child(entry.summary.clone()),
-        );
-    }
-    if entry.capabilities.is_empty() {
-        body = body.child(
-            div()
-                .mt(px(4.0))
-                .text_size(px(11.0))
-                .text_color(color(theme.hint_text))
-                .child("它不申请任何权限。".to_string()),
-        );
-    } else {
-        body = body.child(
-            div()
-                .mt(px(4.0))
-                .text_size(px(11.0))
-                .text_color(color(theme.hint_text))
-                .child("它会申请这些权限：".to_string()),
-        );
-        for capability in &entry.capabilities {
-            let high = capability.needs_confirmation();
-            body = body.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(if high {
-                        theme.accent
-                    } else {
-                        theme.item_subtitle
-                    }))
-                    .child(capability.disclosure()),
-            );
-        }
-    }
-    if entry.has_high_risk() {
-        body = body.child(
-            div()
-                .mt(px(2.0))
-                .text_size(px(11.0))
-                .text_color(color(theme.accent))
-                .child("⚠ 含高风险权限，每次使用都需要你确认。".to_string()),
-        );
-    }
-    let mut actions = div().flex().items_center().gap_2().mt(px(6.0));
-    actions = actions.child(
-        div()
-            .id("install-confirm")
-            .cursor_pointer()
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .bg(color(theme.accent))
-            .text_size(px(11.0))
-            .text_color(color(theme.item_selected_text))
-            .child(if is_update { "更新" } else { "安装" }.to_string())
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|view: &mut LauncherView, _event, window, cx| {
-                    view.confirm_install();
-                    view.sync_window_size(window);
-                    cx.notify();
-                }),
-            ),
-    );
-    actions = actions.child(
-        div()
-            .id("install-cancel")
-            .cursor_pointer()
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .bg(color(theme.separator))
-            .text_size(px(11.0))
-            .text_color(color(theme.item_text))
-            .child("取消".to_string())
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|view: &mut LauncherView, _event, window, cx| {
-                    view.install_prompt = None;
-                    view.sync_window_size(window);
-                    cx.notify();
-                }),
-            ),
-    );
-    body = body.child(actions);
-    body
 }
 
 /// One line of feedback for an action that did not happen.
@@ -4381,46 +3970,11 @@ impl LauncherView {
     }
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        // A permission prompt is the most modal thing there is: nothing else
-        // gets a keystroke while it is open.
-        if self.state.prompt_open() {
-            match keystroke.key.as_str() {
-                // Enter allows once; ⌘Enter stops the question coming back.
-                "enter" => {
-                    let decision = if keystroke.modifiers.platform {
-                        flint_host::confirm::Decision::AllowAlways
-                    } else {
-                        flint_host::confirm::Decision::AllowOnce
-                    };
-                    self.state.answer_prompt(decision);
-                    self.sync_window_size(window);
-                }
-                "escape" => {
-                    self.state
-                        .answer_prompt(flint_host::confirm::Decision::Deny);
-                    self.sync_window_size(window);
-                }
-                _ => {}
-            }
-            cx.notify();
-            return;
-        }
-
-        // A newer-release prompt is modal too: Enter downloads the installer,
-        // Esc postpones it (the daily check asks again tomorrow).
-        if self.update_prompt.is_some() {
-            match keystroke.key.as_str() {
-                "enter" => {
-                    self.start_update_download(cx);
-                    self.sync_window_size(window);
-                }
-                "escape" => {
-                    self.update_prompt = None;
-                    self.sync_window_size(window);
-                }
-                _ => {}
-            }
-            cx.notify();
+        // Prompts are kit alert dialogs now: their focus trap binds Enter/Esc
+        // to Confirm/Cancel, and keys reaching the launcher underneath are
+        // ignored while one is open.
+        if self.state.prompt_open() || self.update_prompt.is_some() || self.install_prompt.is_some()
+        {
             return;
         }
 
@@ -4485,22 +4039,6 @@ impl LauncherView {
         // The plugin manager: arrows move, Enter installs/updates/toggles,
         // Delete removes, U refreshes the registry.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            // The install confirmation is modal: only yes and no get through.
-            if self.install_prompt.is_some() {
-                match keystroke.key.as_str() {
-                    "enter" => {
-                        self.confirm_install();
-                        self.sync_window_size(window);
-                    }
-                    "escape" => {
-                        self.install_prompt = None;
-                        self.sync_window_size(window);
-                    }
-                    _ => {}
-                }
-                cx.notify();
-                return;
-            }
             let rows = self.plugin_rows();
             let count = plugin_selectable_count(&rows);
             match keystroke.key.as_str() {
@@ -5235,6 +4773,7 @@ pub fn run(
                         blink_at: std::cell::Cell::new(std::time::Instant::now()),
                         summon: summon.clone(),
                         summon_plugins: summon_plugins.clone(),
+                        prompt_dialog: std::cell::RefCell::new(None),
                     });
                     // Click-away dismissal: watch every mouse-down on the
                     // system. Installs once, on the main thread, and lives
@@ -5410,6 +4949,10 @@ struct ControllerState {
     summon: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Summon that should also open the plugins page (tray menu).
     summon_plugins: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The prompt currently shown as a kit alert dialog over the launcher:
+    /// what it shows and the kit dialog id, so the tick can close or replace
+    /// it when the view's prompt state changes.
+    prompt_dialog: std::cell::RefCell<Option<(PromptDialogKey, gpui_component::dialog::DialogId)>>,
 }
 
 /// One controller tick: drain the hotkey channel, apply pending
@@ -5794,7 +5337,12 @@ fn controller_tick(
         (show, hide)
     });
     if !show && !hide {
-        // Nothing to apply this frame.
+        // Nothing to apply this frame; still mirror any prompt changes. Only
+        // while the window is on screen: a dialog opened while hidden would
+        // lose focus to the launcher on the next summon.
+        if crate::mac_window::is_visible(window) {
+            reconcile_prompt_dialog(state, window, cx, false);
+        }
         rearm(state, window);
         return;
     }
@@ -5824,6 +5372,15 @@ fn controller_tick(
         );
     }
 
+    // Mirror the view's modal prompt (permission / update / install) into a
+    // kit alert dialog over the launcher. Runs after the show/hide focus
+    // handling so a prompt dialog opened on the summon tick keeps focus. The
+    // dialog owns Enter/Esc and its buttons; the view state stays the single
+    // source of truth.
+    if crate::mac_window::is_visible(window) {
+        reconcile_prompt_dialog(state, window, cx, show);
+    }
+
     // Re-arm for the next frame.
     rearm(state, window);
 }
@@ -5832,6 +5389,322 @@ fn controller_tick(
 fn rearm(state: &std::rc::Rc<ControllerState>, window: &mut gpui::Window) {
     let state = std::rc::Rc::clone(state);
     window.on_next_frame(move |w, c| controller_tick(&state, w, c));
+}
+
+/// Keep the kit alert dialog in step with the view's modal prompt state.
+///
+/// The prompt state (permission request, update offer, install confirmation)
+/// is driven by the host and the view's key/button handling; this mirrors it
+/// into the window's dialog layer and replaces or closes the dialog when the
+/// state changes.
+fn reconcile_prompt_dialog(
+    state: &std::rc::Rc<ControllerState>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    force_reopen: bool,
+) {
+    let snapshot = state.view.update(cx, |view, _cx| view.prompt_snapshot());
+    let desired = snapshot.as_ref().map(PromptSnapshot::key);
+    let current = state.prompt_dialog.borrow().clone();
+    if !force_reopen && current.as_ref().map(|(key, _)| key.clone()) == desired {
+        return;
+    }
+    if let Some((_, id)) = current {
+        window.close_dialog_by_id(id, cx);
+    }
+    *state.prompt_dialog.borrow_mut() = None;
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let key = snapshot.key();
+    let view = state.view.downgrade();
+    let id = window.open_alert_dialog(cx, move |alert, _window, cx| {
+        prompt_alert(alert, snapshot.clone(), view.clone(), cx)
+    });
+    *state.prompt_dialog.borrow_mut() = Some((key, id));
+}
+
+fn answer_prompt_from(
+    view: &WeakEntity<LauncherView>,
+    decision: flint_host::confirm::Decision,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(view) = view.upgrade() {
+        view.update(cx, |view, cx| {
+            view.state.answer_prompt(decision);
+            view.sync_window_size(window);
+            cx.notify();
+        });
+    }
+}
+
+/// Build the kit alert dialog for the current modal prompt.
+fn prompt_alert(
+    alert: AlertDialog,
+    snapshot: PromptSnapshot,
+    view: WeakEntity<LauncherView>,
+    cx: &mut App,
+) -> AlertDialog {
+    use flint_host::confirm::Decision;
+    let theme = view
+        .upgrade()
+        .map(|view| view.read(cx).state.theme())
+        .unwrap_or_else(Theme::dark);
+    match snapshot {
+        PromptSnapshot::Permission {
+            plugin,
+            capability,
+            risk,
+            headline,
+            details,
+            consequence,
+        } => {
+            let shown = details
+                .len()
+                .min(flint_host::ConfirmationRequest::MAX_DETAILS);
+            let mut body = div().flex().flex_col().gap(px(4.0));
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(color(theme.accent))
+                            .child(capability),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(color(theme.hint_text))
+                            .child(risk.to_string()),
+                    ),
+            );
+            body = body.child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(color(theme.item_text))
+                    .child(headline),
+            );
+            for line in details.iter().take(shown) {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_subtitle))
+                        .child(line.clone()),
+                );
+            }
+            if details.len() > shown {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(format!("还有 {} 项", details.len() - shown)),
+                );
+            }
+            body = body.child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(consequence),
+            );
+
+            let v_once = view.clone();
+            let v_always = view.clone();
+            let v_deny = view.clone();
+            let v_ok = view.clone();
+            let v_cancel = view.clone();
+            let footer = DialogFooter::new()
+                .child(Button::new("perm-deny").label("拒绝").ghost().on_click(
+                    move |_event, window, cx| {
+                        answer_prompt_from(&v_deny, Decision::Deny, window, cx);
+                        window.close_dialog(cx);
+                    },
+                ))
+                .child(Button::new("perm-always").label("始终允许").on_click(
+                    move |_event, window, cx| {
+                        answer_prompt_from(&v_always, Decision::AllowAlways, window, cx);
+                        window.close_dialog(cx);
+                    },
+                ))
+                .child(
+                    Button::new("perm-once")
+                        .label("允许一次")
+                        .primary()
+                        .on_click(move |_event, window, cx| {
+                            answer_prompt_from(&v_once, Decision::AllowOnce, window, cx);
+                            window.close_dialog(cx);
+                        }),
+                );
+            alert
+                .title("插件请求权限")
+                .description(plugin)
+                .width(px(520.0))
+                .child(body)
+                .footer(footer)
+                .on_ok(move |_event, window, cx| {
+                    answer_prompt_from(&v_ok, Decision::AllowOnce, window, cx);
+                    true
+                })
+                .on_cancel(move |_event, window, cx| {
+                    answer_prompt_from(&v_cancel, Decision::Deny, window, cx);
+                    true
+                })
+        }
+        PromptSnapshot::Update {
+            current,
+            latest,
+            notes,
+        } => {
+            let mut body = div().flex().flex_col().gap(px(4.0));
+            for line in notes {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_subtitle))
+                        .child(line),
+                );
+            }
+            body = body.child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(px(11.0))
+                    .text_color(color(theme.hint_text))
+                    .child(
+                        "下载到「下载」文件夹并校验，随后手动安装；Flint 不会替换自身。"
+                            .to_string(),
+                    ),
+            );
+            let v_ok = view.clone();
+            let v_cancel = view.clone();
+            alert
+                .title("发现新版本")
+                .description(format!("{current} → {latest}"))
+                .width(px(520.0))
+                .show_cancel(true)
+                .ok_text("下载安装包")
+                .cancel_text("稍后")
+                .child(body)
+                .on_ok(move |_event, window, cx| {
+                    if let Some(view) = v_ok.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.start_update_download(cx);
+                            view.sync_window_size(window);
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+                .on_cancel(move |_event, window, cx| {
+                    if let Some(view) = v_cancel.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.update_prompt = None;
+                            view.sync_window_size(window);
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+        }
+        PromptSnapshot::Install { entry, is_update } => {
+            let mut body = div().flex().flex_col().gap(px(3.0));
+            if !entry.summary.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_subtitle))
+                        .child(entry.summary.clone()),
+                );
+            }
+            if entry.capabilities.is_empty() {
+                body = body.child(
+                    div()
+                        .mt(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child("它不申请任何权限。".to_string()),
+                );
+            } else {
+                body = body.child(
+                    div()
+                        .mt(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child("它会申请这些权限：".to_string()),
+                );
+                for capability in &entry.capabilities {
+                    let high = capability.needs_confirmation();
+                    body = body.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(color(if high {
+                                theme.accent
+                            } else {
+                                theme.item_subtitle
+                            }))
+                            .child(capability.disclosure()),
+                    );
+                }
+            }
+            if entry.has_high_risk() {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .mt(px(2.0))
+                        .when_some(
+                            crate::ui_icons::icon("warning", color(theme.accent)),
+                            |el, icon| el.child(icon.with_size(px(14.0))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(theme.accent))
+                                .child("含高风险权限，每次使用都需要你确认。".to_string()),
+                        ),
+                );
+            }
+            let v_ok = view.clone();
+            let v_cancel = view.clone();
+            alert
+                .title(format!(
+                    "{} {} {}",
+                    if is_update { "更新" } else { "安装" },
+                    entry.name,
+                    entry.version
+                ))
+                .description(entry.id.clone())
+                .width(px(520.0))
+                .show_cancel(true)
+                .ok_text(if is_update { "更新" } else { "安装" })
+                .cancel_text("取消")
+                .child(body)
+                .on_ok(move |_event, window, cx| {
+                    if let Some(view) = v_ok.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.confirm_install();
+                            view.sync_window_size(window);
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+                .on_cancel(move |_event, window, cx| {
+                    if let Some(view) = v_cancel.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.install_prompt = None;
+                            view.sync_window_size(window);
+                            cx.notify();
+                        });
+                    }
+                    true
+                })
+        }
+    }
 }
 
 #[cfg(test)]
