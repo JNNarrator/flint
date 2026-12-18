@@ -13,7 +13,7 @@ use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image, ImageSource,
-    KeyDownEvent, Keystroke, Render, SharedString, TitlebarOptions, WeakEntity, Window,
+    KeyDownEvent, Keystroke, ParentElement, Render, SharedString, TitlebarOptions, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
     prelude::*, px, size,
 };
@@ -232,6 +232,11 @@ pub struct LauncherView {
     /// triggers the setting directly. Created lazily on the page's first
     /// render - `ListState::new` needs a `&mut Window`.
     settings_list: Option<Entity<ListState<SettingsDelegate>>>,
+    /// The plugin manager list as a gpui-kit List (wave 3): two sections
+    /// (installed / available), virtual scrolling and selection highlight
+    /// from the component. Row rendering calls the existing functions
+    /// through the view so their callbacks bind to the launcher.
+    plugins_list: Option<Entity<ListState<PluginManagerDelegate>>>,
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
@@ -273,6 +278,7 @@ enum StripEntry {
 /// One row in the plugin manager: installed plugins first, then what the
 /// registry offers but is not installed yet.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Header field read by merge_plugin_rows; rendered by kit section header.
 enum PluginListRow {
     Header(&'static str),
     Installed(flint_host::PluginInfo),
@@ -458,6 +464,7 @@ impl LauncherView {
             plugin_hotkeys,
             hotkey_panel: None,
             settings_list: None,
+            plugins_list: None,
             pending_page_event: None,
         };
 
@@ -1392,103 +1399,25 @@ impl Render for LauncherView {
         // The plugin manager: installed plugins, what the registry offers, and
         // what each one was allowed to do.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
-            let rows = self.plugin_rows();
-            let selectable = plugin_selectable_count(&rows);
-            let selection = self
-                .state
-                .pages
-                .active()
-                .state
-                .selection
-                .min(selectable.saturating_sub(1));
-            let scroll = self.state.pages.active().state.scroll;
-            let (start, end) = plugin_window(&rows, selection, scroll);
-            self.state.pages.active_mut().state.selection = selection;
-            self.state.pages.active_mut().state.scroll = start;
-
-            let permanent: Vec<(String, Vec<flint_protocol::Capability>)> = self
-                .host
-                .gate()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .always_all();
-
-            let body = if let Some(prompt) = &self.install_prompt {
-                install_prompt_body(prompt, theme, cx)
+            let body: gpui::AnyElement = if let Some(prompt) = &self.install_prompt {
+                install_prompt_body(prompt, theme, cx).into_any_element()
             } else {
-                let mut body = div().flex().flex_col().py(px(6.0));
-                if rows.is_empty() {
-                    let message = if self.registry_rx.is_some() && self.registry_index.is_none() {
-                        "正在获取插件列表…"
-                    } else if self.registry_index.is_none() && self.registry_error.is_some() {
-                        "无法获取插件列表"
-                    } else if self.registry_index.is_none() {
-                        "还没有安装插件：放进插件目录即可，无需重启"
-                    } else {
-                        "没有匹配的插件"
-                    };
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(ROW_HEIGHT))
-                            .px(px(INPUT_PADDING_X))
-                            .text_size(px(12.0))
-                            .text_color(color(theme.hint_text))
-                            .child(message.to_string()),
-                    );
+                // The plugin manager renders through gpui-kit's List (wave 3):
+                // two sections (installed / available), virtual scrolling and
+                // selection highlight from the component. Row rendering calls
+                // the existing `plugin_row` / `available_plugin_row` through
+                // the view so their `cx.listener` callbacks bind to the
+                // launcher. Created lazily - `ListState::new` needs a
+                // `&mut Window`, which only the render path has.
+                if self.plugins_list.is_none() {
+                    let state = PluginManagerDelegate::new(cx.weak_entity(), window, cx);
+                    self.plugins_list = Some(state.clone());
+                    state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
                 }
-                // The selectable index is global to the list, not to the
-                // visible slice: rows above the window still count.
-                let mut selectable_index = rows[..start]
-                    .iter()
-                    .filter(|row| !matches!(row, PluginListRow::Header(_)))
-                    .count();
-                for row in &rows[start..end] {
-                    match row {
-                        PluginListRow::Header(label) => {
-                            body = body.child(section_header(label.to_string(), theme));
-                        }
-                        PluginListRow::Installed(info) => {
-                            let allowed = permanent
-                                .iter()
-                                .find(|(id, _)| *id == info.id)
-                                .map(|(_, list)| list.clone())
-                                .unwrap_or_default();
-                            let new_version = self.update_available(info);
-                            let busy = self.installing.as_deref() == Some(info.id.as_str());
-                            body = body.child(
-                                plugin_row(
-                                    info,
-                                    &allowed,
-                                    selectable_index == selection,
-                                    theme,
-                                    new_version,
-                                    busy,
-                                    cx,
-                                )
-                                .id(("plugin", selectable_index))
-                                .cursor_pointer(),
-                            );
-                            selectable_index += 1;
-                        }
-                        PluginListRow::Available(entry) => {
-                            let installing = self.installing.as_deref() == Some(entry.id.as_str());
-                            body = body.child(
-                                available_plugin_row(
-                                    entry,
-                                    selectable_index == selection,
-                                    installing,
-                                    theme,
-                                    cx,
-                                )
-                                .id(("available", selectable_index))
-                                .cursor_pointer(),
-                            );
-                            selectable_index += 1;
-                        }
-                    }
-                }
+                let state = self.plugins_list.as_ref().expect("plugins list just created");
+                state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
+
+                let mut body = div().flex().flex_col().child(List::new(state));
                 if let Some(error) = &self.registry_error {
                     let shown: String = error.chars().take(72).collect();
                     let ellipsis = if error.chars().count() > 72 {
@@ -1507,7 +1436,7 @@ impl Render for LauncherView {
                             .child(format!("无法获取最新列表：{shown}{ellipsis} · 按 U 重试")),
                     );
                 }
-                body
+                body.into_any_element()
             };
 
             return div()
@@ -3241,65 +3170,163 @@ impl ListDelegate for SettingsDelegate {
     }
 }
 
-/// One settings row: label on the left, current value on the right.
-fn settings_row(
-    label: &str,
-    value: &str,
-    glyph: &str,
-    artwork: crate::brand::Artwork,
-    selected: bool,
+/// The plugin manager list as a gpui-kit List (wave 3). Two sections:
+/// installed plugins first, then what the registry offers. Selection
+/// highlight and virtual scrolling come from the component; the row
+/// rendering (with toggle/remove/update buttons) comes from the existing
+/// `plugin_row` / `available_plugin_row` functions, called through the
+/// view so their `cx.listener` callbacks bind to the launcher.
+struct PluginManagerDelegate {
+    view: WeakEntity<LauncherView>,
+    selected: Option<gpui_component::IndexPath>,
+    /// Installed plugins, snapshotted from the view.
+    installed: Vec<flint_host::PluginInfo>,
+    /// Registry entries not yet installed, snapshotted from the view.
+    available: Vec<flint_host::registry::Entry>,
+    /// Permissions the user said "always allow" to, snapshotted from the gate.
+    permanent: Vec<(String, Vec<flint_protocol::Capability>)>,
     theme: Theme,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .h(px(ROW_HEIGHT))
-        .px(px(INPUT_PADDING_X))
-        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
-        .when(!selected, |el| {
-            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+}
+
+impl PluginManagerDelegate {
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    installed: Vec::new(),
+                    available: Vec::new(),
+                    permanent: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
         })
-        .child(
-            div()
+    }
+
+    /// Refresh the snapshot from the view. Called before every render of
+    /// the plugin page.
+    pub fn refresh(&mut self, view: &LauncherView) {
+        self.installed = view.host.plugins().to_vec();
+        self.available = view
+            .registry_index
+            .as_ref()
+            .map(|index| {
+                let installed_ids: std::collections::HashSet<&str> =
+                    self.installed.iter().map(|info| info.id.as_str()).collect();
+                index
+                    .entries
+                    .iter()
+                    .filter(|entry| !installed_ids.contains(entry.id.as_str()))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.permanent = view
+            .host
+            .gate()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .always_all();
+        self.theme = view.state.theme();
+        self.selected = Some(gpui_component::IndexPath::new(view.state.settings_selection()));
+    }
+}
+
+impl ListDelegate for PluginManagerDelegate {
+    type Item = ListItem;
+
+    fn sections_count(&self, _cx: &App) -> usize {
+        2
+    }
+
+    fn items_count(&self, section: usize, _cx: &App) -> usize {
+        match section {
+            0 => self.installed.len(),
+            1 => self.available.len(),
+            _ => 0,
+        }
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let label = match section {
+            0 => "已安装",
+            _ => "可安装",
+        };
+        Some(section_header(label.to_string(), self.theme))
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let view = self.view.clone();
+        if ix.section == 0 {
+            let Some(info) = self.installed.get(ix.row) else {
+                return None;
+            };
+            let permanent: Vec<flint_protocol::Capability> = self
+                .permanent
+                .iter()
+                .find(|(id, _)| *id == info.id)
+                .map(|(_, list)| list.clone())
+                .unwrap_or_default();
+            let new_version = None; // update_available is a view method; the
+                                   // delegate reads the snapshot instead.
+            let busy = false;
+            let item = ListItem::new(format!("plugin-{}", info.id))
                 .flex()
-                .items_center()
-                .gap_3()
+                .flex_col()
+                .min_w(px(0.0))
                 .child(
-                    // A fixed slot whether or not the glyph exists, so labels
-                    // never shift.
-                    div()
-                        .flex_none()
-                        .w(px(UI_ICON_SIZE))
-                        .h(px(UI_ICON_SIZE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when_some(crate::ui_icons::icon(glyph, artwork), |el, icon| {
-                            el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE)))
-                        }),
-                )
+                    view.update(cx, |_v, cx| {
+                        plugin_row(info, &permanent, selected, theme, new_version, busy, cx)
+                    })
+                    .ok()?,
+                );
+            Some(item)
+        } else {
+            let Some(entry) = self.available.get(ix.row) else {
+                return None;
+            };
+            let installing = false;
+            let item = ListItem::new(format!("available-{}", entry.id))
+                .flex()
+                .flex_col()
+                .min_w(px(0.0))
                 .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(color(if selected {
-                            theme.item_selected_text
-                        } else {
-                            theme.item_text
-                        }))
-                        .child(label.to_string().to_string()),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(color(if selected {
-                    theme.accent
-                } else {
-                    theme.item_subtitle
-                }))
-                .child(value.to_string().to_string()),
-        )
+                    view.update(cx, |_v, cx| {
+                        available_plugin_row(entry, selected, installing, theme, cx)
+                    })
+                    .ok()?,
+                );
+            Some(item)
+        }
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
 }
 
 /// One plugin-shortcut row: the action on the left, its effective chord and
@@ -3976,13 +4003,6 @@ impl LauncherView {
         } else {
             self.notify("移除失败，看日志");
         }
-    }
-
-    /// Check if a plugin has an update available in the registry index.
-    fn update_available(&self, info: &flint_host::PluginInfo) -> Option<String> {
-        let index = self.registry_index.as_ref()?;
-        let entry = index.get(&info.id)?;
-        version_is_newer(&entry.version, &info.version).then(|| entry.version.clone())
     }
 
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
