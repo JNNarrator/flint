@@ -1927,8 +1927,10 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
             window.activate_window();
             // A new window wakes AppKit's touch bar finder again (macOS 27
             // bug: it crashes on the next window-activation churn). An
-            // accessory launcher has no touch bar, so say so once more.
+            // accessory launcher has no touch bar, so say so once more on
+            // both the app and this window.
             crate::mac_window::disable_touch_bar();
+            crate::mac_window::disable_touch_bar_for_window(window);
             // A standalone plugin gets its own taskbar entry (Windows) or
             // Dock entry (macOS). On macOS the entry belongs to the process,
             // so it takes the plugin's icon at the same time - otherwise the
@@ -1967,6 +1969,7 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
                 // (macOS 27 bug): an accessory launcher has no touch bar, so
                 // say so once more, right at the churn moment.
                 crate::mac_window::disable_touch_bar();
+                crate::mac_window::disable_touch_bar_for_window(window);
                 cx.activate(true);
             });
         }

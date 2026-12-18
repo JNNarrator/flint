@@ -355,6 +355,16 @@ pub fn disable_touch_bar() -> bool {
     false
 }
 
+/// Windows has no AppKit touch bar finder to guard.
+pub fn disable_touch_bar_for_window(_window: &Window) -> bool {
+    false
+}
+
+/// No AppKit touch bar finder to guard on Windows.
+pub fn install_touch_bar_guard() -> bool {
+    false
+}
+
 // --- watcher-thread surface -------------------------------------------------
 // These mirror the macOS functions the summon path calls from the watcher
 // thread. Windows has no global-click dismissal and no GCD, so the stubs

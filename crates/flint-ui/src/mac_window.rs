@@ -431,6 +431,21 @@ pub fn disable_touch_bar_for_window(window: &Window) -> bool {
     }
 }
 
+/// Swallow the touch bar finder's KVO exception at the one call site that
+/// raises it (macOS 27 bug).
+///
+/// Closing or activating a window can make `_NSTouchBarFinderObservation
+/// -invalidate` call `removeObserver:forKeyPath:` for an observer that is no
+/// longer registered; AppKit does not catch the NSRangeException and the
+/// process aborts. `touchbar_guard.m` wraps that method in `@try/@catch`.
+/// Returns false when the private class is absent (no-op on other versions).
+pub fn install_touch_bar_guard() -> bool {
+    unsafe extern "C" {
+        fn flint_install_touchbar_guard() -> i32;
+    }
+    unsafe { flint_install_touchbar_guard() != 0 }
+}
+
 /// Convenience for call sites that hold a `&Window` outside a borrow.
 pub fn hide(window: &Window) -> bool {
     hide_raw(native_handle(window))

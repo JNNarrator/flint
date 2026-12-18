@@ -5058,6 +5058,11 @@ pub fn run(
         // Keep AppKit's touch bar finder away: it crashes on window-activation
         // churn (macOS 27 bug). An accessory launcher has no touch bar.
         crate::mac_window::disable_touch_bar();
+        // Belt and braces: even when the finder does run, a repeated
+        // invalidation of its observation is ignored instead of aborting.
+        if crate::mac_window::install_touch_bar_guard() {
+            tracing::info!(target: "flint", "touch bar observation guard installed");
+        }
 
         // Carries the NSWindow handle out of the window-creation closure, which
         // runs before the controller loop is set up.
@@ -5186,6 +5191,10 @@ pub fn run(
                     // A launcher is a transient panel: the buttons are
                     // redundant and they crowd the search field.
                     crate::mac_window::hide_traffic_lights(window);
+                    // The window-level touch bar: the finder observes per-window
+                    // responder state too, and the app-level nil does not stop
+                    // it (macOS 27 bug). An accessory launcher has no touch bar.
+                    crate::mac_window::disable_touch_bar_for_window(window);
                     // Below the input method's candidate window, above
                     // everything else. GPUI's PopUp level would cover the
                     // candidates when typing Chinese.

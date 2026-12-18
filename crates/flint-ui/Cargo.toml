@@ -53,6 +53,11 @@ objc2-app-kit = { version = "0.3", features = ["NSEvent", "block2"] }
 objc2-foundation = { version = "0.3", features = ["NSValue", "NSGeometry", "objc2-core-foundation"] }
 block2 = "0.6"
 
+# The touch bar finder guard (macOS 27 AppKit bug) is a small Objective-C
+# file: only macOS has AppKit and the Objective-C exception machinery.
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [features]
 default = []
 gui = [
