@@ -284,6 +284,9 @@ pub fn acquire_standalone_entry(_window: &Window) -> bool {
     }
     tracing::info!(target: "flint", "a standalone plugin window wants a Dock entry");
     dispatch_on_main(|| {
+        // The policy switch churns the responder chain; keep AppKit's touch
+        // bar finder out of it (macOS 27 bug).
+        disable_touch_bar();
         set_activation_policy(REGULAR);
     });
     true
@@ -320,6 +323,7 @@ pub fn release_standalone_entry() -> bool {
         // The `_now` form: this block is already on the main queue, and
         // dispatching again would put the icon back one turn after the policy
         // that hides it.
+        disable_touch_bar();
         set_app_icon_now(None);
         set_activation_policy(ACCESSORY);
     });

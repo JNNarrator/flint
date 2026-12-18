@@ -141,10 +141,12 @@ impl ListDelegate for PluginListDelegate {
             .min_w(px(0.0));
 
         if let Some(icon) = row.icon.clone() {
+            // Image entries keep a block-shaped thumbnail so the content is
+            // recognizable at a glance; text entries stay one line high.
             content = content.child(
                 gpui::img(icon)
-                    .w(px(28.0))
-                    .h(px(28.0))
+                    .w(px(48.0))
+                    .h(px(48.0))
                     .rounded(px(4.0))
                     .flex_shrink_0(),
             );

@@ -480,6 +480,7 @@ impl PluginWindowView {
         if self.is_generic_view() {
             if key == "escape" {
                 self.close_requested = true;
+                crate::mac_window::disable_touch_bar();
                 window.remove_window();
                 return;
             }
@@ -536,6 +537,7 @@ impl PluginWindowView {
         match key {
             "escape" => {
                 self.close_requested = true;
+                crate::mac_window::disable_touch_bar();
                 window.remove_window();
             }
             // ⌘↩ runs the primary toolbar action (format the input) - the
@@ -604,6 +606,11 @@ impl PluginWindowView {
                 );
             }
             for action in actions {
+                if action.id == "pin" || action.id == "unpin" {
+                    // The title-bar pin button owns these: the actions bar
+                    // must not show a second "钉住" chip.
+                    continue;
+                }
                 let id = action.id.clone();
                 bar = bar.child(
                     div()
@@ -1177,6 +1184,9 @@ fn find_subsequence(hay: &[char], needle: &[char]) -> Option<usize> {
 
 impl Drop for PluginWindowView {
     fn drop(&mut self) {
+        // Tearing a window down churns the responder chain; keep AppKit's
+        // touch bar finder out of it right here (macOS 27 bug).
+        crate::mac_window::disable_touch_bar();
         crate::plugin_windows::unregister(self.window);
         self.alive
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1264,16 +1274,27 @@ impl Render for PluginWindowView {
                     .justify_center()
                     .w(px(20.0))
                     .h(px(20.0))
+                    .cursor_pointer()
                     .text_size(px(14.0))
                     .text_color(color(if has_unpin {
                         theme.accent
                     } else {
                         theme.hint_text
                     }))
+                    // Only colors change on state, never the box: a pin toggles
+                    // without shifting its neighbors. The background tint makes
+                    // the active state readable; the two emoji differ only in
+                    // silhouette.
+                    .when(has_unpin, |el| {
+                        el.rounded(px(5.0)).bg(color(theme.accent_soft))
+                    })
                     .child(SharedString::from(if has_unpin { "📌" } else { "📍" }))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        cx.listener(move |_view: &mut Self, _event, _window, _cx| {
+                        cx.listener(move |_view: &mut Self, _event, _window, cx| {
+                            // The title bar below is a window-drag surface;
+                            // a pin click must not also start a window move.
+                            cx.stop_propagation();
                             let _ = tx.send(WindowEvent {
                                 window: window_id,
                                 kind: WindowEventKind::Action,
@@ -1296,8 +1317,20 @@ impl Render for PluginWindowView {
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .h_full()
                     .items_center()
                     .gap_2()
+                    // Dragging the title area moves the window, exactly like a
+                    // native one. Only this area is a drag surface: the window
+                    // controls beside it must take their own clicks without a
+                    // window move starting under the pointer.
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_view: &mut Self, _event, window, _cx| {
+                            window.start_window_move();
+                        }),
+                    )
                     // The plugin's own icon, when it declared one. A plugin
                     // window without it is one of several identical panels to
                     // the user; with it, the title bar says whose window this
@@ -1343,15 +1376,11 @@ impl Render for PluginWindowView {
                             .with_size(px(20.0))
                             .icon(IconName::Close)
                             .accessibility_label("关闭")
-                            .on_click(|_event, window, _cx| window.remove_window()),
+                            .on_click(|_event, window, _cx| {
+                                crate::mac_window::disable_touch_bar();
+                                window.remove_window();
+                            }),
                     ),
-            )
-            // Dragging the bar moves the window, exactly like a native one.
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|_view: &mut Self, _event, window, _cx| {
-                    window.start_window_move();
-                }),
             );
 
         if self.is_generic_view() {
@@ -1428,6 +1457,7 @@ impl Render for PluginWindowView {
             .on_action(
                 cx.listener(|view: &mut Self, _: &Escape, window: &mut Window, cx| {
                     view.close_requested = true;
+                    crate::mac_window::disable_touch_bar();
                     window.remove_window();
                     cx.notify();
                 }),
