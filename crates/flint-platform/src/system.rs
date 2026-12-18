@@ -24,7 +24,9 @@ pub struct SystemEntry {
     pub icon: &'static str,
 }
 
+#[cfg(target_os = "windows")]
 const PLACE: &str = "系统位置";
+#[cfg(target_os = "windows")]
 const TOOL: &str = "Windows 工具";
 
 /// The list, in the order a person would look for it: places first.
@@ -292,6 +294,7 @@ fn program_exists(target: &str, dirs: &[std::path::PathBuf]) -> bool {
     dirs.iter().any(|dir| dir.join(target).is_file())
 }
 
+#[cfg(target_os = "windows")]
 fn entry(
     chinese: bool,
     zh: &str,
