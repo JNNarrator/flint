@@ -5355,7 +5355,12 @@ pub fn run(
                     // Captured here, while a `&Window` is in hand; the
                     // controller loop uses it without needing a borrow.
                     native_slot.set(crate::mac_window::native_handle(window));
-                    view
+                    // Mount the kit Root around the launcher: overlay layers
+                    // (notifications, dialogs) live there. The launcher paints
+                    // its own panel + glass, so Root's surface stays transparent.
+                    cx.new(|cx| {
+                        gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black())
+                    })
                 }
             },
         );

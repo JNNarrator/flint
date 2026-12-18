@@ -137,8 +137,19 @@ pub struct PluginWindowView {
     /// the split-editor layout even when the plugin answers with a notice.
     spec_editor: bool,
     /// The gpui window handle, captured each frame so edit-fixup code (the
-    /// closer-outdent) can reach a `Window` outside of render.
-    gpui_handle: Option<gpui::WindowHandle<PluginWindowView>>,
+    /// closer-outdent) can reach a `Window` outside of render. The window's
+    /// root view is the kit `Root` (it owns the overlay layers); the plugin
+    /// view is reached back through `Root::view()`.
+    gpui_handle: Option<gpui::WindowHandle<gpui_component::Root>>,
+    /// A user action is in flight: the next plugin answer's notice (e.g.
+    /// 已复制到剪贴板) becomes a toast even when its text is unchanged.
+    awaiting_action: bool,
+    /// Last notice text seen in a plugin answer; a change alone (an error
+    /// arriving without an action) also produces a toast.
+    last_notice: Option<String>,
+    /// Notice waiting to be pushed as a notification. The tick has no Window;
+    /// render takes it and pushes through `window.defer`.
+    pending_toast: Option<String>,
     /// Last seen scroll offsets of both panes, for synchronized scrolling:
     /// whichever pane moved maps its progress onto the other. Cached so the
     /// tick can tell "the user moved this pane" from "we just moved that one".
@@ -259,6 +270,9 @@ impl PluginWindowView {
             editor_kit: None,
             spec_editor,
             gpui_handle: None,
+            awaiting_action: false,
+            last_notice: None,
+            pending_toast: None,
             sync_editor_scroll: 0.0,
             sync_tree_scroll: 0.0,
             outdenting: false,
@@ -321,6 +335,15 @@ impl PluginWindowView {
                             });
                         }
                         while let Ok(next) = view.rx.try_recv() {
+                            let notice = notice_text(&next);
+                            let changed = notice != view.last_notice;
+                            view.last_notice = notice.clone();
+                            if let Some(message) = notice
+                                && (view.awaiting_action || changed)
+                            {
+                                view.pending_toast = Some(message);
+                            }
+                            view.awaiting_action = false;
                             view.view = Some(next);
                             dirty = true;
                         }
@@ -409,6 +432,9 @@ impl PluginWindowView {
     /// callback, which runs inside event handling - notifying there
     /// re-renders a window mid-event, which GPUI rejects.
     pub(crate) fn send_action_silent(&mut self, action: Option<String>, item: Option<u64>) {
+        if action.is_some() {
+            self.awaiting_action = true;
+        }
         let event = WindowEvent {
             window: self.window,
             kind: WindowEventKind::Action,
@@ -606,9 +632,9 @@ impl PluginWindowView {
                 );
             }
             for action in actions {
-                if action.id == "pin" || action.id == "unpin" {
-                    // The title-bar pin button owns these: the actions bar
-                    // must not show a second "钉住" chip.
+                if action.id == "pin" || action.id == "unpin" || action.id == "notice" {
+                    // The title-bar pin button owns pin/unpin; notices render
+                    // as kit notifications (toasts) instead of a toolbar chip.
                     continue;
                 }
                 let id = action.id.clone();
@@ -835,17 +861,22 @@ impl PluginWindowView {
         let state = state.clone();
         self.outdenting = true;
         handle
-            .update(cx, |view: &mut Self, window, cx| {
-                state.update(cx, |state, cx| {
-                    // Select the two spaces before the brace, delete them, and
-                    // park the caret back after the brace (byte offsets: the
-                    // selection API speaks bytes, see `selection.rs`).
-                    state.set_selected_range(range.start..range.end, cx);
-                    state.replace("", window, cx);
-                    state.set_selected_range(range.start + 1..range.start + 1, cx);
+            .update(cx, |root, window, cx| {
+                let Ok(view) = root.view().clone().downcast::<Self>() else {
+                    return;
+                };
+                view.update(cx, |view, cx| {
+                    state.update(cx, |state, cx| {
+                        // Select the two spaces before the brace, delete them, and
+                        // park the caret back after the brace (byte offsets: the
+                        // selection API speaks bytes, see `selection.rs`).
+                        state.set_selected_range(range.start..range.end, cx);
+                        state.replace("", window, cx);
+                        state.set_selected_range(range.start + 1..range.start + 1, cx);
+                    });
+                    view.outdenting = false;
+                    cx.notify();
                 });
-                view.outdenting = false;
-                cx.notify();
             })
             .ok();
     }
@@ -1084,6 +1115,19 @@ impl PluginWindowView {
     }
 }
 
+/// The transient status a plugin puts in its action list (`id: "notice"`),
+/// shown by the host as a toast rather than a toolbar chip.
+fn notice_text(view: &View) -> Option<String> {
+    match view {
+        View::List { actions, .. } => actions
+            .iter()
+            .find(|action| action.id == "notice")
+            .map(|action| action.title.clone())
+            .filter(|title| !title.is_empty()),
+        _ => None,
+    }
+}
+
 /// Every dotted path in the tree, for expand-all.
 fn collect_paths(node: &TreeNode, path: String, out: &mut HashSet<String>) {
     let self_path = if path.is_empty() {
@@ -1205,8 +1249,28 @@ impl Render for PluginWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Edit-fixup code (the closer outdent) runs outside of render and
         // needs a `Window`; the handle is the only thing that survives the
-        // frame, so capture it while it is live.
-        self.gpui_handle = window.window_handle().downcast::<PluginWindowView>();
+        // frame, so capture it while it is live. The window root is the kit
+        // Root; the plugin view is reached through `Root::view()`.
+        self.gpui_handle = window.window_handle().downcast::<gpui_component::Root>();
+        // A plugin notice (已复制到剪贴板 / 复制失败 …) becomes a kit
+        // notification. Deferred: pushing during render would re-enter the
+        // window while the tree is being laid out.
+        if let Some(message) = self.pending_toast.take() {
+            use gpui_component::WindowExt as _;
+            let notification =
+                if message.contains("失败") || message.contains("错误") || message.contains("无法")
+                {
+                    gpui_component::notification::Notification::error(message)
+                } else {
+                    gpui_component::notification::Notification::success(message)
+                };
+            // Plugin windows are short: a top-right toast would cover the
+            // search field, so put the notice in the bottom corner.
+            let notification = notification.placement(gpui::Anchor::BottomRight);
+            window.defer(cx, move |window, cx| {
+                window.push_notification(notification, cx);
+            });
+        }
         // While dragging the splitter, capture mouse moves at the window level:
         // the strip is 12px, and a fast drag leaves it - the window listener
         // keeps the ratio following the cursor anywhere on screen. Registered
@@ -1907,7 +1971,7 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
     // Read before `spec` moves into the window closure: the failure path has to
     // give the Dock entry back, and by then the closure may never have run.
     let standalone = spec.standalone;
-    let open_result = cx.open_window::<PluginWindowView>(
+    let open_result = cx.open_window::<gpui_component::Root>(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             // No OS title bar: this window draws its own, so it can follow the
@@ -1951,7 +2015,10 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
             // feels broken. Focus the input the moment it appears.
             let handle = view.read(cx).focus_handle.clone();
             window.focus(&handle, cx);
-            view
+            // Mount the kit Root around the plugin view: it owns the overlay
+            // layers (notifications, dialogs) for this window. The view paints
+            // its own surface and rounded corners, so Root stays transparent.
+            cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black()))
         },
     );
     // Consume the async open task on the event loop: nothing here may
