@@ -24,7 +24,8 @@ use gpui::{
 use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{
-    EditorState, Escape, InputEditsEvent, InputEvent, Search, set_language_config,
+    EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, Search,
+    set_language_config,
 };
 use gpui_component::list::{List, ListState};
 use gpui_component::{IconName, Sizable};
@@ -128,6 +129,12 @@ pub struct PluginWindowView {
     /// The gpui-kit list state for a `View::List` window. Created once; the
     /// delegate snapshots rows into it after every plugin answer.
     list_state: Option<Entity<ListState<crate::list_adapter::PluginListDelegate>>>,
+    /// The gpui-kit input state for a generic window's search/filter row.
+    /// Created lazily on first render (needs a `&mut Window`); its Change
+    /// events feed the generic EditorModel and the plugin debounce queue.
+    search_input: Option<Entity<InputState>>,
+    /// Keeps the search input subscription alive as long as the view.
+    _search_input_sub: Option<gpui::Subscription>,
     /// The gpui-kit editor state for the JSON editor pane (wave 4): the kit
     /// owns text, caret and selection, and its own rendering. Created lazily
     /// on the pane's first render - the view constructor has no `Window`.
@@ -285,6 +292,8 @@ impl PluginWindowView {
             rx,
             blob_icons: HashMap::new(),
             list_state: None,
+            search_input: None,
+            _search_input_sub: None,
             close_requested: false,
             alive,
             standalone,
@@ -410,6 +419,20 @@ impl PluginWindowView {
         }
     }
 
+    /// The kit search input, when a generic window has one.
+    pub(crate) fn search_input(&self) -> Option<Entity<InputState>> {
+        self.search_input.clone()
+    }
+
+    /// Put focus back in the search input: clicking list chrome (rows, chips,
+    /// actions) moves focus off it, and the next keystroke should keep
+    /// filtering rather than vanish.
+    fn refocus_search_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.search_input.clone() {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
     /// The decoded thumbnail for a blob key, if this window has it cached.
     pub(crate) fn blob_icon(&self, key: &str) -> Option<&ImageSource> {
         self.blob_icons.get(key).and_then(|icon| icon.as_ref())
@@ -502,7 +525,8 @@ impl PluginWindowView {
         }
 
         // List/text windows use the window's input as a single-line filter
-        // box: no JSON grammar, no find-in-document panel.
+        // box: no JSON grammar, no find-in-document panel. The kit Input owns
+        // editing keys while focused; this handler keeps Escape as a fallback.
         if self.is_generic_view() {
             if key == "escape" {
                 self.close_requested = true;
@@ -510,39 +534,6 @@ impl PluginWindowView {
                 window.remove_window();
                 return;
             }
-            match key {
-                "enter" | "tab" => {}
-                "backspace" => {
-                    self.editor.backspace();
-                    self.queue(cx);
-                }
-                "v" if command => self.paste(cx),
-                "a" if command => self.editor.select_all(),
-                "left" | "arrowleft" => self.editor.move_left(false),
-                "right" | "arrowright" => self.editor.move_right(false),
-                "home" => self.editor.move_line_start(false),
-                "end" => self.editor.move_line_end(false),
-                _ => {
-                    let typed: String = event
-                        .keystroke
-                        .key_char
-                        .as_deref()
-                        .unwrap_or_default()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    if !typed.is_empty() {
-                        let chars: Vec<char> = typed.chars().collect();
-                        if let [ch] = chars[..] {
-                            self.editor.type_char(ch);
-                        } else {
-                            self.editor.insert_raw(&typed);
-                        }
-                        self.queue(cx);
-                    }
-                }
-            }
-            cx.notify();
             return;
         }
 
@@ -625,8 +616,9 @@ impl PluginWindowView {
                         .child(label)
                         .on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut Self, _event, _window, cx| {
+                            cx.listener(move |view: &mut Self, _event, window, cx| {
                                 view.send_action(Some(id.clone()), None, cx);
+                                view.refocus_search_input(window, cx);
                             }),
                         ),
                 );
@@ -652,8 +644,9 @@ impl PluginWindowView {
                         .child(action.title.clone())
                         .on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut Self, _event, _window, cx| {
+                            cx.listener(move |view: &mut Self, _event, window, cx| {
                                 view.send_action(Some(id.clone()), None, cx);
+                                view.refocus_search_input(window, cx);
                             }),
                         ),
                 );
@@ -763,18 +756,6 @@ impl PluginWindowView {
                 window,
                 cx,
             );
-        }
-    }
-
-    /// Paste the clipboard into the generic filter box at the caret. The kit
-    /// editor handles its own paste through the kit's keybindings.
-    fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Ok(contents) = flint_platform::clipboard_text()
-            && !contents.is_empty()
-        {
-            self.editor.paste(&contents);
-            self.queue(cx);
-            cx.notify();
         }
     }
 
@@ -1113,6 +1094,36 @@ impl PluginWindowView {
     fn collapse_all(&mut self) {
         self.tree_expanded.clear();
     }
+}
+
+/// The generic window's search row, rendered with the kit Input. Same geometry
+/// as the old hand-drawn row; the field is borderless so the panel colour shows
+/// through and the caret/selection/IME come from the kit engine.
+fn kit_input_row(label: &str, input: &Entity<InputState>, theme: Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(crate::gpui_window::PAGE_INPUT_HEIGHT))
+        .px(px(crate::gpui_window::INPUT_PADDING_X))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(color(theme.hint_text))
+                .child(if label.is_empty() {
+                    "输入".to_string()
+                } else {
+                    label.to_string()
+                }),
+        )
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(15.0)),
+        )
 }
 
 /// The transient status a plugin puts in its action list (`id: "notice"`),
@@ -1463,14 +1474,41 @@ impl Render for PluginWindowView {
                 _ => div().flex_1(),
             };
             let input_row = if matches!(view, Some(View::List { .. })) {
-                crate::gpui_window::page_input_row(
+                if self.search_input.is_none() {
+                    let initial = self.editor.text().to_string();
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("输入内容…")
+                            .default_value(initial)
+                    });
+                    // Mirror kit Input edits into the generic EditorModel and
+                    // the plugin debounce queue, so the list filters as before.
+                    let sub =
+                        cx.subscribe(&input, |view: &mut Self, input, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let text = input.read(cx).value().to_string();
+                                if view.editor.text() != text {
+                                    view.editor.set_text(text);
+                                    view.queue(cx);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                    self.search_input = Some(input);
+                    self._search_input_sub = Some(sub);
+                }
+                let input = self
+                    .search_input
+                    .as_ref()
+                    .expect("search input just created");
+                kit_input_row(
                     if self.input_label.is_empty() {
                         "搜索"
                     } else {
                         &self.input_label
                     },
-                    self.editor.text(),
-                    self.caret_on,
+                    input,
                     theme,
                 )
                 .into_any_element()
@@ -1483,6 +1521,25 @@ impl Render for PluginWindowView {
                 .on_key_down(
                     cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
                         view.on_key(event, window, cx);
+                    }),
+                )
+                // Clicks anywhere outside the field (list rows, chips, empty
+                // space) would otherwise leave focus on the root/List; keep the
+                // filter box focused so the next keystroke still reaches it.
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _event, window, cx| {
+                        view.refocus_search_input(window, cx);
+                    }),
+                )
+                // The kit Input context delivers Escape as an action while it
+                // has focus; close the window on it like the editor branch.
+                .on_action(
+                    cx.listener(|view: &mut Self, _: &Escape, window: &mut Window, cx| {
+                        view.close_requested = true;
+                        crate::mac_window::disable_touch_bar();
+                        window.remove_window();
+                        cx.notify();
                     }),
                 )
                 .flex()

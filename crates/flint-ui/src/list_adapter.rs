@@ -221,12 +221,16 @@ impl ListDelegate for PluginListDelegate {
                         // row's confirm (primary copy) is skipped on mouse-up.
                         press.set(Some(std::time::Instant::now()));
                     })
-                    .on_click(move |_event, _window, cx| {
+                    .on_click(move |_event, window, cx| {
                         if let Some(view) = view.upgrade() {
                             let action_id = action_id.clone();
+                            let input = view.read(cx).search_input();
                             view.update(cx, |view, _cx| {
                                 view.send_action_silent(Some(action_id), Some(row_id));
                             });
+                            if let Some(input) = input {
+                                input.update(cx, |state, cx| state.focus(window, cx));
+                            }
                         }
                     }),
             );
@@ -273,9 +277,18 @@ impl ListDelegate for PluginListDelegate {
     fn confirm(
         &mut self,
         _secondary: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
+        // Clicking the row or one of its chips moves focus off the kit search
+        // input; put it back so the next keystroke keeps filtering.
+        if let Some(input) = self
+            .view
+            .upgrade()
+            .and_then(|view| view.read(cx).search_input())
+        {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
         // A click on a row's own action chip (e.g. 删除) is the action, not
         // the row's primary confirm. The chip's press left a timestamp.
         if let Some(pressed) = self.action_press.replace(None)

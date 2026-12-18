@@ -85,7 +85,7 @@ pub struct InitialSettings {
     pub tree_font_size: u32,
 }
 /// The input area a plugin page owns.
-const PAGE_INPUT_HEIGHT: f32 = 56.0;
+pub(crate) const PAGE_INPUT_HEIGHT: f32 = 56.0;
 /// Height given to a plugin's output area.
 const PAGE_VIEW_HEIGHT: f32 = 190.0;
 /// A notice is one line, so its page stays short.
