@@ -12,14 +12,15 @@ use flint_host::{Engine, Host};
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, Focusable, Image, ImageSource,
-    KeyDownEvent, Keystroke, Render, SharedString, TitlebarOptions, Window,
+    App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, Image, ImageSource,
+    KeyDownEvent, Keystroke, Render, SharedString, TitlebarOptions, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
     prelude::*, px, size,
 };
 
 use crate::state::{LauncherState, WINDOW_ROWS};
 use crate::theme::{Theme, rgba};
+use gpui_component::list::{List, ListDelegate, ListItem, ListState};
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
@@ -226,6 +227,11 @@ pub struct LauncherView {
     /// The plugin-shortcut list, when the settings page is showing it
     /// instead of the settings rows. `None` is the normal settings page.
     hotkey_panel: Option<HotkeyPanel>,
+    /// The settings rows as a gpui-kit List (wave 2b): selection highlight
+    /// and keyboard navigation come from the component; clicking a row
+    /// triggers the setting directly. Created lazily on the page's first
+    /// render - `ListState::new` needs a `&mut Window`.
+    settings_list: Option<Entity<ListState<SettingsDelegate>>>,
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
@@ -451,6 +457,7 @@ impl LauncherView {
             detached: Vec::new(),
             plugin_hotkeys,
             hotkey_panel: None,
+            settings_list: None,
             pending_page_event: None,
         };
 
@@ -1910,26 +1917,20 @@ impl Render for LauncherView {
                     .child(footer(theme, &self.keymap, false, false, false, true))
                     .into_any_element();
             }
+            // The settings rows render through gpui-kit's List (wave 2b):
+            // selection highlight and keyboard navigation come from the
+            // component; clicking a row triggers the setting directly. The
+            // state is created lazily - `ListState::new` needs a `&mut
+            // Window`, which only the render path has.
             let rows = self.settings_rows();
-            let selected = self.state.settings_selection();
-
-            let mut body = div().flex().flex_col().py(px(6.0));
-            let artwork = crate::brand::Artwork::for_appearance(theme.appearance);
-            for (index, (label, value, glyph)) in rows.iter().enumerate() {
-                body = body.child(
-                    settings_row(label, value, glyph, artwork, index == selected, theme)
-                        .id(("setting", index))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.activate_setting(index, cx);
-                                view.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ),
-                );
+            if self.settings_list.is_none() {
+                let state = SettingsDelegate::new(cx.weak_entity(), window, cx);
+                self.settings_list = Some(state.clone());
+                state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
             }
+            let state = self.settings_list.as_ref().expect("settings list just created");
+            state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
+            let body = List::new(state);
 
             return div()
                 .id("settings")
@@ -3088,6 +3089,156 @@ fn tree_outline(node: &flint_protocol::TreeNode, theme: Theme, depth: usize) -> 
         block = block.child(tree_outline(child, theme, depth + 1));
     }
     block
+}
+
+/// The settings rows as a gpui-kit List (wave 2b). Selection highlight and
+/// keyboard navigation come from the component; clicking a row triggers the
+/// setting directly - the settings page is "click to toggle", not
+/// "select then confirm".
+struct SettingsDelegate {
+    view: WeakEntity<LauncherView>,
+    selected: Option<gpui_component::IndexPath>,
+    rows: Vec<(String, String, &'static str)>,
+    theme: Theme,
+}
+
+impl SettingsDelegate {
+    /// Create the delegate and its state. `ListState::new` needs a
+    /// `&mut Window`, which only the view's render path has.
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    rows: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Refresh the snapshot from the view. Called before every render of
+    /// the settings page.
+    pub fn refresh(&mut self, view: &LauncherView) {
+        self.rows = view.settings_rows();
+        self.theme = view.state.theme();
+        // Sync the kit's selection with the view's stored selection so
+        // returning to the page keeps the cursor where it was.
+        self.selected = Some(gpui_component::IndexPath::new(view.state.settings_selection()));
+    }
+}
+
+impl ListDelegate for SettingsDelegate {
+    type Item = ListItem;
+
+    fn sections_count(&self, _cx: &App) -> usize {
+        1
+    }
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let (label, value, glyph) = &self.rows.get(ix.row)?;
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let index = ix.row;
+        let view = self.view.clone();
+        let mut item = ListItem::new(format!("setting-{}", index))
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(ROW_HEIGHT))
+            .px(px(INPUT_PADDING_X))
+            .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+            .when(!selected, |el| {
+                el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+            })
+            .on_click(move |_e, _window, cx| {
+                view.update(cx, |v, cx| {
+                    v.activate_setting(index, cx);
+                    cx.notify();
+                })
+                .ok();
+            });
+        // The glyph icon slot.
+        item = item.child(
+            div()
+                .flex_none()
+                .w(px(UI_ICON_SIZE))
+                .h(px(UI_ICON_SIZE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(
+                    crate::ui_icons::icon(glyph, crate::brand::Artwork::for_appearance(theme.appearance)),
+                    |el, icon| {
+                        el.child(img(icon).w(px(UI_ICON_SIZE)).h(px(UI_ICON_SIZE)))
+                    },
+                ),
+        );
+        item = item.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(color(if selected {
+                            theme.item_selected_text
+                        } else {
+                            theme.item_text
+                        }))
+                        .child(label.clone()),
+                ),
+        );
+        item = item.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(color(if selected {
+                    theme.accent
+                } else {
+                    theme.item_subtitle
+                }))
+                .child(value.clone()),
+        );
+        Some(item)
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    /// Enter on a selected row triggers the same action as clicking it.
+    fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<ListState<Self>>) {
+        if let Some(ix) = self.selected {
+            let view = self.view.clone();
+            view.update(cx, |v, cx| {
+                v.activate_setting(ix.row, cx);
+                cx.notify();
+            })
+            .ok();
+        }
+    }
 }
 
 /// One settings row: label on the left, current value on the right.
