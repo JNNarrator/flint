@@ -1,5 +1,20 @@
 # 变更日志
 
+## 1.3.11 · 2026-12-18
+
+**gpui-kit 迁移四波全部落地，编辑器错误提示修复。**
+
+- **gpui-kit 波次 4（编辑器方案 A）**：kit `Editor` 接管 jsonfmt 编辑面板——
+  `EditorState` 拥有文本/光标/选区/滚动/行号/高亮，手绘渲染器退役（plugin_window.rs
+  -790 行）；`InputEvent::Change` 订阅接管防抖→插件重解析→持久化管线；closer
+  反缩进补齐（`InputEditsEvent` 后处理 + 纯函数 `outdent_range` 带 6 契约单测）；
+  双栏滚动跟随恢复（kit 滚动 API）；`Cmd+F`/`Esc` 走 kit action 分发
+- **编辑器错误提示修复**：协议 `WindowRequest` 新增 `editor` 标记；非法 JSON 时
+  Notice 内联渲染在树侧，编辑器保持可编辑（此前整个窗口被替换成居中错误提示）
+- **主题桥接审计**：补 4 个列表专属颜色映射（`list_even`/`list_head`/
+  `list_highlight_foreground`/`list_active_border`）
+- jsonfmt v0.3.0 发布（`editor: true`），registry 对齐
+
 ## 1.3.10 · 2026-12-16
 
 **本体更新有了界面提示和互动，插件窗口与插件管理继续打磨，CI 恢复全绿。**

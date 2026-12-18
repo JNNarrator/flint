@@ -102,6 +102,14 @@ fn sync(cx: &mut App, source: &Theme) {
         colors.popover_foreground = unpack_hsla(source.item_text);
         colors.sidebar = unpack_hsla(source.panel);
         colors.sidebar_foreground = unpack_hsla(source.item_text);
+        // List-specific: alternating rows, group headers, highlighted text,
+        // and the active row's border. The plugin page renders through kit
+        // List, so these keep it on Flint's palette rather than the kit's
+        // defaults.
+        colors.list_even = unpack_hsla(source.panel);
+        colors.list_head = unpack_hsla(source.hint_text);
+        colors.list_highlight_foreground = unpack_hsla(source.item_text);
+        colors.list_active_border = unpack_hsla(source.accent);
     });
 }
 
