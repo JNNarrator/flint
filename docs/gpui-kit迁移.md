@@ -24,7 +24,7 @@
 
 ## 波次 1+2 落地内容（`30de572`）
 
-- `crates/flint-ui/src/theme_bridge.rs`（新）：`sync_if_changed(cx, &Theme)` 在启动器与插件窗口 render 每帧调用（指纹去重），映射 Flint 语义色（约 25 个字段）到 kit `ThemeColor`。**坑**：`Theme::update` 设 `theme.mode` 会加载该模式注册主题并覆盖颜色，「先设模式、再改调色板」必须分两次 `update`。
+- `crates/flint-ui/src/theme_bridge.rs`（新）：`sync_if_changed(cx, &Theme)` 在启动器与插件窗口 render 每帧调用（指纹去重），映射 Flint 语义色到 kit `ThemeColor`。**坑**：`Theme::update` 设 `theme.mode` 会加载该模式注册主题并覆盖颜色，「先设模式、再改调色板」必须分两次 `update`。**审计补全**（v1.3.11）：kit 70 个 `ThemeColor` 字段中 24 个已映射，审计后补 4 个列表专属（`list_even`/`list_head`/`list_highlight_foreground`/`list_active_border`）；变体按钮（danger/info/primary 等）与 charts/accordion/link 不映射——Flint 无此概念或用基础 button 样式。
 - 插件窗口标题栏「–/✕」换 kit `Button::ghost().icon(IconName::Minus/Close)`；元素 id 按窗口号区分（同进程多窗口会撞）。**坑**：不注册 `gpui_kit_assets::Assets`（`Application::with_assets`）时 kit 图标静默不画、无日志。
 - `crates/flint-ui/src/list_adapter.rs`（新）：`PluginListDelegate` 快照 rows/theme，渲染走 kit `List`（虚拟滚动、选中、键盘导航、Enter 确认白得）；chips bar 保留自绘（kit 无 chip 组件）。**坑**：① render 里 `notify` 会递归 panic（改静默快照，tick 循环自己 notify）；② kit `on_action_confirm` 先调 `set_selected_index` 再调 `confirm`，confirm 里读 state 实体会重入 RefCell 借用 panic——选中索引存 delegate 字段；③ confirm 里 `update` view 要 `cx.defer` + 静默 send。
 - 插件窗 async open awaiter 也是 TouchBar churn 点（`activate_window` + `cx.activate`），补 `disable_touch_bar()`。
