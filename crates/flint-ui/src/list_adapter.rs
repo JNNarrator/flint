@@ -141,12 +141,15 @@ impl ListDelegate for PluginListDelegate {
             .min_w(px(0.0));
 
         if let Some(icon) = row.icon.clone() {
-            // Image entries keep a block-shaped thumbnail so the content is
-            // recognizable at a glance; text entries stay one line high.
+            // Image entries keep a 40px block thumbnail so the content is
+            // recognizable at a glance. Every row shares one height (below):
+            // the kit List measures a single sample row and lays out all rows
+            // at that height, so a taller image row would overlap its
+            // neighbours.
             content = content.child(
                 gpui::img(icon)
-                    .w(px(48.0))
-                    .h(px(48.0))
+                    .w(px(40.0))
+                    .h(px(40.0))
                     .rounded(px(4.0))
                     .flex_shrink_0(),
             );
@@ -206,8 +209,12 @@ impl ListDelegate for PluginListDelegate {
         Some(
             ListItem::new(format!("plugin-list-row-{}", row.id))
                 .min_w(px(0.0))
+                // One fixed height for every row: the kit List measures a
+                // single sample row and uses that height for all of them
+                // (40px thumbnail + 4px padding top and bottom).
+                .h(px(48.0))
                 .px(px(14.0))
-                .py(px(5.0))
+                .py(px(4.0))
                 .child(content),
         )
     }
