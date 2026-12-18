@@ -240,7 +240,9 @@ pub fn pin_window(
         return None;
     }
     let handle = native.0 as *mut c_void;
-    let (x, y, width, height) = window_frame(native)?;
+    // Renamed: the parameter x/y are the caller's desired position (Option),
+    // and window_frame's plain f64 must not shadow them.
+    let (_, _, width, height) = window_frame(native)?;
     if !pinned {
         unsafe {
             SetWindowPos(
@@ -275,7 +277,6 @@ pub fn pin_window(
         let max_y = vy + vh - height;
         nx = if max_x >= vx { nx.clamp(vx, max_x) } else { vx };
         ny = if max_y >= vy { ny.clamp(vy, max_y) } else { vy };
-        let _ = (x, y);
         unsafe {
             SetWindowPos(
                 handle,

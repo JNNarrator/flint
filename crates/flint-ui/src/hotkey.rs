@@ -25,8 +25,19 @@ pub use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 /// therefore share one manager. It is installed by `HotkeyManager::new` (the
 /// first manager created) and read by `crate::plugin_hotkeys`; a process with
 /// no launcher hotkey leaves it empty and the plugin side owns its own.
-pub(crate) fn shared_manager() -> &'static std::sync::Mutex<Option<GlobalHotKeyManager>> {
-    static SHARED: std::sync::OnceLock<std::sync::Mutex<Option<GlobalHotKeyManager>>> =
+///
+/// The manager holds a raw platform handle that is neither Send nor Sync;
+/// it is only ever touched on the main thread, so the wrapper tells the
+/// static the truth the compiler cannot see.
+pub(crate) struct MainThread<T> {
+    pub(crate) inner: T,
+}
+unsafe impl<T> Send for MainThread<T> {}
+unsafe impl<T> Sync for MainThread<T> {}
+
+pub(crate) fn shared_manager()
+-> &'static std::sync::Mutex<Option<MainThread<GlobalHotKeyManager>>> {
+    static SHARED: std::sync::OnceLock<std::sync::Mutex<Option<MainThread<GlobalHotKeyManager>>>> =
         std::sync::OnceLock::new();
     SHARED.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -217,12 +228,12 @@ impl HotkeyManager {
         let manager = {
             let mut shared = shared_manager().lock().unwrap_or_else(|e| e.into_inner());
             match shared.take() {
-                Some(manager) => manager,
+                Some(MainThread { inner: manager }) => manager,
                 None => GlobalHotKeyManager::new()?,
             }
         };
         manager.register(hotkey)?;
-        *shared_manager().lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
+        *shared_manager().lock().unwrap_or_else(|e| e.into_inner()) = Some(MainThread { inner: manager });
         Ok(Self { hotkey, chord })
     }
 
@@ -278,7 +289,7 @@ impl Drop for HotkeyManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = manager.unregister(self.hotkey);
+            let _ = manager.inner.unregister(self.hotkey);
         }
     }
 }

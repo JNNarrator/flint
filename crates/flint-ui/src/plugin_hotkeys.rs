@@ -39,7 +39,7 @@ impl SharedHandle {
         let shared = crate::hotkey::shared_manager()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        shared.as_ref().map(f)
+        shared.as_ref().map(|m| f(&m.inner))
     }
 
     /// Like `with`, but the closure already returns an `Option` and the
@@ -166,7 +166,7 @@ impl PluginHotkeys {
                         let mut shared = crate::hotkey::shared_manager()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        *shared = Some(manager);
+                        *shared = Some(crate::hotkey::MainThread { inner: manager });
                         (true, None)
                     }
                     Err(error) => {
