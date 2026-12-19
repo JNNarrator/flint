@@ -49,6 +49,40 @@ enum RowIcon {
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
+/// Corner radius for a window's root panel. Windows 11 clips top-level
+/// windows with its own ~8pt rounded frame; a larger panel radius leaves a
+/// transparent sliver between that clip and the panel's rounded edge, through
+/// which the window backdrop shows as bright corner strips. Staying just
+/// inside the OS radius lets the panel fill the clipped window there, while
+/// Windows 10 (no OS rounding) still keeps a rounded panel. Other platforms
+/// have no clip to work around.
+pub(crate) const fn platform_panel_radius(base: f32) -> f32 {
+    if cfg!(target_os = "windows") {
+        6.0
+    } else {
+        base
+    }
+}
+pub(crate) const PANEL_RADIUS: f32 = platform_panel_radius(14.0);
+
+/// The root panel's edge. Frosted skips the top edge: over its translucent
+/// fill the 1px top border read as a stray white-gray bar across the top of
+/// the window; solid keeps its subtle closed edge and liquid glass draws its
+/// own bright top highlight.
+trait PanelEdge: Sized {
+    fn panel_edge(self, theme: Theme) -> Self;
+}
+
+impl<T: gpui::Styled> PanelEdge for T {
+    fn panel_edge(self, theme: Theme) -> Self {
+        let edge = self.border_l_1().border_r_1().border_b_1();
+        if theme.glass == crate::theme::GlassMode::Frosted {
+            edge
+        } else {
+            edge.border_t_1()
+        }
+    }
+}
 /// Interface glyphs are drawn on a 24pt grid; 18pt reads at the same weight as
 /// the 15pt text beside them without crowding the row.
 const UI_ICON_SIZE: f32 = 18.0;
@@ -1648,8 +1682,8 @@ impl Render for LauncherView {
                 .w(px(PANEL_WIDTH))
                 .h(px(self.plugins_height()))
                 .bg(color(theme.panel))
-                .rounded(px(14.0))
-                .border_1()
+                .rounded(px(PANEL_RADIUS))
+                .panel_edge(theme)
                 .border_color(color(theme.panel_border))
                 .shadow_2xl()
                 .overflow_hidden()
@@ -1711,8 +1745,8 @@ impl Render for LauncherView {
                     + 12.0
                     + FOOTER_HEIGHT))
                 .bg(color(theme.panel))
-                .rounded(px(14.0))
-                .border_1()
+                .rounded(px(PANEL_RADIUS))
+                .panel_edge(theme)
                 .border_color(color(theme.panel_border))
                 .shadow_2xl()
                 .overflow_hidden()
@@ -1805,8 +1839,8 @@ impl Render for LauncherView {
                     .w(px(PANEL_WIDTH))
                     .h(px(self.hotkey_panel_height()))
                     .bg(color(theme.panel))
-                    .rounded(px(14.0))
-                    .border_1()
+                    .rounded(px(PANEL_RADIUS))
+                    .panel_edge(theme)
                     .border_color(color(theme.panel_border))
                     .shadow_2xl()
                     .overflow_hidden()
@@ -1873,8 +1907,8 @@ impl Render for LauncherView {
                 .w(px(PANEL_WIDTH))
                 .h(px(self.settings_height(rows.len())))
                 .bg(color(theme.panel))
-                .rounded(px(14.0))
-                .border_1()
+                .rounded(px(PANEL_RADIUS))
+                .panel_edge(theme)
                 .border_color(color(theme.panel_border))
                 .shadow_2xl()
                 .overflow_hidden()
@@ -1943,8 +1977,8 @@ impl Render for LauncherView {
                 .w(px(PANEL_WIDTH))
                 .h(px(self.panel_height()))
                 .bg(color(theme.panel))
-                .rounded(px(14.0))
-                .border_1()
+                .rounded(px(PANEL_RADIUS))
+                .panel_edge(theme)
                 .border_color(color(theme.panel_border))
                 .shadow_2xl()
                 .overflow_hidden()
@@ -2057,8 +2091,8 @@ impl Render for LauncherView {
             .w(px(self.panel_width()))
             .h(px(self.panel_height()))
             .bg(color(theme.panel))
-            .rounded(px(14.0))
-            .border_1()
+            .rounded(px(PANEL_RADIUS))
+            .panel_edge(theme)
             .border_color(color(theme.panel_border))
             .shadow_2xl()
             .overflow_hidden()

@@ -34,7 +34,7 @@ use gpui_component::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use gpui_component::{Disableable as _, IconName, Sizable};
 use regex::Regex;
 
-use crate::gpui_window::color;
+use crate::gpui_window::{color, platform_panel_radius};
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
@@ -1795,7 +1795,7 @@ impl Render for PluginWindowView {
                 .flex()
                 .flex_col()
                 .size_full()
-                .rounded(px(12.0))
+                .rounded(px(platform_panel_radius(12.0)))
                 .overflow_hidden()
                 .border_1()
                 .border_color(color(theme.panel_border))
@@ -1838,7 +1838,7 @@ impl Render for PluginWindowView {
             .size_full()
             // Rounded corners need a transparent window behind them; without
             // this the square OS background shows through the radius.
-            .rounded(px(12.0))
+            .rounded(px(platform_panel_radius(12.0)))
             .overflow_hidden()
             .border_1()
             .border_color(color(theme.panel_border))

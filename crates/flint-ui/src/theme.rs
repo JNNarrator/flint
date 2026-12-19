@@ -155,10 +155,14 @@ impl Theme {
                 glass,
                 backdrop: 0x00000000,
                 panel: with_alpha(0x1C1C1E, alpha),
-                panel_border: if glass == GlassMode::Solid {
-                    0xFFFFFF1A
-                } else {
+                // Frosted and solid share the restrained hairline edge; only
+                // Glass adds the stronger border (on top of its bright top
+                // highlight). A bright border on frosted read as a stray
+                // white-gray bar along the top of the window.
+                panel_border: if glass == GlassMode::Glass {
                     0xFFFFFF38
+                } else {
+                    0xFFFFFF1A
                 },
                 panel_highlight: if glass == GlassMode::Glass {
                     0xFFFFFF80
@@ -202,10 +206,10 @@ impl Theme {
                 glass,
                 backdrop: 0x00000000,
                 panel: with_alpha(0xF7F7F8, alpha),
-                panel_border: if glass == GlassMode::Solid {
-                    0x0000001A
-                } else {
+                panel_border: if glass == GlassMode::Glass {
                     0x00000038
+                } else {
+                    0x0000001A
                 },
                 panel_highlight: if glass == GlassMode::Glass {
                     0xFFFFFFD0
@@ -304,6 +308,17 @@ mod tests {
             solid > frosted && frosted > glass,
             "{solid} {frosted} {glass}"
         );
+    }
+
+    #[test]
+    fn only_glass_gets_the_strong_border() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let solid = Theme::build(appearance, GlassMode::Solid).panel_border & 0xFF;
+            let frosted = Theme::build(appearance, GlassMode::Frosted).panel_border & 0xFF;
+            let glass = Theme::build(appearance, GlassMode::Glass).panel_border & 0xFF;
+            assert_eq!(frosted, solid, "frosted must keep the subtle edge");
+            assert!(glass > frosted, "glass border should be stronger");
+        }
     }
 
     #[test]
