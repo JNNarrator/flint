@@ -1,5 +1,18 @@
 # 变更日志
 
+## 1.3.14 · 2026-12-19
+
+**gpui-kit 波次 7 与 P1/P2/P3 补迁；设置页布局与毛玻璃、圆角窗口视觉修复**
+
+- **gpui-kit 波次 7**：附着插件页输入改 kit `Input`；插件窗口按钮/chip/徽章迁 kit `Button`/`Tag`；页面条/页脚改 kit `TabBar`/`Kbd`；启动器结果列表改用 kit `List` + `LauncherListDelegate`，多来源分组、滚动与选中由组件接管；JSON 树改 kit `Tree`，展开状态回写并支持搜索过滤保留祖先。
+- **P1 补迁**：插件快捷键子页与窗口切换器改用 kit `List` + Delegate，删掉手绘行与滚动数学；模态键位与快捷键捕获保持不变。
+- **P2 补迁**：设置页布尔项改用 kit `Switch`（阻止与行点击重复触发，主题桥区分开关轨道色）；字号加减与插件窗图标按钮补 kit `Tooltip`；经页签或切换器进入设置页时刷新 autostart 状态。
+- **P3 补迁**：详情面板字段改用 kit `DescriptionList`；附着插件页只读 `View::List`/`View::Tree` 预览改用 kit `List`/`Tree`，预览状态在 controller tick 同步。
+- **布局修复**：设置页的 kit `List` 放入 `flex_1 + min_h(0)` 容器，避免压缩输入行、页签条与 footer，并修复 `TabBar` 下划线被裁的问题。
+- **视觉修复**：Windows 上窗口根面板圆角改为 6pt，填满 DWM 圆角裁剪区，消除左上/右上角短白亮条；仅液态玻璃保留强边框，毛玻璃与纯色共用细边，毛玻璃根面板跳过顶边，消除窗口顶部白灰条；补 `only_glass_gets_the_strong_border` 单测。
+- **界面约定**：项目 UI 优先使用 gpui-kit，适用范围与自绘例外记录在 `docs/gpui-kit迁移.md`，`README.md` 同步。
+- **插件**：registry 中的剪贴板 v0.3.2（「剪切板」搜索别名）已是最新；jsonfmt v0.3.0 之后只有发布流程调整、没有插件功能改动，因此本次不新发插件版本，保持现有双平台包。
+
 ## 1.3.13 · 2026-12-19
 
 **Windows 手测回归修复：全盘应用搜索与系统自带项、开机启动、字号设置、窗口拖动、原生剪贴板与实时刷新的剪贴板窗口、Windows 应用图标、丢输入修复。**
