@@ -17,8 +17,6 @@ pub struct LauncherState {
     pub input: String,
     pub results: Vec<LauncherItem>,
     pub selected: usize,
-    /// Scroll offset in rows, kept in sync with `selected`.
-    pub scroll: usize,
     pub appearance: Appearance,
     pub glass: GlassMode,
     /// Mirrors the macOS "reduce transparency" accessibility setting. When set,
@@ -34,11 +32,6 @@ pub struct LauncherState {
     pub detail: Option<Detail>,
     /// Selected row in the window switcher, when it is open.
     pub switcher: Option<usize>,
-    /// Text the input method is still composing.
-    ///
-    /// Shown after the committed text and never fed to the search: while the
-    /// user is typing pinyin, "shezhi" must not filter the results.
-    pub marked: String,
     /// A plugin is asking permission to do something dangerous.
     ///
     /// While this is set the launcher is a modal: arrows and text go nowhere,
@@ -63,7 +56,6 @@ impl Default for LauncherState {
             input: String::new(),
             results: Vec::new(),
             selected: 0,
-            scroll: 0,
             appearance: Appearance::Dark,
             glass: GlassMode::Frosted,
             reduce_transparency: false,
@@ -72,7 +64,6 @@ impl Default for LauncherState {
             detail: None,
             switcher: None,
             notice: None,
-            marked: String::new(),
             prompt: None,
             pages: crate::page::PageStack::default(),
         }
@@ -105,7 +96,6 @@ impl LauncherState {
         self.took_us = result.took_us;
         self.results = result.items;
         self.selected = 0;
-        self.scroll = 0;
         // A detail belongs to the row that produced it; once the result set
         // changes, keeping it open would show stale information.
         self.detail = None;
@@ -117,7 +107,6 @@ impl LauncherState {
         self.input.clear();
         self.results.clear();
         self.selected = 0;
-        self.scroll = 0;
         self.took_us = 0;
         self.composing = false;
         self.detail = None;
@@ -149,31 +138,6 @@ impl LauncherState {
     /// Open a host page (or switch to it if already open).
     ///
     /// Returns false when the page limit is reached.
-    /// What the input row shows: committed text plus the composition.
-    pub fn display_text(&self) -> String {
-        if self.page_owns_input() {
-            let mut text = self.pages.active().state.input.clone();
-            text.push_str(&self.marked);
-            text
-        } else {
-            let mut text = self.search_text().to_string();
-            text.push_str(&self.marked);
-            text
-        }
-    }
-
-    /// Commit text from the input method.
-    pub fn commit_text(&mut self, text: &str) {
-        self.marked.clear();
-        for character in text.chars() {
-            if self.page_owns_input() {
-                self.pages.active_mut().state.input.push(character);
-            } else {
-                self.push_char(character);
-            }
-        }
-    }
-
     pub fn prompt_open(&self) -> bool {
         self.prompt.is_some()
     }
@@ -316,6 +280,18 @@ impl LauncherState {
         self.input.push(ch);
     }
 
+    /// Replace the active plugin page's input buffer from its kit Input.
+    ///
+    /// `input` mirrors the active page's buffer, so keeping both in step makes
+    /// a later page switch save exactly what the user typed instead of
+    /// clobbering it with the text the page opened with.
+    pub fn set_page_input(&mut self, text: String) {
+        if self.page_owns_input() {
+            self.pages.active_mut().state.input = text.clone();
+            self.input = text;
+        }
+    }
+
     pub fn backspace(&mut self) {
         self.input.pop();
     }
@@ -343,7 +319,6 @@ impl LauncherState {
         self.input.clear();
         self.results.clear();
         self.selected = 0;
-        self.scroll = 0;
         false
     }
 
@@ -355,22 +330,6 @@ impl LauncherState {
         let last = self.results.len() - 1;
         let next = self.selected as i32 + delta;
         self.selected = next.clamp(0, last as i32) as usize;
-        self.ensure_visible();
-    }
-
-    fn ensure_visible(&mut self) {
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + WINDOW_ROWS {
-            self.scroll = self.selected + 1 - WINDOW_ROWS;
-        }
-    }
-
-    /// Rows to draw, already sliced to the viewport.
-    pub fn visible(&self) -> &[LauncherItem] {
-        let start = self.scroll.min(self.results.len());
-        let end = (start + WINDOW_ROWS).min(self.results.len());
-        &self.results[start..end]
     }
 
     pub fn selected_item(&self) -> Option<&LauncherItem> {
@@ -416,12 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn scroll_follows_selection_past_the_viewport() {
+    fn selection_moves_past_the_viewport() {
+        // The kit List owns scrolling now; the state only clamps the index.
         let mut s = state_with(WINDOW_ROWS * 2);
         s.move_selection(WINDOW_ROWS as i32 + 1);
         assert_eq!(s.selected, WINDOW_ROWS + 1);
-        assert_eq!(s.scroll, 2);
-        assert_eq!(s.visible().len(), WINDOW_ROWS);
+        assert_eq!(
+            s.selected_item().map(|item| item.title.clone()),
+            Some(format!("item {}", WINDOW_ROWS + 1))
+        );
     }
 
     #[test]
@@ -433,7 +395,6 @@ mod tests {
         assert!(s.input.is_empty());
         assert!(s.results.is_empty());
         assert_eq!(s.selected, 0);
-        assert_eq!(s.scroll, 0);
         assert_eq!(s.took_us, 0);
         assert!(!s.composing);
     }

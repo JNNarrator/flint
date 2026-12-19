@@ -9,6 +9,7 @@
 //! where a window lives is a user preference, not a plugin concern.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,7 +20,7 @@ use flint_protocol::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
-    Render, ScrollHandle, SharedString, Styled, Window, div, img, point, prelude::*, px,
+    Render, SharedString, Styled, Window, div, img, point, prelude::*, px,
 };
 use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
@@ -27,8 +28,10 @@ use gpui_component::input::{
     EditorState, Escape, Input, InputEditsEvent, InputEvent, InputState, Search,
     set_language_config,
 };
-use gpui_component::list::{List, ListState};
-use gpui_component::{IconName, Sizable};
+use gpui_component::list::{List, ListItem, ListState};
+use gpui_component::tag::Tag;
+use gpui_component::tree::{Tree, TreeEvent, TreeItem, TreeState};
+use gpui_component::{Disableable as _, IconName, Sizable};
 use regex::Regex;
 
 use crate::gpui_window::color;
@@ -90,14 +93,29 @@ pub struct PluginWindowView {
     /// Editor/tree split ratio, shared with the window-level drag listener
     /// (a 'static closure cannot borrow `self`).
     split_ratio: std::sync::Arc<std::sync::Mutex<f32>>,
-    /// The tree pane's scroll handle: the wheel scrolls an overflowing tree.
-    tree_scroll: ScrollHandle,
     /// Drag state for the splitter: where it started and what ratio that was.
     drag_start: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
+    /// The JSON tree as a gpui-kit Tree (wave 7): virtual scrolling,
+    /// keyboard navigation and expansion state come from the component. The
+    /// view mirrors its `tree_expanded` paths into this state before render.
+    tree_state: Entity<TreeState>,
+    /// Keeps the tree's expand/collapse events mirrored into `tree_expanded`.
+    _tree_state_sub: gpui::Subscription,
     /// Nodes expanded in a tree view, keyed by their dotted path ("a.b.c"). A
     /// tree is data plus a view state: the plugin hands over the document, the
     /// host decides what is open.
     tree_expanded: HashSet<String>,
+    /// Rebuild the tree items from the current document and expansion set on
+    /// the next tree render. Clicking a node toggles state inside the kit Tree
+    /// itself and does not set this.
+    tree_dirty: bool,
+    /// Whether the kit Tree has been populated with items at least once.
+    tree_items_built: bool,
+    /// The lowercased search query the current TreeItems were filtered with.
+    tree_built_query: String,
+    /// The value text for each tree item's dotted path, for rendering the
+    /// value beside the key without storing it in TreeItem's label.
+    tree_values: Rc<HashMap<String, String>>,
     /// The tree's search filter. Empty shows everything.
     tree_search: String,
     /// The ⌘F search box's query. When non-empty the editor shows only
@@ -281,7 +299,26 @@ impl PluginWindowView {
         // for the user to touch a key. The timer loop sends it on its first
         // tick, the worker answers with a tree, and the pane fills itself.
         let loaded_snapshot = loaded.clone();
-        let view = Self {
+        // The tree is a kit Tree element; its state is created here because
+        // expand/collapse events must reach the view even before the tree pane
+        // has rendered once. The subscriber mirrors the kit's expansion into
+        // `tree_expanded`, which is also what expand-all/collapse-all edit.
+        let tree_state = cx.new(|cx| TreeState::new(cx));
+        let tree_state_sub = cx.subscribe(
+            &tree_state,
+            |view: &mut Self, _state, event: &TreeEvent, cx| {
+                match event {
+                    TreeEvent::Expanded(id) => {
+                        view.tree_expanded.insert(id.to_string());
+                    }
+                    TreeEvent::Collapsed(id) => {
+                        view.tree_expanded.remove(&id.to_string());
+                    }
+                }
+                cx.notify();
+            },
+        );
+        let mut view = Self {
             appearance,
             editor_font_size,
             tree_font_size,
@@ -293,9 +330,14 @@ impl PluginWindowView {
             editor: flint_core::EditorModel::new(loaded),
             view: Some(view),
             split_ratio: std::sync::Arc::new(std::sync::Mutex::new(0.5)),
-            tree_scroll: ScrollHandle::new(),
             drag_start: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tree_state,
+            _tree_state_sub: tree_state_sub,
             tree_expanded: HashSet::new(),
+            tree_dirty: true,
+            tree_items_built: false,
+            tree_built_query: String::new(),
+            tree_values: Rc::new(HashMap::new()),
             tree_search: String::new(),
             search_query: String::new(),
             search_focused: false,
@@ -329,6 +371,7 @@ impl PluginWindowView {
             icon,
         };
 
+        view.refresh_tree_state(cx);
         view.start_timers(cx);
         view
     }
@@ -383,6 +426,7 @@ impl PluginWindowView {
                             }
                             view.awaiting_action = false;
                             view.view = Some(next);
+                            view.tree_dirty = true;
                             dirty = true;
                         }
                         // The copy note retires after two seconds.
@@ -391,6 +435,11 @@ impl PluginWindowView {
                         {
                             view.copied_node = None;
                             view.copied_at = None;
+                            dirty = true;
+                        }
+                        // The tree's document, expansion set, or search query
+                        // may have changed; rebuild its kit items off-render.
+                        if view.refresh_tree_state(cx) {
                             dirty = true;
                         }
                         if dirty {
@@ -550,6 +599,10 @@ impl PluginWindowView {
                     }
                 }
             }
+            // The tree filter follows the search box; the kit Tree's items
+            // are rebuilt off-render.
+            self.refresh_tree_state(cx);
+            cx.notify();
             return;
         }
 
@@ -623,34 +676,32 @@ impl PluginWindowView {
                     None => filter.label.clone(),
                 };
                 let selected = filter.selected;
-                bar = bar.child(
-                    div()
-                        .id(format!("filter-{}", filter.id))
-                        .cursor_pointer()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .text_size(px(11.0))
-                        .bg(color(if selected {
-                            theme.accent
-                        } else {
-                            theme.item_selected_bg
-                        }))
-                        .text_color(color(if selected {
-                            theme.panel
-                        } else {
-                            theme.item_text
-                        }))
-                        .hover(move |style| style.bg(color(theme.accent)))
-                        .child(label)
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut Self, _event, window, cx| {
+                let weak = cx.weak_entity();
+                let mut chip = Button::new(format!("filter-{}", filter.id))
+                    .xsmall()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .text_size(px(11.0))
+                    .label(label)
+                    .on_click(move |_event, window, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| {
                                 view.send_action(Some(id.clone()), None, cx);
                                 view.refocus_search_input(window, cx);
-                            }),
-                        ),
-                );
+                            });
+                        }
+                    });
+                chip = if selected {
+                    chip.primary()
+                        .bg(color(theme.accent))
+                        .text_color(color(theme.panel))
+                        .border_color(color(theme.accent))
+                } else {
+                    chip.ghost()
+                        .bg(color(theme.item_selected_bg))
+                        .text_color(color(theme.item_text))
+                };
+                bar = bar.child(chip);
             }
             for action in actions {
                 if action.id == "pin" || action.id == "unpin" || action.id == "notice" {
@@ -659,25 +710,25 @@ impl PluginWindowView {
                     continue;
                 }
                 let id = action.id.clone();
+                let weak = cx.weak_entity();
                 bar = bar.child(
-                    div()
-                        .id(format!("toolbar-{}", action.id))
-                        .cursor_pointer()
+                    Button::new(format!("toolbar-{}", action.id))
+                        .ghost()
+                        .xsmall()
+                        .h(px(22.0))
                         .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
                         .text_size(px(11.0))
                         .bg(color(theme.item_selected_bg))
                         .text_color(color(theme.item_text))
-                        .hover(move |style| style.bg(color(theme.accent)))
-                        .child(action.title.clone())
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut Self, _event, window, cx| {
-                                view.send_action(Some(id.clone()), None, cx);
-                                view.refocus_search_input(window, cx);
-                            }),
-                        ),
+                        .label(action.title.clone())
+                        .on_click(move |_event, window, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.send_action(Some(id.clone()), None, cx);
+                                    view.refocus_search_input(window, cx);
+                                });
+                            }
+                        }),
                 );
             }
             body = body
@@ -907,7 +958,9 @@ impl PluginWindowView {
             return false;
         };
         let editor_off = -state.read(cx).scroll_y_f64();
-        let tree_off = -f64::from(self.tree_scroll.offset().y / px(1.0));
+        let tree_handle = self.tree_state.read(cx).scroll_handle().clone();
+        let tree_off = -f64::from(tree_handle.0.borrow().base_handle.offset().y / px(1.0));
+        let tree_max = f64::from(tree_handle.0.borrow().base_handle.max_offset().y / px(1.0));
         let editor_moved = (editor_off - self.sync_editor_scroll).abs() > 0.5;
         let tree_moved = (tree_off - f64::from(self.sync_tree_scroll)).abs() > 0.5;
         self.sync_editor_scroll = editor_off;
@@ -915,11 +968,13 @@ impl PluginWindowView {
 
         let editor_viewport = f64::from(state.read(cx).input_bounds().size.height / px(1.0));
         let editor_max = (state.read(cx).content_height_f64() - editor_viewport).max(1.0);
-        let tree_max = f64::from(self.tree_scroll.max_offset().y / px(1.0));
         if editor_moved && !tree_moved && editor_max > 1.0 && tree_max > 1.0 {
             // The editor scrolled: the tree follows at the same progress.
             let target = (editor_off / editor_max * tree_max).clamp(0.0, tree_max);
-            self.tree_scroll
+            tree_handle
+                .0
+                .borrow()
+                .base_handle
                 .set_offset(point(px(0.0), px(-target as f32)));
             return true;
         }
@@ -991,8 +1046,12 @@ impl PluginWindowView {
                 .h_full(),
         )
     }
-    /// The right pane: a search box over a tree, with expand-all / collapse-all.
-    fn tree_pane(&self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
+    /// Rebuild the kit Tree's items when the document, expansion set, or
+    /// search filter changed. Returns true when the items were rebuilt.
+    ///
+    /// Runs outside render on purpose: `TreeState::set_items` notifies the
+    /// tree entity, which must not happen while the window is drawing.
+    fn refresh_tree_state(&mut self, cx: &mut Context<Self>) -> bool {
         // The ⌘F query filters the tree too; the tree's own box stays for
         // filtering after the search is closed.
         let query = if self.search_query.is_empty() {
@@ -1000,6 +1059,33 @@ impl PluginWindowView {
         } else {
             self.search_query.to_lowercase()
         };
+        if !matches!(self.view, Some(View::Tree { .. })) {
+            return false;
+        }
+        if self.tree_items_built && !self.tree_dirty && self.tree_built_query == query {
+            return false;
+        }
+        let Some(View::Tree { root }) = self.view.clone() else {
+            return false;
+        };
+        // A freshly parsed tree starts open: a formatter the user has to
+        // click "展开全部" to see anything hides its answer.
+        if !self.tree_auto_expanded && self.tree_expanded.is_empty() {
+            collect_paths(&root, String::new(), &mut self.tree_expanded);
+            self.tree_auto_expanded = true;
+        }
+        let (items, values) = build_tree_items(&root, &self.tree_expanded, &query);
+        self.tree_state
+            .update(cx, |state, cx| state.set_items(items, cx));
+        self.tree_values = Rc::new(values);
+        self.tree_items_built = true;
+        self.tree_dirty = false;
+        self.tree_built_query = query;
+        true
+    }
+
+    /// The right pane: a search box over a tree, with expand-all / collapse-all.
+    fn tree_pane(&mut self, theme: Theme, cx: &mut Context<PluginWindowView>) -> gpui::Div {
         let count = self
             .view
             .as_ref()
@@ -1038,17 +1124,25 @@ impl PluginWindowView {
                             .child(SharedString::from(format!("{count} 节点"))),
                     )
                     .child(tool_button(
+                        "tree-expand-all",
                         "展开全部",
                         theme,
                         cx,
-                        Box::new(|v: &mut PluginWindowView, _window, _cx| v.expand_all()),
+                        Box::new(|v: &mut PluginWindowView, _window, cx| {
+                            v.expand_all();
+                            v.refresh_tree_state(cx);
+                        }),
                         has_tree,
                     ))
                     .child(tool_button(
+                        "tree-collapse-all",
                         "折叠全部",
                         theme,
                         cx,
-                        Box::new(|v: &mut PluginWindowView, _window, _cx| v.collapse_all()),
+                        Box::new(|v: &mut PluginWindowView, _window, cx| {
+                            v.collapse_all();
+                            v.refresh_tree_state(cx);
+                        }),
                         has_tree,
                     ))
                     .when_some(self.copied_node.as_ref(), |el, just_copied| {
@@ -1089,29 +1183,144 @@ impl PluginWindowView {
                 ),
             );
         }
-        if let Some(flint_protocol::View::Tree { root }) = &self.view {
-            // A scroll container, not a clip: the tree renders at its natural
-            // height and the wheel moves the viewport, so long documents stay
-            // reachable. tree_node_row stays recursive - node rows are of one
-            // height, but nesting state changes make virtualization churn.
+        if let Some(flint_protocol::View::Tree { .. }) = &self.view {
+            let font_size = self.tree_font_size;
+            let values = self.tree_values.clone();
+            let weak = cx.weak_entity();
+            let row_height = font_size as f32 + 9.5;
             pane = pane.child(
                 div()
-                    .id("tree-scroll")
                     .flex_1()
                     .min_h(px(0.0))
-                    .overflow_scroll()
-                    .track_scroll(&self.tree_scroll)
-                    .child(tree_node_row(
-                        root,
-                        String::new(),
-                        0,
-                        &self.tree_expanded,
-                        &query,
-                        TreeStyle {
-                            theme,
-                            font_size: self.tree_font_size,
+                    .overflow_hidden()
+                    .child(Tree::new(
+                        &self.tree_state,
+                        move |_ix, entry, _selected, _window, _cx| {
+                            let item = entry.item();
+                            let path = item.id.to_string();
+                            let key = item.label.to_string();
+                            let value = values.get(path.as_str()).cloned().unwrap_or_default();
+                            let depth = entry.depth();
+
+                            // Indent guides: one thin vertical line per level
+                            // above this one, at each 14px step before the
+                            // node's own arrow.
+                            let mut guides = div().flex().items_center();
+                            for _ in 0..depth {
+                                guides = guides.child(
+                                    div()
+                                        .w(px(1.0))
+                                        .h(px(16.0))
+                                        .mr(px(13.0))
+                                        .bg(color(theme.separator)),
+                                );
+                            }
+
+                            let arrow = if entry.is_folder() {
+                                div()
+                                    .flex_none()
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(3.0))
+                                    .text_size(px(10.0))
+                                    .text_color(color(theme.hint_text))
+                                    .child(SharedString::from(if entry.is_expanded() {
+                                        "\u{25BE}"
+                                    } else {
+                                        "\u{25B8}"
+                                    }))
+                            } else {
+                                div().flex_none().w(px(14.0))
+                            };
+
+                            // key + colon, then the value in its own color: a
+                            // string is green, a number amber, anything else
+                            // plain. Clicking either copies just that token;
+                            // the handler stops propagation so the kit Tree's
+                            // row click does not also select/toggle the node.
+                            let weak_key = weak.clone();
+                            let key_text = key.clone();
+                            let key_el = div()
+                                .flex_none()
+                                .text_size(px(font_size as f32))
+                                .text_color(color(theme.json_key))
+                                .child(key.clone())
+                                .on_mouse_down(gpui::MouseButton::Left, move |_e, _w, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(view) = weak_key.upgrade() {
+                                        let _ = flint_platform::copy_to_clipboard(&key_text);
+                                        view.update(cx, |view, cx| {
+                                            view.copied_node = Some(key_text.clone());
+                                            view.copied_at = Some(Instant::now());
+                                            cx.notify();
+                                        });
+                                    }
+                                });
+
+                            let mut content = div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(guides)
+                                .child(arrow)
+                                .child(key_el)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(font_size as f32))
+                                        .text_color(color(theme.json_punct))
+                                        .child(SharedString::from(":")),
+                                );
+
+                            if !value.is_empty() {
+                                let value_color = if value.starts_with('"') {
+                                    theme.json_string
+                                } else if value.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                    theme.json_number
+                                } else {
+                                    theme.item_text
+                                };
+                                let weak_value = weak.clone();
+                                let value_text = value.clone();
+                                content = content.child(
+                                    div()
+                                        .text_size(px(font_size as f32 - 1.0))
+                                        .text_color(color(value_color))
+                                        .child(SharedString::from(value.clone()))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            move |_e, _w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(view) = weak_value.upgrade() {
+                                                    let _ = flint_platform::copy_to_clipboard(
+                                                        &value_text,
+                                                    );
+                                                    view.update(cx, |view, cx| {
+                                                        view.copied_node = Some(value_text.clone());
+                                                        view.copied_at = Some(Instant::now());
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            },
+                                        ),
+                                );
+                            }
+
+                            ListItem::new(format!("tree-{path}"))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .h(px(row_height))
+                                .px(px(6.0))
+                                .py(px(0.0))
+                                .child(content)
                         },
-                        cx,
                     )),
             );
         }
@@ -1122,12 +1331,14 @@ impl PluginWindowView {
     fn expand_all(&mut self) {
         if let Some(View::Tree { root }) = &self.view {
             collect_paths(root, String::new(), &mut self.tree_expanded);
+            self.tree_dirty = true;
         }
     }
 
     /// Close every node.
     fn collapse_all(&mut self) {
         self.tree_expanded.clear();
+        self.tree_dirty = true;
     }
 }
 
@@ -1378,13 +1589,15 @@ impl Render for PluginWindowView {
             let tx = self.tx.clone();
             let window_id = self.window;
             Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .cursor_pointer()
+                Button::new(format!("plugin-window-pin-{}", self.window))
+                    .ghost()
+                    .with_size(px(20.0))
+                    .icon(if has_unpin {
+                        gpui_kit_assets::IconName::Pin
+                    } else {
+                        gpui_kit_assets::IconName::PinOff
+                    })
+                    .accessibility_label(if has_unpin { "取消置顶" } else { "置顶" })
                     // Only colors change on state, never the box: a pin toggles
                     // without shifting its neighbors. The background tint makes
                     // the active state readable; the icon switches between
@@ -1392,34 +1605,23 @@ impl Render for PluginWindowView {
                     .when(has_unpin, |el| {
                         el.rounded(px(5.0)).bg(color(theme.accent_soft))
                     })
-                    .child(
-                        gpui_component::Icon::new(if has_unpin {
-                            gpui_kit_assets::IconName::Pin
-                        } else {
-                            gpui_kit_assets::IconName::PinOff
-                        })
-                        .with_size(px(14.0))
-                        .text_color(color(if has_unpin {
-                            theme.accent
-                        } else {
-                            theme.hint_text
-                        })),
-                    )
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |_view: &mut Self, _event, _window, cx| {
-                            // The title bar below is a window-drag surface;
-                            // a pin click must not also start a window move.
-                            cx.stop_propagation();
-                            let _ = tx.send(WindowEvent {
-                                window: window_id,
-                                kind: WindowEventKind::Action,
-                                text: String::new(),
-                                item: None,
-                                action: Some(action_id.to_string()),
-                            });
-                        }),
-                    ),
+                    .text_color(color(if has_unpin {
+                        theme.accent
+                    } else {
+                        theme.hint_text
+                    }))
+                    .on_click(move |_event, _window, app| {
+                        // The title bar below is a window-drag surface; a pin
+                        // click must not also start a window move.
+                        app.stop_propagation();
+                        let _ = tx.send(WindowEvent {
+                            window: window_id,
+                            kind: WindowEventKind::Action,
+                            text: String::new(),
+                            item: None,
+                            action: Some(action_id.to_string()),
+                        });
+                    }),
             )
         } else {
             None
@@ -1645,23 +1847,7 @@ impl Render for PluginWindowView {
             // empty until JSON is valid, but the editor is usable from the
             // first keystroke, and hiding it until then is the worst place to
             // lose what was typed.
-            .child({
-                // A freshly parsed tree starts open: a formatter the user has to
-                // click "展开全部" to see anything hides its answer.
-                if self
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| matches!(v, View::Tree { .. }))
-                    && !self.tree_auto_expanded
-                    && self.tree_expanded.is_empty()
-                {
-                    if let Some(View::Tree { root }) = &self.view {
-                        collect_paths(root, String::new(), &mut self.tree_expanded);
-                    }
-                    self.tree_auto_expanded = true;
-                }
-                self.editor_pane(theme, window, cx)
-            })
+            .child(self.editor_pane(theme, window, cx))
             .into_any_element()
     }
 }
@@ -1695,13 +1881,14 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
         .h(px(38.0))
         .px(px(14.0))
         .child(
-            div()
+            Tag::new()
+                .rounded(px(10.0))
                 .px(px(8.0))
                 .py(px(2.0))
-                .rounded(px(10.0))
                 .text_size(px(11.0))
-                .text_color(color(badge_color))
                 .bg(color(theme.item_selected_bg))
+                .text_color(color(badge_color))
+                .border_color(color(theme.item_selected_bg))
                 .child(SharedString::from(badge)),
         )
         .child(
@@ -1710,6 +1897,7 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                 .items_center()
                 .gap(px(6.0))
                 .child(tool_button(
+                    "toolbar-format",
                     "格式化",
                     theme,
                     cx,
@@ -1717,6 +1905,7 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                     !empty,
                 ))
                 .child(tool_button(
+                    "toolbar-minify",
                     "压缩",
                     theme,
                     cx,
@@ -1724,6 +1913,7 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                     !empty,
                 ))
                 .child(tool_button(
+                    "toolbar-copy",
                     "复制",
                     theme,
                     cx,
@@ -1738,23 +1928,24 @@ fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowV
                     !empty,
                 ))
                 .child(div().w(px(1.0)).h(px(18.0)).bg(color(theme.separator)))
-                .child(
-                    div()
+                .child({
+                    let weak = cx.weak_entity();
+                    Button::new("toolbar-run")
+                        .primary()
+                        .xsmall()
+                        .h(px(26.0))
                         .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
                         .text_size(px(12.0))
-                        .text_color(color(theme.panel))
-                        .bg(color(theme.accent))
-                        .child(SharedString::from("执行 ⌘↩"))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|view: &mut PluginWindowView, _e, window, cx| {
-                                view.format(window, cx);
-                                cx.notify();
-                            }),
-                        ),
-                ),
+                        .label("执行 ⌘↩")
+                        .on_click(move |_event, window, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.format(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                }),
         )
 }
 
@@ -1805,241 +1996,97 @@ type ToolAction = Box<dyn Fn(&mut PluginWindowView, &mut Window, &mut Context<Pl
 
 /// One small toolbar button.
 fn tool_button(
+    id: &str,
     label: &str,
     theme: Theme,
     cx: &mut Context<PluginWindowView>,
     action: ToolAction,
     enabled: bool,
-) -> gpui::Div {
-    let fg = if enabled {
-        theme.item_text
-    } else {
-        theme.hint_text
-    };
-    div()
-        .flex()
-        .items_center()
+) -> Button {
+    let weak = cx.weak_entity();
+    Button::new(id.to_string())
+        .ghost()
+        .xsmall()
+        .h(px(24.0))
         .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
         .text_size(px(12.0))
-        .text_color(color(fg))
         .bg(color(theme.item_selected_bg))
-        .hover(move |style| {
-            if enabled {
-                style.bg(color(theme.accent_soft))
-            } else {
-                style
+        .when(enabled, |button| button.text_color(color(theme.item_text)))
+        .disabled(!enabled)
+        .label(label.to_string())
+        .on_click(move |_event, window, cx| {
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |view, cx| {
+                    action(view, window, cx);
+                    cx.notify();
+                });
             }
         })
-        .child(SharedString::from(label.to_string()))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(move |view: &mut PluginWindowView, _e, window, cx| {
-                action(view, window, cx);
-                cx.notify();
-            }),
-        )
 }
 
-/// Tree row styling: theme and font size, bundled so the recursive row
-/// renderer keeps a manageable parameter list.
-#[derive(Clone, Copy)]
-struct TreeStyle {
-    theme: Theme,
-    font_size: u32,
-}
-
-/// One node of the tree, rendered with its children when expanded.
+/// Build the visible tree items for the kit Tree, plus each item's value
+/// text keyed by its dotted path.
 ///
-/// The path is the dotted key of this node from the root ("a.b.c"), which is
-/// what expand/collapse and the search filter key on: a node is only
-/// reachable when its ancestors are open, and a search that matches a deep
-/// node has to open the path to it.
-fn tree_node_row(
-    node: &TreeNode,
-    path: String,
-    depth: usize,
+/// The root supplied by the plugin has an empty key: its children become the
+/// top-level rows, so no blank row is shown above everything. A node is kept
+/// when the search query matches its key or value, or one of its descendants
+/// (ancestors of a match stay in so the path to it is visible); while
+/// searching every shown node starts expanded so the match is not hidden
+/// under a collapsed parent.
+fn build_tree_items(
+    root: &TreeNode,
     expanded: &HashSet<String>,
     query: &str,
-    style: TreeStyle,
-    cx: &mut Context<PluginWindowView>,
-) -> gpui::Div {
-    let theme = style.theme;
-    let font_size = style.font_size;
-    let self_path = if path.is_empty() {
+) -> (Vec<TreeItem>, HashMap<String, String>) {
+    let mut values = HashMap::new();
+    let items = if root.key.is_empty() && !root.children.is_empty() {
+        root.children
+            .iter()
+            .filter_map(|child| tree_item_from_node(child, "", expanded, query, &mut values))
+            .collect()
+    } else {
+        tree_item_from_node(root, "", expanded, query, &mut values)
+            .into_iter()
+            .collect()
+    };
+    (items, values)
+}
+
+fn tree_item_from_node(
+    node: &TreeNode,
+    parent_path: &str,
+    expanded: &HashSet<String>,
+    query: &str,
+    values: &mut HashMap<String, String>,
+) -> Option<TreeItem> {
+    let self_path = if parent_path.is_empty() {
         node.key.clone()
     } else {
-        format!("{path}.{}", node.key)
+        format!("{parent_path}.{}", node.key)
     };
-    let descendant_matches = query.is_empty()
+    let visible = query.is_empty()
+        || node.key.to_ascii_lowercase().contains(query)
+        || node.value.to_ascii_lowercase().contains(query)
         || node
             .children
             .iter()
             .any(|child| subtree_matches(child, query));
-    let visible = query.is_empty()
-        || node.key.to_ascii_lowercase().contains(query)
-        || node.value.to_ascii_lowercase().contains(query)
-        || descendant_matches;
     if !visible {
-        return div().child(SharedString::from(""));
+        return None;
     }
-
-    // While searching, a matching path is open so the match is visible rather
-    // than hidden behind a collapsed parent.
-    let is_open = expanded.contains(&self_path) || !query.is_empty();
-    let has_children = !node.children.is_empty();
-
-    // The root comes from the plugin with an empty key; rendering its own row
-    // would show a blank line above everything. Its children start at the top.
-    if node.key.is_empty() && has_children {
-        let mut column = div().flex_col();
-        for child in &node.children {
-            column = column.child(tree_node_row(
-                child,
-                String::new(),
-                depth,
-                expanded,
-                query,
-                style,
-                cx,
-            ));
-        }
-        return column;
-    }
-
-    // Indent guides: one thin vertical line per level above this one, so a
-    // parent-child edge is visible without reading the numbers. The guides sit
-    // at each 14px step before the node's own arrow.
-    let mut guides = div().flex().items_center();
-    for _ in 0..depth {
-        guides = guides.child(
-            div()
-                .w(px(1.0))
-                .h(px(16.0))
-                .mr(px(13.0))
-                .bg(color(theme.separator)),
-        );
-    }
-    let mut row = div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .h(px(font_size as f32 + 9.5))
-        .pl(px(6.0))
-        .hover(|style| style.bg(color(theme.item_selected_bg)));
-    row = row.child(guides);
-    if has_children {
-        let click_path = self_path.clone();
-        row = row.child(
-            div()
-                .w(px(14.0))
-                .h(px(14.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.0))
-                .text_size(px(10.0))
-                .text_color(color(theme.hint_text))
-                .child(SharedString::from(if is_open {
-                    "\u{25BE}"
-                } else {
-                    "\u{25B8}"
-                }))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |view: &mut PluginWindowView, _e, _w, c| {
-                        if view.tree_expanded.contains(&click_path) {
-                            view.tree_expanded.remove(&click_path);
-                        } else {
-                            view.tree_expanded.insert(click_path.clone());
-                        }
-                        c.notify();
-                    }),
-                ),
-        );
-    } else {
-        row = row.child(div().w(px(14.0)));
-    }
-    // key + colon, then the value in its own color: a string is green, a
-    // number amber, anything else plain - so a row reads as a type, not just
-    // text. The key and the value each carry their own click-to-copy: a
-    // clipboard wants the exact token, not the whole pair fused together.
-    row = row.child(
-        div()
-            .text_size(px(font_size as f32))
-            .text_color(color(theme.json_key))
-            .child(SharedString::from(node.key.clone()))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener({
-                    let key = node.key.clone();
-                    move |view: &mut PluginWindowView, _e, _w, c| {
-                        let _ = flint_platform::copy_to_clipboard(&key);
-                        view.copied_node = Some(key.clone());
-                        view.copied_at = Some(Instant::now());
-                        c.notify();
-                    }
-                }),
-            ),
-    );
-    row = row.child(
-        div()
-            .text_size(px(font_size as f32))
-            .text_color(color(theme.json_punct))
-            .child(SharedString::from(":")),
-    );
-    if !node.value.is_empty() {
-        let value_color = if node.value.starts_with('"') {
-            theme.json_string
-        } else if node
-            .value
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit())
-        {
-            theme.json_number
-        } else {
-            theme.item_text
-        };
-        row = row.child(
-            div()
-                .text_size(px(font_size as f32 - 1.0))
-                .text_color(color(value_color))
-                .child(SharedString::from(node.value.clone()))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener({
-                        let value = node.value.clone();
-                        move |view: &mut PluginWindowView, _e, _w, c| {
-                            let _ = flint_platform::copy_to_clipboard(&value);
-                            view.copied_node = Some(value.clone());
-                            view.copied_at = Some(Instant::now());
-                            c.notify();
-                        }
-                    }),
-                ),
-        );
-    }
-
-    // The node is a column: its row on top, its children stacked below. Without
-    // this wrapper the children were appended to the same horizontal flex as the
-    // row, and every node landed on one line.
-    let mut column = div().flex_col().child(row);
-    if has_children && is_open {
-        for child in &node.children {
-            column = column.child(tree_node_row(
-                child,
-                self_path.clone(),
-                depth + 1,
-                expanded,
-                query,
-                style,
-                cx,
-            ));
-        }
-    }
-    column
+    let open = expanded.contains(&self_path) || !query.is_empty();
+    let children: Vec<TreeItem> = node
+        .children
+        .iter()
+        .filter_map(|child| tree_item_from_node(child, &self_path, expanded, query, values))
+        .collect();
+    values.insert(self_path.clone(), node.value.clone());
+    Some(
+        TreeItem::new(self_path, node.key.clone())
+            .expanded(open)
+            .folder(!node.children.is_empty())
+            .children(children),
+    )
 }
 
 /// Does this subtree contain a node matching the query? Used to keep an
@@ -2181,6 +2228,81 @@ mod search_tests {
         let hay: Vec<char> = "abcABC".chars().collect();
         assert_eq!(find_subsequence(&hay, &['b']), Some(1));
         assert_eq!(find_subsequence(&hay, &['x']), None);
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    fn node(key: &str, value: &str, children: Vec<TreeNode>) -> TreeNode {
+        TreeNode {
+            key: key.to_string(),
+            value: value.to_string(),
+            children,
+        }
+    }
+
+    #[test]
+    fn tree_items_skip_the_empty_root_and_keep_values_by_path() {
+        let root = node(
+            "",
+            "",
+            vec![
+                node("a", "", vec![node("b", "1", vec![])]),
+                node("c", "\"x\"", vec![]),
+            ],
+        );
+        let (items, values) = build_tree_items(&root, &HashSet::new(), "");
+        assert_eq!(items.len(), 2);
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c"]);
+        assert!(items[0].is_folder());
+        assert!(!items[0].is_expanded());
+        assert_eq!(items[0].children.len(), 1);
+        assert_eq!(items[0].children[0].id.as_str(), "a.b");
+        assert_eq!(values.get("a.b").map(String::as_str), Some("1"));
+        assert_eq!(values.get("c").map(String::as_str), Some("\"x\""));
+        assert_eq!(values.get("a").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn searching_keeps_ancestors_and_opens_them() {
+        let root = node(
+            "",
+            "",
+            vec![
+                node("alpha", "", vec![node("keep", "needle", vec![])]),
+                node("beta", "other", vec![]),
+            ],
+        );
+        let (items, values) = build_tree_items(&root, &HashSet::new(), "needle");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id.as_str(), "alpha");
+        assert!(
+            items[0].is_expanded(),
+            "a match must be visible under search"
+        );
+        assert_eq!(items[0].children.len(), 1);
+        assert_eq!(items[0].children[0].id.as_str(), "alpha.keep");
+        assert!(values.contains_key("alpha.keep"));
+        assert!(!values.contains_key("beta"));
+    }
+
+    #[test]
+    fn expanded_paths_reopen_nodes() {
+        let root = node(
+            "",
+            "",
+            vec![
+                node("a", "", vec![node("b", "1", vec![])]),
+                node("c", "2", vec![]),
+            ],
+        );
+        let mut expanded = HashSet::new();
+        expanded.insert("a".to_string());
+        let (items, _) = build_tree_items(&root, &expanded, "");
+        assert!(items[0].is_expanded());
     }
 }
 

@@ -24,7 +24,9 @@ use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{AlertDialog, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::kbd::Kbd;
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
+use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{IconName, Sizable};
 
 // The launcher's plugin manager keeps its row-removal key even though the
@@ -272,12 +274,26 @@ pub struct LauncherView {
     /// from the component. Row rendering calls the existing functions
     /// through the view so their callbacks bind to the launcher.
     plugins_list: Option<Entity<ListState<PluginManagerDelegate>>>,
+    /// The home result list as a gpui-kit List (wave 7): virtual scrolling,
+    /// hover and selection chrome come from the component; the delegate
+    /// snapshots the rows and sections on every render.
+    launcher_list: Option<Entity<ListState<LauncherListDelegate>>>,
+    /// Set when the results were replaced (new query or idle list), so the
+    /// next render scrolls the kit List back to the top.
+    launcher_scroll_to_top: bool,
     /// The launcher search box, rendered with the kit Input (wave 6): the kit
     /// engine owns caret, selection, undo and IME. Created lazily on the first
     /// render of an editable search surface (`InputState::new` needs a window).
     search_input: Option<Entity<InputState>>,
     /// Keeps the `InputEvent::Change` subscription alive.
     _search_input_sub: Option<gpui::Subscription>,
+    /// The attached plugin page's own input (wave 7), rendered with the kit
+    /// Input: the page buffer stays the source of truth and the kit owns
+    /// caret, selection, undo and IME. Created lazily on the page's first
+    /// render. Shared across plugin pages and synced on page switches.
+    page_input: Option<Entity<InputState>>,
+    /// Keeps the page input's `InputEvent::Change` subscription alive.
+    _page_input_sub: Option<gpui::Subscription>,
     /// Placeholder last pushed to the kit Input, so a page switch only calls
     /// `set_placeholder` when the text actually changes.
     search_placeholder: Option<&'static str>,
@@ -344,7 +360,9 @@ struct InstallPrompt {
 enum FocusSurface {
     /// Home / plugin manager: the kit search Input.
     Search,
-    /// Settings, switcher, attached plugin pages: the launcher root.
+    /// Attached plugin page: its own kit Input.
+    Page,
+    /// Settings, switcher: the launcher root.
     Root,
 }
 
@@ -594,8 +612,12 @@ impl LauncherView {
             hotkey_panel: None,
             settings_list: None,
             plugins_list: None,
+            launcher_list: None,
+            launcher_scroll_to_top: false,
             search_input: None,
             _search_input_sub: None,
+            page_input: None,
+            _page_input_sub: None,
             search_placeholder: None,
             focus_surface: None,
             pending_page_event: None,
@@ -625,6 +647,7 @@ impl LauncherView {
         self.scope = self.engine.scope_for(&self.state.input);
         self.source_count = self.engine.source_count(&result.items);
         self.state.apply(result);
+        self.launcher_scroll_to_top = true;
         self.refresh_icons();
         cx.notify();
     }
@@ -661,6 +684,11 @@ impl LauncherView {
     fn active_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.search_box_editable()
             && let Some(input) = self.search_input.as_ref()
+        {
+            return input.read(cx).focus_handle(cx);
+        }
+        if self.state.page_owns_input()
+            && let Some(input) = self.page_input.as_ref()
         {
             return input.read(cx).focus_handle(cx);
         }
@@ -733,6 +761,62 @@ impl LauncherView {
         }
     }
 
+    /// Create and keep the attached plugin page's kit Input in step with the
+    /// active page's buffer. Like the search box, `set_value` runs only when
+    /// the two differ and never during an IME composition. A changed value
+    /// mirrors back into the page buffer and queues the debounced plugin event.
+    fn sync_page_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.page_owns_input() {
+            return;
+        }
+        if self.page_input.is_none() {
+            let initial = self.state.pages.active().state.input.clone();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("输入内容…")
+                    .default_value(initial)
+            });
+            let sub = cx.subscribe(&input, |view: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.page_input_changed(&input, cx);
+                }
+            });
+            self.page_input = Some(input);
+            self._page_input_sub = Some(sub);
+            return;
+        }
+        let input = self.page_input.as_ref().expect("checked above").clone();
+        if !input.read(cx).is_composing() {
+            let value = self.state.pages.active().state.input.clone();
+            if input.read(cx).value().as_ref() != value {
+                input.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+    }
+
+    /// Mirror the page input's kit value back into the active page buffer and
+    /// schedule the debounced event the plugin answers with a fresh view.
+    fn page_input_changed(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
+        if !self.state.page_owns_input() {
+            return;
+        }
+        let text = input.read(cx).value().to_string();
+        if self.state.pages.active().state.input == text {
+            return;
+        }
+        self.state.set_page_input(text);
+        self.queue_page_event();
+        cx.notify();
+    }
+
+    /// Put focus back in the attached plugin page's input after a click on
+    /// list chrome or empty space.
+    fn refocus_page_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.page_input.clone() {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
     /// Keep keyboard focus on the live surface: the search box on home and
     /// the plugin manager, the launcher root everywhere else. Only a change
     /// moves focus, so a re-render never steals it back from a dialog.
@@ -742,6 +826,8 @@ impl LauncherView {
     fn take_focus_change(&mut self, cx: &App) -> Option<FocusHandle> {
         let desired = if self.search_box_editable() && self.search_input.is_some() {
             FocusSurface::Search
+        } else if self.state.page_owns_input() && self.page_input.is_some() {
+            FocusSurface::Page
         } else {
             FocusSurface::Root
         };
@@ -756,6 +842,12 @@ impl LauncherView {
                 .expect("search surface needs an input")
                 .read(cx)
                 .focus_handle(cx),
+            FocusSurface::Page => self
+                .page_input
+                .as_ref()
+                .expect("page surface needs an input")
+                .read(cx)
+                .focus_handle(cx),
             FocusSurface::Root => self.focus_handle.clone(),
         })
     }
@@ -767,7 +859,7 @@ impl LauncherView {
         merge_plugin_rows(
             &installed,
             self.registry_index.as_ref(),
-            &self.state.display_text(),
+            self.state.search_text(),
         )
     }
 
@@ -949,11 +1041,12 @@ impl LauncherView {
             .to_string()
     }
 
-    /// Resolve the icon for every visible row.
+    /// Resolve the icon for every result row.
     ///
-    /// Only the rows that can actually be drawn are resolved: with a 100-item
-    /// result set, extracting icons for rows the user will never scroll to is
-    /// pure latency.
+    /// The kit List virtualizes rows and may draw any of them after the user
+    /// scrolls, so the whole result set is resolved here. Extracting an icon
+    /// per row is cheap once cached; doing it lazily inside `render` is not
+    /// allowed because the Windows worker request can stall a frame.
     fn refresh_icons(&mut self) {
         // Reading a bundle's .icns is plain file IO of a few kilobytes, so on
         // macOS this runs inline. On Windows the shell extracts the icon of a
@@ -961,8 +1054,9 @@ impl LauncherView {
         // generic glyph. Nothing here may happen during `render` (a read there
         // can stall a frame), which is why results resolve icons here.
         let worker = self.icon_worker.as_ref();
-        let needed = (self.state.scroll + WINDOW_ROWS).min(self.state.results.len());
-        self.row_icons = self.state.results[..needed]
+        self.row_icons = self
+            .state
+            .results
             .iter()
             .map(|item| {
                 // Three sources, in order of how much they know:
@@ -1036,35 +1130,17 @@ impl LauncherView {
     /// twice is what clipped the last row: the renderer sized the list for its
     /// rows only, while the window had already reserved space for the header.
     fn list_body_height(&self) -> f32 {
-        let rows = self.state.visible().len().min(WINDOW_ROWS);
-        let rows_height = if rows == 0 {
-            IDLE_BODY_HEIGHT
-        } else {
-            rows as f32 * ROW_HEIGHT
-        };
-        if self.showing_recents() {
-            rows_height + SECTION_HEADER_HEIGHT
-        } else {
-            // Every header is drawn inside this height: a list that mixes
-            // two sources used to overflow by one header, and its last row
-            // was cut off.
-            rows_height + self.section_headers().len() as f32 * SECTION_HEADER_HEIGHT
+        let rows = self.state.results.len().min(WINDOW_ROWS);
+        if rows == 0 {
+            return IDLE_BODY_HEIGHT;
         }
-    }
-
-    /// Offsets into `visible()` that a section header is drawn above.
-    ///
-    /// Headers appear only when the results genuinely mix sources, before
-    /// the first row of each group. A group that began above the window
-    /// (scrolled past) is a continuation and gets none; which row is
-    /// selected makes no difference - a header used to move below the
-    /// group's first row whenever that row was the selection.
-    fn section_headers(&self) -> Vec<usize> {
-        if self.source_count <= 1 || self.showing_recents() {
-            Vec::new()
-        } else {
-            section_header_offsets(self.state.visible(), self.state.scroll)
-        }
+        let headers = launcher_header_count(
+            &self.state.results,
+            self.source_count,
+            self.showing_recents(),
+            rows,
+        );
+        rows as f32 * ROW_HEIGHT + headers as f32 * SECTION_HEADER_HEIGHT
     }
 
     /// Height of a plugin page's output area.
@@ -1085,7 +1161,7 @@ impl LauncherView {
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
-            PAGE_STRIP_HEIGHT + 1.0
+            PAGE_STRIP_HEIGHT
         };
         if let Some(prompt) = &self.install_prompt {
             let lines = prompt.entry.capabilities.len() as f32;
@@ -1120,7 +1196,7 @@ impl LauncherView {
             0.0
         } else {
             // The strip and its hairline.
-            PAGE_STRIP_HEIGHT + 1.0
+            PAGE_STRIP_HEIGHT
         };
         let notice = if self.state.notice.is_some() {
             NOTICE_HEIGHT
@@ -1141,7 +1217,7 @@ impl LauncherView {
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
-            PAGE_STRIP_HEIGHT + 1.0
+            PAGE_STRIP_HEIGHT
         };
         let message = if self
             .hotkey_panel
@@ -1178,7 +1254,7 @@ impl LauncherView {
             let strip = if self.state.strip_pages().is_empty() {
                 0.0
             } else {
-                PAGE_STRIP_HEIGHT + 1.0
+                PAGE_STRIP_HEIGHT
             };
             return INPUT_HEIGHT
                 + 1.0
@@ -1202,125 +1278,9 @@ impl LauncherView {
             0.0
         } else {
             // The strip and its hairline.
-            PAGE_STRIP_HEIGHT + 1.0
+            PAGE_STRIP_HEIGHT
         };
         INPUT_HEIGHT + 1.0 + strip + notice + scope + body + FOOTER_HEIGHT
-    }
-}
-
-impl gpui::EntityInputHandler for LauncherView {
-    fn text_for_range(
-        &mut self,
-        _range: std::ops::Range<usize>,
-        _adjusted: &mut Option<std::ops::Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        // The launcher has no selection model: the whole field is the text, and
-        // the caret is always at the end.
-        Some(self.state.display_text())
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<gpui::UTF16Selection> {
-        let length = self.state.display_text().encode_utf16().count();
-        Some(gpui::UTF16Selection {
-            range: length..length,
-            reversed: false,
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<std::ops::Range<usize>> {
-        if self.state.marked.is_empty() {
-            return None;
-        }
-        let committed = self.state.display_text().encode_utf16().count()
-            - self.state.marked.encode_utf16().count();
-        Some(committed..committed + self.state.marked.encode_utf16().count())
-    }
-
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.state.marked.clear();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        _range: Option<std::ops::Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // A chord capture owns the keyboard: characters must not fall through
-        // into the input behind the settings page while the user is pressing
-        // the shortcut they want to bind.
-        if self.capturing_hotkey() {
-            return;
-        }
-        // A committed string, possibly replacing a composition. Appending is
-        // right for both cases because the composition was never in the input.
-        self.state.commit_text(text);
-        if self.state.page_owns_input() {
-            // Text is on screen immediately; the plugin is asked after the
-            // debounce window.
-            self.queue_page_event();
-        } else if !self.reset_plugin_filter() {
-            // Without this the characters appear and nothing is searched: the
-            // panel shows the query next to "no matches" until the next
-            // keystroke that happens to be a bound action.
-            self.run_query(cx);
-        }
-        self.sync_window_size(window);
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _range: Option<std::ops::Range<usize>>,
-        new_text: &str,
-        _selected: Option<std::ops::Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Composition in progress: shown, not committed.
-        if self.capturing_hotkey() {
-            return;
-        }
-        self.state.marked = new_text.to_string();
-        self.sync_window_size(window);
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _range: std::ops::Range<usize>,
-        _element_bounds: Bounds<gpui::Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<gpui::Pixels>> {
-        // Where the input method puts its candidate window. Without this the
-        // system has no idea where our hand-drawn field is and drops the
-        // candidates in the window's bottom-left corner.
-        Some(Bounds::new(
-            point(px(INPUT_PADDING_X), px(0.0)),
-            size(px(PANEL_WIDTH - INPUT_PADDING_X * 2.0), px(INPUT_HEIGHT)),
-        ))
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: gpui::Point<gpui::Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        None
     }
 }
 
@@ -1349,32 +1309,10 @@ impl Render for LauncherView {
         if self.search_box_editable() {
             self.sync_search_input(window, cx);
         }
+        if self.state.page_owns_input() {
+            self.sync_page_input(window, cx);
+        }
         self.sync_window_size(window);
-
-        // Tell the platform where our text field is. Text arrives through this
-        // handler, and so does the input method: it uses `bounds_for_range` to
-        // place the candidate window, which otherwise lands in a corner.
-        // Registered in a canvas paint callback (not render): the platform
-        // needs the element's final bounds, which are only known at paint time.
-        let input_bounds = Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(PANEL_WIDTH), px(INPUT_HEIGHT)),
-        );
-        let focus_handle = self.focus_handle.clone();
-        let view = cx.entity();
-        let input_canvas = gpui::canvas(
-            |_, _, _| (),
-            move |bounds, _t, window, cx| {
-                let _ = bounds;
-                window.handle_input(
-                    &focus_handle,
-                    gpui::ElementInputHandler::new(input_bounds, view),
-                    cx,
-                );
-            },
-        )
-        .w(px(0.0))
-        .h(px(0.0));
 
         // The search row is now the topmost element of the panel - there is no
         // titlebar above it any more - so it carries the visual weight: more
@@ -1468,9 +1406,9 @@ impl Render for LauncherView {
                     .flex_shrink_0(),
                 )
                 .child({
-                    // Committed text plus any input-method composition, so the
-                    // user sees the pinyin they are still choosing from.
-                    let search = self.state.display_text();
+                    // The search box's static label: the saved home query, not
+                    // the attached plugin page's own input buffer below it.
+                    let search = self.state.search_text().to_string();
                     let empty = search.is_empty();
                     // The caret always occupies its 2px of layout and only its
                     // colour changes. Appearing and disappearing would shove the
@@ -1549,75 +1487,46 @@ impl Render for LauncherView {
         };
 
         let body = self.list_body_height();
-        let mut list = div().flex().flex_col().h(px(body));
-        let visible = self.state.visible().to_vec();
-
-        // The idle list needs to say why it is showing pages rather than
-        // results. Without a label it reads as "these are your search results".
-        if self.showing_recents() {
-            list = list.child(section_header("最近".to_string(), theme));
+        // The home result list renders through gpui-kit's List (wave 7):
+        // virtual scrolling, section headers and row hover/selection come
+        // from the component. The view still owns `selected`; the delegate is
+        // a snapshot refreshed before every render. Created lazily -
+        // `ListState::new` needs a `&mut Window`, which only the render path
+        // has.
+        if self.launcher_list.is_none() {
+            let state = LauncherListDelegate::new(cx.weak_entity(), window, cx);
+            self.launcher_list = Some(state);
         }
-        let scroll = self.state.scroll;
-
-        if visible.is_empty() {
-            list = list.items_center().justify_center().child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(theme.hint_text))
-                    .child(
-                        if self.state.input.is_empty() {
-                            "输入以开始搜索".to_string()
-                        } else {
-                            "没有匹配项".to_string()
-                        }
-                        .to_string(),
-                    ),
-            );
-        } else {
-            // Section headers only when the list genuinely mixes sources.
-            // A single-source list is the common case and a header there would
-            // be a line of chrome that says nothing. The offsets come from
-            // the same rule the height is computed with (`section_headers`),
-            // so a header can never push a row out of the panel.
-            let headers = self.section_headers();
-
-            for (offset, item) in visible.iter().enumerate() {
-                let absolute = scroll + offset;
-                let selected = absolute == self.state.selected;
-                let icon = self.row_icons.get(absolute).cloned().flatten();
-
-                if let Some(source) = item.source.as_deref()
-                    && headers.contains(&offset)
-                {
-                    list = list.child(section_header(self.source_label(source), theme));
-                }
-
-                // Clicking a result does what Enter does. A launcher that
-                // ignores the mouse makes the user reach for the keyboard for
-                // no reason - the pointer is already on the row.
-                let index = absolute;
-                list = list.child(
-                    row(
-                        item.title.clone(),
-                        item.subtitle.clone(),
-                        icon,
-                        selected,
-                        theme,
-                    )
-                    .id(("row", absolute))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                            view.state.selected = index;
-                            view.activate_selected(flint_protocol::ActionKind::Open, cx);
-                            view.sync_window_size(window);
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
+        let list_state = self
+            .launcher_list
+            .as_ref()
+            .expect("launcher list just created")
+            .clone();
+        let scroll_to_top = std::mem::take(&mut self.launcher_scroll_to_top);
+        list_state.update(cx, |list, cx| {
+            let selected = list.delegate_mut().refresh(self);
+            list.set_selected_index(selected, window, cx);
+        });
+        if scroll_to_top {
+            // Reset the scroll off-render: `scroll_to_item` notifies the list
+            // state, which must not happen while the launcher is drawing.
+            let scroll_state = list_state.clone();
+            window.defer(cx, move |window, cx| {
+                scroll_state.update(cx, |list, cx| {
+                    list.scroll_to_item(
+                        gpui_component::IndexPath::default(),
+                        gpui::ScrollStrategy::Top,
+                        window,
+                        cx,
+                    );
+                });
+            });
         }
+        let list = div()
+            .flex()
+            .flex_col()
+            .h(px(body))
+            .child(List::new(&list_state));
 
         // The plugin manager: installed plugins, what the registry offers, and
         // what each one was allowed to do.
@@ -1725,7 +1634,6 @@ impl Render for LauncherView {
                     theme,
                     cx,
                 ))
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
                 .child(footer(theme, &self.keymap, true, false, true, false))
                 .into_any_element();
@@ -1917,7 +1825,6 @@ impl Render for LauncherView {
                         theme,
                         cx,
                     ))
-                    .child(div().h(px(1.0)).bg(color(theme.separator)))
                     .child(body)
                     .child({
                         let mut column = div().flex().flex_col();
@@ -1975,7 +1882,6 @@ impl Render for LauncherView {
                     theme,
                     cx,
                 ))
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
                 .child({
                     let mut column = div().flex().flex_col();
@@ -2001,9 +1907,12 @@ impl Render for LauncherView {
         if self.state.page_owns_input() {
             let page = self.state.pages.active();
             let input_label = page.input_label.clone();
-            let text = page.state.input.clone();
             let view = page.view.clone();
-            let caret_on = self.caret_on;
+            let page_input = self
+                .page_input
+                .as_ref()
+                .expect("page input synced above")
+                .clone();
 
             return div()
                 .id("plugin-page")
@@ -2015,10 +1924,14 @@ impl Render for LauncherView {
                         view.on_key(&event.keystroke, window, cx);
                     }),
                 )
-                // The attached plugin page's own input is still handled by the
-                // launcher (EntityInputHandler below): register it here too,
-                // now that the kit Input only covers the search box.
-                .child(input_canvas)
+                // Clicks on the page body should not take focus away from its
+                // own input; the next keystroke belongs there.
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|view: &mut Self, _event, window, cx| {
+                        view.refocus_page_input(window, cx);
+                    }),
+                )
                 .flex()
                 .flex_col()
                 .w(px(PANEL_WIDTH))
@@ -2037,8 +1950,7 @@ impl Render for LauncherView {
                     theme,
                     cx,
                 ))
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(page_input_row(&input_label, &text, caret_on, theme))
+                .child(page_input_row(&input_label, &page_input, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(view_pane(view.as_ref(), theme))
                 .child({
@@ -2086,9 +1998,7 @@ impl Render for LauncherView {
         let entries = self.strip_entries();
         let active_slot = self.state.active_strip_slot();
         if !entries.is_empty() {
-            list_column = list_column
-                .child(page_strip(&entries, active_slot, theme, cx))
-                .child(div().h(px(1.0)).bg(color(theme.separator)));
+            list_column = list_column.child(page_strip(&entries, active_slot, theme, cx));
         }
 
         if let Some(notice) = &self.state.notice {
@@ -2141,7 +2051,6 @@ impl Render for LauncherView {
             .border_color(color(theme.panel_border))
             .shadow_2xl()
             .overflow_hidden()
-            .child(input_canvas)
             .child(glass_overlay(theme))
             .child(body_row)
             .child(footer(
@@ -2272,22 +2181,59 @@ fn data_dir_tmp() -> std::path::PathBuf {
     dir
 }
 
-/// Offsets into the home list's window of rows that a section header is
-/// drawn above: before the first row of each source, except for a group that
-/// began above the window (the list is scrolled past its first row).
-fn section_header_offsets(rows: &[flint_protocol::LauncherItem], scroll: usize) -> Vec<usize> {
-    let mut headers = Vec::new();
-    let mut previous: Option<&str> = None;
-    for (offset, item) in rows.iter().enumerate() {
-        let Some(source) = item.source.as_deref() else {
-            continue;
-        };
-        if previous != Some(source) && (scroll == 0 || offset > 0) {
-            headers.push(offset);
-        }
-        previous = Some(source);
+/// Split result rows into contiguous source groups.
+///
+/// The idle recents are one labelled section, and a single-source list is
+/// one headerless section: a header there would be a line of chrome that
+/// says nothing. Only a list that genuinely mixes sources opens each
+/// contiguous source run with a header.
+fn launcher_section_groups(
+    results: &[flint_protocol::LauncherItem],
+    source_count: usize,
+    showing_recents: bool,
+) -> Vec<(Option<&str>, Vec<usize>)> {
+    if showing_recents {
+        return vec![(Some(RECENTS_SOURCE), (0..results.len()).collect())];
     }
-    headers
+    if source_count <= 1 {
+        return vec![(None, (0..results.len()).collect())];
+    }
+    let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
+    let mut current: Option<Option<&str>> = None;
+    for (index, item) in results.iter().enumerate() {
+        let source = item.source.as_deref();
+        if current != Some(source) {
+            groups.push((source, Vec::new()));
+            current = Some(source);
+        }
+        groups
+            .last_mut()
+            .expect("a group was just pushed")
+            .1
+            .push(index);
+    }
+    groups
+}
+
+/// How many section headers fall inside the top `rows` result rows.
+///
+/// The panel reserves exactly these headers: they are drawn with the first
+/// screen's rows, so those rows cannot be pushed out of the panel. Headers
+/// further down come into view through the kit List's own scrolling.
+fn launcher_header_count(
+    results: &[flint_protocol::LauncherItem],
+    source_count: usize,
+    showing_recents: bool,
+    rows: usize,
+) -> usize {
+    let rows = rows.min(results.len());
+    if rows == 0 {
+        return 0;
+    }
+    launcher_section_groups(&results[..rows], source_count, showing_recents)
+        .iter()
+        .filter(|(header, _)| header.is_some())
+        .count()
 }
 
 /// The strip of open pages under the search box.
@@ -2333,19 +2279,31 @@ fn page_strip(
     theme: Theme,
     cx: &mut Context<LauncherView>,
 ) -> impl IntoElement {
-    // The label sits in a box of its own height (18px, below) so the strip
-    // reads the same whatever font the platform falls back to, and the
-    // whole tab is 2px lower than it used to be: with 3px under the
-    // underline the label had 2px of air above it and looked squeezed up
-    // against the search box by the underline beneath it.
-    let mut strip = div()
-        .flex()
-        .items_end()
-        .gap(px(18.0))
+    // The page strip is gpui-kit's TabBar (underline variant): selection,
+    // hover, the sliding accent underline and horizontal overflow scrolling
+    // come from the component. `selected_index` takes a usize, so a slot no
+    // tab owns (home, or no active page) uses `entries.len()` and draws none.
+    let selected = active_slot
+        .filter(|slot| *slot < entries.len())
+        .unwrap_or(entries.len());
+    let weak = cx.weak_entity();
+    let mut bar = TabBar::new("page-strip")
+        .underline()
+        .xsmall()
         .h(px(PAGE_STRIP_HEIGHT))
-        .pb(px(2.0))
         .px(px(INPUT_PADDING_X))
-        .overflow_hidden();
+        .selected_index(selected)
+        .on_click(move |slot, window, cx| {
+            if let Some(view) = weak.upgrade() {
+                view.update(cx, |view, cx| {
+                    if view.activate_strip_slot(*slot, cx) {
+                        view.refresh_idle();
+                        view.sync_window_size(window);
+                    }
+                    cx.notify();
+                });
+            }
+        });
 
     for (slot, entry) in entries.iter().enumerate() {
         let active = active_slot == Some(slot);
@@ -2364,58 +2322,13 @@ fn page_strip(
         } else {
             theme.item_subtitle
         };
-        let mut tab = div()
-            .id(("strip", slot))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.0))
-            .cursor_pointer()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                    if view.activate_strip_slot(slot, cx) {
-                        view.refresh_idle();
-                        view.sync_window_size(window);
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(18.0))
-                    .when_some(crate::ui_icons::icon(glyph, color(ink)), |el, icon| {
-                        el.child(icon.with_size(px(12.0)))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(color(if active {
-                                theme.item_text
-                            } else {
-                                // A detached window is not "here" even when it
-                                // is the one you are looking at, so it never
-                                // takes the active underline - it is listed and
-                                // clickable instead.
-                                theme.item_subtitle
-                            }))
-                            .child(title.to_string()),
-                    ),
-            );
-        // The underline always occupies its 2px of layout and only its colour
-        // changes. Adding it only for the active tab made that tab taller, so
-        // `items_end` shoved its icon and label up by 2px when selected.
-        tab = tab.child(div().h(px(2.0)).w_full().rounded(px(1.0)).bg(if active {
-            color(theme.accent)
-        } else {
-            gpui::rgba(0x00000000)
-        }));
-        strip = strip.child(tab);
+        let mut tab = Tab::new().label(title);
+        if let Some(icon) = crate::ui_icons::icon(glyph, color(ink)) {
+            tab = tab.prefix(icon.with_size(px(12.0)));
+        }
+        bar = bar.child(tab);
     }
-    strip
+    div().h(px(PAGE_STRIP_HEIGHT)).overflow_hidden().child(bar)
 }
 
 /// The input area a plugin page owns.
@@ -2812,40 +2725,11 @@ fn notice_row(message: &str, theme: Theme) -> impl IntoElement {
 /// ambiguous, and losing the query on the way back.
 pub(crate) fn page_input_row(
     label: &str,
-    text: &str,
-    caret_on: bool,
+    input: &Entity<InputState>,
     theme: Theme,
 ) -> impl IntoElement {
-    let empty = text.is_empty();
-    let caret = div()
-        .w(px(1.5))
-        .h(px(19.0))
-        .mx(px(0.5))
-        .rounded(px(1.0))
-        .bg(color(if caret_on {
-            theme.input_text
-        } else {
-            0x00000000
-        }));
-
-    let mut line = div().flex().items_center().gap(px(1.0));
-    if empty {
-        line = line.child(caret).child(
-            div()
-                .text_size(px(15.0))
-                .text_color(color(theme.input_placeholder))
-                .child("输入内容…".to_string()),
-        );
-    } else {
-        line = line.child(
-            div()
-                .text_size(px(15.0))
-                .text_color(color(theme.input_text))
-                .child(text.to_string().to_string()),
-        );
-        line = line.child(caret);
-    }
-
+    // The page's own input is a kit Input now: caret, selection, undo and IME
+    // come from the component. The label keeps its caption above the field.
     div()
         .flex()
         .flex_col()
@@ -2857,16 +2741,19 @@ pub(crate) fn page_input_row(
             div()
                 .text_size(px(10.5))
                 .text_color(color(theme.hint_text))
-                .child(
-                    if label.is_empty() {
-                        "输入".to_string()
-                    } else {
-                        label.to_string()
-                    }
-                    .to_string(),
-                ),
+                .child(if label.is_empty() {
+                    "输入".to_string()
+                } else {
+                    label.to_string()
+                }),
         )
-        .child(line)
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(15.0)),
+        )
 }
 
 /// What the plugin asked the host to draw.
@@ -3614,6 +3501,35 @@ impl LauncherView {
         self.state.is_home() && self.state.input.trim().is_empty() && !self.state.results.is_empty()
     }
 
+    /// Snapshot the result rows into sections for the kit List.
+    fn launcher_sections(&self) -> Vec<LauncherSection> {
+        let showing_recents = self.showing_recents();
+        launcher_section_groups(&self.state.results, self.source_count, showing_recents)
+            .into_iter()
+            .map(|(header_source, indices)| LauncherSection {
+                header: header_source.map(|source| {
+                    if showing_recents {
+                        "最近".to_string()
+                    } else {
+                        self.source_label(source)
+                    }
+                }),
+                rows: indices
+                    .into_iter()
+                    .map(|index| {
+                        let item = &self.state.results[index];
+                        LauncherRow {
+                            index,
+                            title: item.title.clone(),
+                            subtitle: item.subtitle.clone(),
+                            icon: self.row_icons.get(index).cloned().flatten(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// Fill the list with recent pages, or empty it.
     ///
     /// Only on home: a page with an empty input shows its own content, not the
@@ -3630,7 +3546,7 @@ impl LauncherView {
             self.source_count = 0;
         }
         self.state.selected = 0;
-        self.state.scroll = 0;
+        self.launcher_scroll_to_top = true;
         // The list was just rebuilt (or emptied), so the icon table has to be
         // rebuilt with it. Skipping this left `row_icons` holding the previous
         // query's icons: idle rows drew a stale app icon, and the freshly
@@ -4392,13 +4308,6 @@ impl LauncherView {
         true
     }
 
-    /// Whether a shortcut chord is being captured for the selected action.
-    fn capturing_hotkey(&self) -> bool {
-        self.hotkey_panel
-            .as_ref()
-            .is_some_and(|panel| panel.capturing)
-    }
-
     /// Keys while the plugin-shortcut list is open.
     ///
     /// Not capturing: arrows move, Enter captures a new chord for the selected
@@ -4497,6 +4406,22 @@ impl LauncherView {
         self.sync_window_size(window);
         cx.notify();
         true
+    }
+
+    /// Mirror a keyboard selection move into the kit List, scrolling just
+    /// enough to bring the selected row into view.
+    fn sync_launcher_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.launcher_list.clone() else {
+            return;
+        };
+        let selected = self.state.selected;
+        list.update(cx, |list, cx| {
+            let ix = list.delegate().position_of(selected);
+            list.set_selected_index(ix, window, cx);
+            if let Some(ix) = ix {
+                list.scroll_to_item(ix, gpui::ScrollStrategy::Nearest, window, cx);
+            }
+        });
     }
 
     fn on_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
@@ -4677,97 +4602,6 @@ impl LauncherView {
             return;
         }
 
-        // Clipboard on whichever input has focus. The search field and
-        // plugin-page inputs have no caret model - the cursor is always at
-        // the end - so select-all is the whole text, ⌘X cuts it, and ⌘V
-        // appends: the Spotlight model. An empty field copies nothing.
-        let command = if cfg!(target_os = "macos") {
-            modifiers.cmd
-        } else {
-            modifiers.ctrl
-        };
-        if command && !modifiers.shift && !modifiers.alt {
-            match keystroke.key.as_str() {
-                "c" | "x" | "v" => {
-                    let page = self.state.page_owns_input();
-                    let text = if page {
-                        self.state.pages.active().state.input.clone()
-                    } else {
-                        self.state.input.clone()
-                    };
-                    match keystroke.key.as_str() {
-                        "c" => {
-                            if !text.is_empty() {
-                                let _ = flint_platform::copy_to_clipboard(&text);
-                            }
-                        }
-                        "x" => {
-                            if !text.is_empty() {
-                                let _ = flint_platform::copy_to_clipboard(&text);
-                            }
-                            if page {
-                                self.state.pages.active_mut().state.input.clear();
-                                self.queue_page_event();
-                            } else {
-                                self.state.input.clear();
-                                if !self.reset_plugin_filter() {
-                                    self.run_query(cx);
-                                }
-                            }
-                        }
-                        _ => {
-                            if let Ok(contents) = flint_platform::clipboard_text()
-                                && !contents.is_empty()
-                            {
-                                if page {
-                                    self.state
-                                        .pages
-                                        .active_mut()
-                                        .state
-                                        .input
-                                        .push_str(&contents);
-                                    self.queue_page_event();
-                                } else {
-                                    self.state.input.push_str(&contents);
-                                    if !self.reset_plugin_filter() {
-                                        self.run_query(cx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // Backspace edits whichever input has focus.
-        if keystroke.key == "backspace" {
-            if self.state.page_owns_input() {
-                self.state.pages.active_mut().state.input.pop();
-                self.queue_page_event();
-                cx.notify();
-                return;
-            }
-            self.state.backspace();
-            if !self.reset_plugin_filter() {
-                self.run_query(cx);
-            }
-            return;
-        }
-
-        // Backspace is editing, not an action: it deletes from the query even
-        // when it is also bound to "dismiss" somewhere else.
-        if keystroke.key == "backspace" && modifiers == flint_config::Modifiers::NONE {
-            self.state.backspace();
-            if !self.reset_plugin_filter() {
-                self.run_query(cx);
-            }
-            return;
-        }
-
         match self.keymap.resolve(&keystroke.key, modifiers) {
             Some(Action::MoveUp) => {
                 self.state.move_selection(-1);
@@ -4775,10 +4609,12 @@ impl LauncherView {
                 // that come into view have no icon resolved yet: they would
                 // draw blank while the first screenful stayed populated.
                 self.refresh_icons();
+                self.sync_launcher_selection(window, cx);
             }
             Some(Action::MoveDown) => {
                 self.state.move_selection(1);
                 self.refresh_icons();
+                self.sync_launcher_selection(window, cx);
             }
             Some(Action::Dismiss) => {
                 // Escape closes the innermost layer: detail, then query, then
@@ -4865,10 +4701,9 @@ impl LauncherView {
             Some(Action::Reveal) => self.activate_selected(ActionKind::Reveal, cx),
             Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),
             None => {
-                // Text does not arrive here any more: it comes through the
-                // input handler (see `EntityInputHandler`), which is also what
-                // gives the input method somewhere to put its candidates. A
-                // keystroke that is neither bound nor text is simply ignored.
+                // Text, clipboard and backspace are edited by the focused kit
+                // Input (search box or attached plugin page); a keystroke that
+                // is neither bound nor input is simply ignored.
                 tracing::debug!(
                     target: "flint",
                     key = %keystroke.key,
@@ -4880,74 +4715,259 @@ impl LauncherView {
     }
 }
 
-fn row(
+/// One launcher result row, snapshotted for the kit List so rendering never
+/// has to read the launcher state back out of an entity.
+#[derive(Clone)]
+struct LauncherRow {
+    /// Absolute index in `LauncherState::results`, for selection and the
+    /// activation callback.
+    index: usize,
     title: String,
     subtitle: Option<String>,
     icon: Option<RowIcon>,
-    selected: bool,
+}
+
+/// One section of the home result list.
+#[derive(Clone)]
+struct LauncherSection {
+    /// The section header text, or `None` when the list has no headers.
+    header: Option<String>,
+    rows: Vec<LauncherRow>,
+}
+
+/// The launcher result list as a gpui-kit List (wave 7).
+///
+/// The kit owns virtual scrolling, hover and selection chrome. The delegate
+/// is a snapshot: the view refreshes it from `LauncherState` before every
+/// render and after every keyboard selection move. Callbacks go back through
+/// the weak view so a click confirms the same way Enter does.
+struct LauncherListDelegate {
+    view: WeakEntity<LauncherView>,
+    /// Selection as the kit List knows it, kept in step with
+    /// `LauncherState::selected`. Stored here rather than read from an entity
+    /// inside a list callback, which would re-borrow the state's RefCell.
+    selected: Option<gpui_component::IndexPath>,
+    /// Result rows grouped into the sections the kit draws.
+    sections: Vec<LauncherSection>,
+    /// Map an absolute result index to its list path, for selection sync.
+    positions: Vec<gpui_component::IndexPath>,
+    /// Whether the search box is empty, so the empty state can say "start
+    /// typing" instead of "no matches".
+    input_empty: bool,
     theme: Theme,
-) -> gpui::Div {
-    let text = if selected {
-        theme.item_selected_text
-    } else {
-        theme.item_text
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .h(px(ROW_HEIGHT))
-        .px(px(18.0))
-        // Without `overflow_hidden` a long path paints straight past the panel
-        // edge: flex children default to min-width auto, so the text refuses to
-        // shrink below its intrinsic width.
-        .overflow_hidden()
-        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
-        // Rows are clickable, so they have to say so before the click: hovering
-        // previews the selection instead of leaving the pointer with no answer.
-        .when(!selected, |el| {
-            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
+}
+
+impl LauncherListDelegate {
+    /// Create the delegate and its state. `ListState::new` needs a
+    /// `&mut Window`, which only the view's render path has.
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    sections: Vec::new(),
+                    positions: Vec::new(),
+                    input_empty: true,
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
         })
-        // Fixed slot whether or not there is an icon: rows must not shift
-        // horizontally depending on what kind of file they point at.
-        .child(
-            div()
-                .flex_none()
-                .w(px(ICON_SIZE))
-                .h(px(ICON_SIZE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when_some(icon, |el, icon| match icon {
-                    RowIcon::Image(image) => el.child(img(image).w(px(ICON_SIZE)).h(px(ICON_SIZE))),
-                    RowIcon::Symbol(name) => el.child(
-                        gpui_component::Icon::new(name)
-                            .text_color(color(text))
-                            .with_size(px(ICON_SIZE)),
-                    ),
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(15.0))
+    }
+
+    /// Refresh the snapshot from the view and return the list path for the
+    /// view's current selection.
+    pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
+        self.sections = view.launcher_sections();
+        self.positions.clear();
+        for (section_index, section) in self.sections.iter().enumerate() {
+            for (row_index, row) in section.rows.iter().enumerate() {
+                if self.positions.len() <= row.index {
+                    self.positions
+                        .resize(row.index + 1, gpui_component::IndexPath::default());
+                }
+                self.positions[row.index] =
+                    gpui_component::IndexPath::new(row_index).section(section_index);
+            }
+        }
+        self.input_empty = view.state.input.is_empty();
+        self.theme = view.state.theme();
+        self.selected = self.position_of(view.state.selected);
+        self.selected
+    }
+
+    /// The list path for an absolute result index, when that row exists.
+    fn position_of(&self, index: usize) -> Option<gpui_component::IndexPath> {
+        self.positions.get(index).copied().filter(|ix| {
+            self.sections
+                .get(ix.section)
+                .is_some_and(|section| ix.row < section.rows.len())
+        })
+    }
+}
+
+impl ListDelegate for LauncherListDelegate {
+    type Item = ListItem;
+
+    fn sections_count(&self, _cx: &App) -> usize {
+        self.sections.len()
+    }
+
+    fn items_count(&self, section: usize, _cx: &App) -> usize {
+        self.sections.get(section).map_or(0, |s| s.rows.len())
+    }
+
+    fn render_section_header(
+        &mut self,
+        section: usize,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<impl IntoElement> {
+        let label = self.sections.get(section)?.header.clone()?;
+        Some(section_header(label, self.theme))
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.sections.get(ix.section)?.rows.get(ix.row)?;
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let text = if selected {
+            theme.item_selected_text
+        } else {
+            theme.item_text
+        };
+        let icon = div()
+            .flex_none()
+            .w(px(ICON_SIZE))
+            .h(px(ICON_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(row.icon.clone(), |el, icon| match icon {
+                RowIcon::Image(image) => el.child(img(image).w(px(ICON_SIZE)).h(px(ICON_SIZE))),
+                RowIcon::Symbol(name) => el.child(
+                    gpui_component::Icon::new(name)
                         .text_color(color(text))
-                        .text_ellipsis()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(color(theme.item_subtitle))
-                        .text_ellipsis()
-                        .child(subtitle.unwrap_or_default()),
+                        .with_size(px(ICON_SIZE)),
                 ),
+            });
+        // ListItem wraps its children in a block div, so one row-direction
+        // child keeps the icon and the two text lines aligned on one row.
+        // Its built-in hover/selected styles paint the background; adding a
+        // second `.hover` here would trip GPUI's hover-style assertion.
+        let content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(icon)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(color(text))
+                            .text_ellipsis()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(color(theme.item_subtitle))
+                            .text_ellipsis()
+                            .child(row.subtitle.clone().unwrap_or_default()),
+                    ),
+            );
+        Some(
+            ListItem::new(format!("row-{}", row.index))
+                .min_w(px(0.0))
+                .h(px(ROW_HEIGHT))
+                .px(px(18.0))
+                .py(px(0.0))
+                .child(content),
         )
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        let label = if self.input_empty {
+            "输入以开始搜索"
+        } else {
+            "没有匹配项"
+        };
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(color(self.theme.hint_text))
+            .child(label.to_string())
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        // The kit calls this before `confirm`; storing here lets the click
+        // confirm read the row without re-borrowing the launcher state.
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let Some(row) = self
+            .sections
+            .get(ix.section)
+            .and_then(|section| section.rows.get(ix.row))
+        else {
+            return;
+        };
+        let index = row.index;
+        let view = self.view.clone();
+        // Deferred: this runs inside the List's click/Enter handling, and
+        // re-entering the launcher's update from there re-renders a window
+        // mid-event, which GPUI panics on.
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.state.selected = index;
+                view.activate_selected(ActionKind::Open, cx);
+                view.sync_window_size(window);
+                cx.notify();
+            });
+        });
+    }
 }
 
 /// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
@@ -4966,49 +4986,57 @@ fn footer(
             .map(|c| c.display())
             .unwrap_or_else(|| fallback.to_string())
     };
-    let text = if hotkeys {
-        format!(
-            "{} 选择 · {} 录制 · ⌫ 恢复默认 · {} 取消/返回",
-            hint(Action::MoveDown, "↓"),
-            hint(Action::Open, "⏎"),
-            hint(Action::Dismiss, "Esc"),
-        )
+    let mut items: Vec<(String, String)> = Vec::new();
+    if hotkeys {
+        items.push((hint(Action::MoveDown, "↓"), "选择".into()));
+        items.push((hint(Action::Open, "⏎"), "录制".into()));
+        items.push(("⌫".into(), "恢复默认".into()));
+        items.push((hint(Action::Dismiss, "Esc"), "取消/返回".into()));
     } else if plugins {
-        format!(
-            "{} 选择 · {} 安装/启停/更新 · ⌘⌫ 移除 · U 刷新列表 · {} 返回",
-            hint(Action::MoveDown, "↓"),
-            hint(Action::Open, "⏎"),
-            hint(Action::Dismiss, "Esc"),
-        )
+        items.push((hint(Action::MoveDown, "↓"), "选择".into()));
+        items.push((hint(Action::Open, "⏎"), "安装/启停/更新".into()));
+        items.push(("⌘⌫".into(), "移除".into()));
+        items.push(("U".into(), "刷新列表".into()));
+        items.push((hint(Action::Dismiss, "Esc"), "返回".into()));
     } else if settings {
-        format!(
-            "{} 选择 · {} 切换 · {} 返回",
-            hint(Action::MoveDown, "↓"),
-            hint(Action::Open, "⏎"),
-            hint(Action::Dismiss, "Esc"),
-        )
+        items.push((hint(Action::MoveDown, "↓"), "选择".into()));
+        items.push((hint(Action::Open, "⏎"), "切换".into()));
+        items.push((hint(Action::Dismiss, "Esc"), "返回".into()));
     } else if file_selected {
         // The secondary actions on a file exist but were invisible: nobody
         // discovers ⌥⏎ or ⌘⇧C from a footer that never mentions them.
-        format!(
-            "{} 打开 · {} 显示 · {} 复制路径 · {} 明暗 · {} 隐藏",
-            hint(Action::Open, "⏎"),
-            hint(Action::Reveal, "⌥⏎"),
-            hint(Action::CopyPath, "⌘⇧C"),
-            hint(Action::ToggleAppearance, "Tab"),
-            hint(Action::Dismiss, "Esc"),
-        )
+        items.push((hint(Action::Open, "⏎"), "打开".into()));
+        items.push((hint(Action::Reveal, "⌥⏎"), "显示".into()));
+        items.push((hint(Action::CopyPath, "⌘⇧C"), "复制路径".into()));
+        items.push((hint(Action::ToggleAppearance, "Tab"), "明暗".into()));
+        items.push((hint(Action::Dismiss, "Esc"), "隐藏".into()));
     } else {
-        format!(
-            "{} 选择 · {} 打开 · {} 明暗 · {} {} · {} 隐藏",
-            hint(Action::MoveDown, "↓"),
-            hint(Action::Open, "⏎"),
-            hint(Action::ToggleAppearance, "Tab"),
+        items.push((hint(Action::MoveDown, "↓"), "选择".into()));
+        items.push((hint(Action::Open, "⏎"), "打开".into()));
+        items.push((hint(Action::ToggleAppearance, "Tab"), "明暗".into()));
+        items.push((
             hint(Action::CycleGlass, "⌘G"),
-            theme.glass.label(),
-            hint(Action::Dismiss, "Esc"),
-        )
-    };
+            theme.glass.label().to_string(),
+        ));
+        items.push((hint(Action::Dismiss, "Esc"), "隐藏".into()));
+    }
+
+    let mut keys = div().flex().items_center().gap(px(8.0));
+    for (key, label) in items {
+        keys = keys.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(Kbd::label(key))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.hint_text))
+                        .child(label),
+                ),
+        );
+    }
 
     div()
         .flex()
@@ -5016,12 +5044,15 @@ fn footer(
         .justify_between()
         .h(px(FOOTER_HEIGHT))
         .px(px(18.0))
-        .text_size(px(11.0))
-        .text_color(color(theme.hint_text))
-        .child(text.to_string())
+        .child(keys)
         // Stamped from the crate version so a release never ships a footer
         // that disagrees with `flint --version`.
-        .child(concat!("Flint ", env!("CARGO_PKG_VERSION")).to_string())
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(color(theme.hint_text))
+                .child(concat!("Flint ", env!("CARGO_PKG_VERSION")).to_string()),
+        )
 }
 
 pub(crate) fn color(packed: u32) -> gpui::Rgba {
@@ -6550,7 +6581,7 @@ mod tests {
     }
 
     #[test]
-    fn section_headers_open_each_group_once() {
+    fn launcher_sections_open_each_group_once() {
         let item =
             |id: u64, source: &str| flint_protocol::LauncherItem::new(id, "row").source(source);
         // "服务" matches the system entries and a file: two groups.
@@ -6559,21 +6590,32 @@ mod tests {
             item(2, "dev.flint.system"),
             item(3, "dev.flint.files"),
         ];
-        assert_eq!(section_header_offsets(&rows, 0), vec![0, 2]);
+        let groups = launcher_section_groups(&rows, 2, false);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, Some("dev.flint.system"));
+        assert_eq!(groups[0].1, vec![0, 1]);
+        assert_eq!(groups[1].0, Some("dev.flint.files"));
+        assert_eq!(groups[1].1, vec![2]);
 
         // One source is one group; the view hides its header because the
-        // results do not mix (`section_headers` only asks when they do).
-        let rows = vec![item(1, "dev.flint.system"), item(2, "dev.flint.system")];
-        assert_eq!(section_header_offsets(&rows, 0), vec![0]);
+        // results do not mix (`source_count <= 1`).
+        let groups = launcher_section_groups(&rows[..2], 1, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, None);
+        assert_eq!(groups[0].1, vec![0, 1]);
 
-        // Scrolled one row down, the first group is a continuation of what
-        // is above the window; the second still opens inside it.
-        let rows = vec![
-            item(2, "dev.flint.system"),
-            item(3, "dev.flint.files"),
-            item(4, "dev.flint.files"),
-        ];
-        assert_eq!(section_header_offsets(&rows, 1), vec![1]);
+        // Idle recents are one labelled section.
+        let groups = launcher_section_groups(&rows, 1, true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, Some(RECENTS_SOURCE));
+        assert_eq!(groups[0].1, vec![0, 1, 2]);
+
+        // The panel reserves headers only for groups inside the top window.
+        assert_eq!(launcher_header_count(&rows, 2, false, 3), 2);
+        assert_eq!(launcher_header_count(&rows, 2, false, 2), 1);
+        assert_eq!(launcher_header_count(&rows, 2, false, 0), 0);
+        assert_eq!(launcher_header_count(&rows, 1, false, 3), 0);
+        assert_eq!(launcher_header_count(&rows, 1, true, 3), 1);
     }
     #[test]
     fn plugin_updates_only_go_forward_in_version_order() {

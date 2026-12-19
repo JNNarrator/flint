@@ -21,6 +21,7 @@ struct Fingerprint {
     panel_border: u32,
     accent: u32,
     item_text: u32,
+    item_subtitle: u32,
     item_selected_bg: u32,
     hint_text: u32,
     caret: u32,
@@ -39,6 +40,7 @@ impl Fingerprint {
             panel_border: theme.panel_border,
             accent: theme.accent,
             item_text: theme.item_text,
+            item_subtitle: theme.item_subtitle,
             item_selected_bg: theme.item_selected_bg,
             hint_text: theme.hint_text,
             caret: theme.caret,
@@ -110,6 +112,20 @@ fn sync(cx: &mut App, source: &Theme) {
         colors.list_head = unpack_hsla(source.hint_text);
         colors.list_highlight_foreground = unpack_hsla(source.item_text);
         colors.list_active_border = unpack_hsla(source.accent);
+        // Tabs, switches and secondary surfaces (Kbd / Tag / Buttons). Flint
+        // has one accent and one selection wash, so the kit's semantic roles
+        // collapse onto those rather than falling back to its own palette.
+        colors.secondary = unpack_hsla(source.item_selected_bg);
+        colors.secondary_hover = unpack_hsla(source.item_selected_bg);
+        colors.secondary_active = unpack_hsla(source.item_selected_bg);
+        colors.secondary_foreground = unpack_hsla(source.item_text);
+        colors.tab = unpack_hsla(source.item_selected_bg);
+        colors.tab_bar = unpack_hsla(source.item_selected_bg);
+        colors.tab_active = unpack_hsla(source.panel);
+        colors.tab_active_foreground = unpack_hsla(source.item_text);
+        colors.tab_foreground = unpack_hsla(source.item_subtitle);
+        colors.switch = unpack_hsla(source.accent);
+        colors.switch_thumb = unpack_hsla(source.panel);
     });
 }
 

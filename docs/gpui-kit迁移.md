@@ -1,6 +1,6 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-18（波次 5、6 已落地；编辑器真机手测完成）
+> 最后更新：2026-12-19（波次 7 已落地，待真机手测）
 >
 > 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
@@ -23,6 +23,7 @@
 | 4 | 编辑器（方案 A） | ✅ spike + 增量 1（`9aff06c`）+ 增量 2/3（`70adf2b`）落地：kit `Editor` 接管面板（-790 行）、closer 反缩进补齐（`InputEditsEvent` 后处理 + 纯函数单测）、双栏滚动跟随恢复（kit 滚动 API）、`Cmd+F`/`Esc` 走 kit action 分发。真机手测见波次 6（已修重入崩溃） |
 | 5 | `Root` / `Notification` / 插件窗 `Input` / `AlertDialog` / Lucide 图标 | ✅ 已随 v1.3.12 落地（2026-12-18） |
 | 6 | 启动器搜索框 → kit `Input`（`Tab` / `Delete` / 焦点 / 页面切换适配） | ✅ 已落地（2026-12-18，见下） |
+| 7 | 插件窗按钮/chip/徽章、页签条/页脚、附着页输入、结果列表、JSON 树 | ✅ 已落地（2026-12-19，见下；真机手测待执行） |
 
 ## 波次 1+2 落地内容（`30de572`）
 
@@ -67,7 +68,7 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
 
 ## 波次 6 落地与真机手测（2026-12-18）
 
-- **启动器搜索框**（`crates/flint-ui/src/gpui_window.rs`）：首页与插件管理页的搜索行换 kit `Input`；`InputState` 懒创建，`state.input` 仍是唯一事实来源（页面缓冲经它切换）。`InputEvent::Change` 镜像回 `state.input`；`set_value` 只在程序改动（清空、切页）与输入框值不一致且 `!is_composing()` 时调用，不打断 IME 组合，也不在键入时重置光标/撤销栈。设置页与附着插件页保持原来的静态标题行（附着插件页补注册 `EntityInputHandler` canvas）。
+- **启动器搜索框**（`crates/flint-ui/src/gpui_window.rs`）：首页与插件管理页的搜索行换 kit `Input`；`InputState` 懒创建，`state.input` 仍是唯一事实来源（页面缓冲经它切换）。`InputEvent::Change` 镜像回 `state.input`；`set_value` 只在程序改动（清空、切页）与输入框值不一致且 `!is_composing()` 时调用，不打断 IME 组合，也不在键入时重置光标/撤销栈。设置页保持静态标题行，附着插件页的输入在波次 7 也迁到 kit `Input`。
 - **配色**：沿用主题桥接的 `foreground` / `muted_foreground` / `caret` / `selection`，搜索行几何（火焰标 + 结果耗时）不变。
 - **坑与对策**：
   1. **`Tab` 被 kit `Root` 吞掉**：`Root` 上下文绑定 `tab -> root::Tab`（焦点遍历），Input 上下文的 `tab -> IndentInline` 在单行下无人处理而冒泡，最终 `Root` 的监听消费事件。对策：所有启动器面板根节点挂 `.key_context("Launcher")`，并在 `gpui_component::init` 之后注册更晚的 `KeyBinding::new("tab", ToggleLauncherTheme, Some("Launcher"))`，同深度后注册者优先。
@@ -77,6 +78,30 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
   5. **`ListItem` 自带 `.hover`**：设置行 `ListItem` 外层再 `.hover` 会触发 GPUI debug_assert（`hover style already set`），debug 构建打开设置页直接 abort（基线已有，真机测试时发现并修复）。
   6. **`InputEditsEvent` 回调里不能同步更新自己**：`maybe_outdent_closer` 在订阅回调内同步 `handle.update` + `view.update` 触发 `cannot update PluginWindowView while it is already being updated` → panic 穿过 WndProc → abort。改为 `cx.defer` 后再改选区/删除；真机验证 `{` 回车 `}` 的 `}` shed 到第 0 列。
   7. **真机测试路径**：Windows 下 GPUI 顶层窗口是无 `WS_EX_APPWINDOW` 的 tool window，辅助工具需按 `window_id` 绑定；插件独立窗口的 `Ctrl+F` 打开 kit 编辑器查找栏，`Esc` 先收查找栏再关窗。
+
+## 波次 7 落地（2026-12-19）
+
+- **插件窗按钮 / chip / 徽章**（`plugin_window.rs`、`list_adapter.rs`）：toolbar、筛选 chip、列表行内 action chip 换 kit `Button`（ghost/primary，调用点覆写颜色），状态徽章换 `Tag`；`PluginListDelegate` 的 confirm 改为 `cx.defer` + 静默 send，行内 chip 点击不触发 primary 动作。
+- **页面条 / 页脚**（`gpui_window.rs`、`theme_bridge.rs`）：`page_strip` 换 `TabBar::new("page-strip").underline().xsmall()`，`selected_index` 用 `active_slot.filter(< entries.len()).unwrap_or(entries.len())` 表示无选中；footer 按 `(key, 说明)` 用 `Kbd::label` 渲染，保留原分组与版本号尾部。主题桥补 `item_subtitle`、`secondary*`、`tab*`、`switch*` 映射。
+- **附着插件页输入**：迁到 kit `InputState` / `Input`（`page_input` 懒创建 + `InputEvent::Change` 订阅）；`set_value` 仅在值不同且 `!is_composing()` 时调用；删除 `EntityInputHandler` 与手写编辑路径；`FocusSurface` 增 `Page`，点击空白回焦页面 Input。
+- **启动器结果列表**：新增 `LauncherListDelegate` + kit `List`，按来源连续分组分节（单来源无 header，recents 只画「最近」），删除 `section_header_offsets`、手写逐行渲染与 `state.scroll`/`visible()` 滚动数学；`move_selection` 只 clamp，selected 同步到 `ListState` 并以 `ScrollStrategy::Nearest` 滚动；`list_body_height` 用 `launcher_header_count` 按顶部窗口分组预留 header；`refresh_icons` 改为解析全量结果图标。
+- **JSON 树**（`plugin_window.rs`）：换 kit `TreeState` / `TreeItem` / `Tree`；`TreeEvent` 把展开状态镜像回 `tree_expanded`；`build_tree_items` 处理空 key 根、搜索过滤（保留祖先并在搜索时展开）；行渲染保留缩进引导线、展开箭头、key/value 类型色与点击复制（`stop_propagation` 避免触发树行 toggle）；展开全部/折叠全部重建 items；双栏滚动跟随改读 kit `UniformListScrollHandle` 的 base handle 偏移。
+
+**波次 7 的坑**：
+
+1. kit `List` 的 delegate `confirm` 跑在列表事件处理中，点击要回写 `state.selected` 并触发 `activate_selected` 必须 `window.defer`；delegate 内不要读 state 实体（RefCell 重入）。
+2. `ListItem` 已内建 hover/selected 样式，外层再 `.hover` 会 debug_assert；`List` 行必须全部等高。
+3. `TreeState::set_items` 会 `cx.notify`，不能在 `render` 里调用（会重入绘制）；改在构造、timer tick、搜索按键与展开/折叠按钮回调里用 `refresh_tree_state` 重建，并用 `tree_dirty` / `tree_built_query` 避免每帧重建。
+4. 点击树节点由 kit Tree 自己切换展开并发出 `TreeEvent`，此时不要置 `tree_dirty`；否则每帧重建会重置选中并重新克隆文档。
+5. 结果列表的滚动复位（新查询/返回空闲）用 `window.defer` 调 `ListState::scroll_to_item`，避免在 `render` 中 notify；列表选中同步用 `set_selected_index`（不 notify）+ `scroll_to_item(..., Nearest)`。
+
+**波次 7 真机手测清单（待执行）**：
+
+- 启动器首页：鼠标悬停/点击行、↑↓ 跨页滚动、多来源分组 header、空闲「最近」header、空态「输入以开始搜索 / 没有匹配项」、结果很多时窗口高度不裁切。
+- 附着插件页：输入、IME 组合、撤销/选区、切页保留缓冲、点击空白回焦。
+- 插件管理页：toolbar/筛选 chip 样式与点击、状态徽章颜色、`Delete`/`⌘⌫` 移除仍工作。
+- 设置页与页签条：`TabBar` 页签切换/无选中状态、footer `Kbd` 显示与版本号尾部。
+- 独立 JSON 插件窗：编辑器输入与格式化刷新树、展开/折叠全部、节点点击展开、搜索过滤与清空、key/value 点击复制（不误折叠）、双栏滚动跟随。
 
 ## 已知坑（迁移相关）
 

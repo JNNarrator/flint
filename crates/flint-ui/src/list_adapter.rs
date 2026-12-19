@@ -7,10 +7,11 @@
 //! the delegate into the view's `send_action`.
 
 use gpui::{
-    App, Context, Entity, IntoElement, ParentElement, Styled, WeakEntity, Window, div, prelude::*,
-    px,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Styled, WeakEntity,
+    Window, div, prelude::*, px,
 };
 use gpui_component::Sizable;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::list::{ListDelegate, ListItem, ListState};
 
 use crate::gpui_window::color;
@@ -241,16 +242,14 @@ impl ListDelegate for PluginListDelegate {
             let view = view_weak.clone();
             let press = action_press.clone();
             content = content.child(
-                div()
-                    .id(format!("plugin-list-action-{}-{}", row.id, action.id))
-                    .flex_shrink_0()
-                    .cursor_pointer()
+                Button::new(format!("plugin-list-action-{}-{}", row.id, action.id))
+                    .ghost()
+                    .xsmall()
+                    .h(px(20.0))
                     .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
                     .text_size(px(11.0))
                     .text_color(color(theme.accent))
-                    .child(action.title.clone())
+                    .label(action.title.clone())
                     .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, _cx| {
                         // Remember that this press belongs to the chip so the
                         // row's confirm (primary copy) is skipped on mouse-up.
