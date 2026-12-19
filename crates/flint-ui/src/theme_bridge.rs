@@ -124,7 +124,9 @@ fn sync(cx: &mut App, source: &Theme) {
         colors.tab_active = unpack_hsla(source.panel);
         colors.tab_active_foreground = unpack_hsla(source.item_text);
         colors.tab_foreground = unpack_hsla(source.item_subtitle);
-        colors.switch = unpack_hsla(source.accent);
+        // `switch` is the switch's *unchecked* track; checked uses `primary`
+        // (= accent). Keeping the two distinct is what makes on/off readable.
+        colors.switch = unpack_hsla(source.item_selected_bg);
         colors.switch_thumb = unpack_hsla(source.panel);
     });
 }

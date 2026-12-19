@@ -26,8 +26,9 @@ use gpui_component::dialog::{AlertDialog, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::kbd::Kbd;
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
+use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{IconName, Sizable};
+use gpui_component::{Disableable as _, IconName, Sizable};
 
 // The launcher's plugin manager keeps its row-removal key even though the
 // search box is now a kit Input whose own Delete / ⌘⌫ bindings would otherwise
@@ -2877,6 +2878,7 @@ fn font_stepper(
         .with_size(px(18.0))
         .icon(glyph)
         .accessibility_label(label)
+        .tooltip(label)
         .on_click(move |_event, _window, cx| {
             cx.stop_propagation();
             view.update(cx, |view, cx| {
@@ -2891,7 +2893,7 @@ fn font_stepper(
         .flex()
         .items_center()
         .gap(px(2.0))
-        .child(step(false, IconName::Minus, "减小"))
+        .child(step(false, IconName::Minus, "减小字号"))
         .child(
             div()
                 // One fixed box for the number so it sits in the middle of
@@ -2906,7 +2908,7 @@ fn font_stepper(
                 }))
                 .child(value),
         )
-        .child(step(true, IconName::Plus, "增大"))
+        .child(step(true, IconName::Plus, "增大字号"))
 }
 
 /// One plugin-shortcut row, snapshotted for the kit List.
@@ -3267,6 +3269,7 @@ impl ListDelegate for SwitcherDelegate {
             view.update(cx, |view, cx| {
                 view.state.activate_page(index);
                 view.state.close_switcher();
+                view.refresh_active_page_metadata();
                 view.refresh_idle();
                 view.sync_window_size(window);
                 cx.notify();
@@ -3276,6 +3279,23 @@ impl ListDelegate for SwitcherDelegate {
     }
 }
 
+/// One settings row snapshot for the kit List. Boolean rows carry a
+/// [`SettingToggle`] so the renderer draws a controlled kit `Switch` and, for
+/// states that cannot be expressed as plain on/off (e.g. autostart requires
+/// approval), a small note beside it.
+struct SettingRow {
+    label: String,
+    value: String,
+    glyph: &'static str,
+    toggle: Option<SettingToggle>,
+}
+
+struct SettingToggle {
+    checked: bool,
+    note: Option<String>,
+    disabled: bool,
+}
+
 /// The settings rows as a gpui-kit List (wave 2b). Selection highlight and
 /// keyboard navigation come from the component; clicking a row triggers the
 /// setting directly - the settings page is "click to toggle", not
@@ -3283,7 +3303,7 @@ impl ListDelegate for SwitcherDelegate {
 struct SettingsDelegate {
     view: WeakEntity<LauncherView>,
     selected: Option<gpui_component::IndexPath>,
-    rows: Vec<(String, String, &'static str)>,
+    rows: Vec<SettingRow>,
     theme: Theme,
 }
 
@@ -3339,7 +3359,10 @@ impl ListDelegate for SettingsDelegate {
         _window: &mut Window,
         _cx: &mut Context<ListState<Self>>,
     ) -> Option<ListItem> {
-        let (label, value, glyph) = &self.rows.get(ix.row)?;
+        let row = self.rows.get(ix.row)?;
+        let label = &row.label;
+        let value = &row.value;
+        let glyph = row.glyph;
         let theme = self.theme;
         let selected = self.selected == Some(ix);
         let index = ix.row;
@@ -3377,7 +3400,43 @@ impl ListDelegate for SettingsDelegate {
                     }))
                     .child(label.clone()),
             )
-            .child(if is_font_row(index) {
+            .child(if let Some(toggle) = &row.toggle {
+                let weak = view.clone();
+                let label = label.clone();
+                let mut group = div().flex_none().flex().items_center().gap(px(8.0));
+                if let Some(note) = &toggle.note {
+                    group = group.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(color(if selected {
+                                theme.accent
+                            } else {
+                                theme.item_subtitle
+                            }))
+                            .child(note.clone()),
+                    );
+                }
+                group
+                    .child(
+                        Switch::new(format!("setting-switch-{index}"))
+                            .small()
+                            .checked(toggle.checked)
+                            .disabled(toggle.disabled)
+                            .accessibility_label(label)
+                            .on_change(move |_next, _window, cx| {
+                                // The switch sits inside the row's click
+                                // handler; without this a switch click would
+                                // toggle the setting twice.
+                                cx.stop_propagation();
+                                weak.update(cx, |v, cx| {
+                                    v.activate_setting(index, cx);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    )
+                    .into_any_element()
+            } else if is_font_row(index) {
                 font_stepper(index, value.clone(), view.clone(), theme, selected).into_any_element()
             } else {
                 div()
@@ -3848,12 +3907,25 @@ impl LauncherView {
         entries
     }
 
+    /// Refresh page metadata that is read from the OS rather than per render.
+    /// Called whenever a page becomes active (the autostart row's label asks
+    /// the OS, which is a process spawn on macOS).
+    fn refresh_active_page_metadata(&mut self) {
+        if self.state.active_body() == &crate::page::PageBody::Settings {
+            self.autostart = flint_platform::autostart::state();
+        }
+    }
+
     /// Switch to a strip slot, whichever kind of window it holds.
     fn activate_strip_slot(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
         let pages = self.state.strip_pages().len();
         if slot < pages {
             // +1: the strip excludes home, which is always index 0.
-            return self.state.activate_page(slot + 1);
+            let activated = self.state.activate_page(slot + 1);
+            if activated {
+                self.refresh_active_page_metadata();
+            }
+            return activated;
         }
         let Some(window) = self.detached.get(slot - pages) else {
             return false;
@@ -4323,15 +4395,36 @@ impl LauncherView {
     ///
     /// Values are read live: the autostart row asks the OS every time, because
     /// the user can change it in System Settings without telling us.
-    fn settings_rows(&self) -> Vec<(String, String, &'static str)> {
+    fn settings_rows(&self) -> Vec<SettingRow> {
+        let autostart = &self.autostart;
+        let autostart_note = match autostart {
+            flint_platform::autostart::AutostartState::Enabled
+            | flint_platform::autostart::AutostartState::Disabled => None,
+            state => Some(state.label().to_string()),
+        };
+        let autostart_unsupported = matches!(
+            autostart,
+            flint_platform::autostart::AutostartState::Unsupported(_)
+        );
+        let row = |label: &str, value: String, glyph: &'static str| SettingRow {
+            label: label.to_string(),
+            value,
+            glyph,
+            toggle: None,
+        };
         vec![
-            (
-                "开机启动".to_string(),
-                self.autostart.label().to_string(),
-                "power",
-            ),
-            (
-                "明暗主题".to_string(),
+            SettingRow {
+                label: "开机启动".to_string(),
+                value: self.autostart.label().to_string(),
+                glyph: "power",
+                toggle: Some(SettingToggle {
+                    checked: self.autostart.is_enabled(),
+                    note: autostart_note,
+                    disabled: autostart_unsupported,
+                }),
+            },
+            row(
+                "明暗主题",
                 match self.state.appearance {
                     crate::theme::Appearance::Dark => "深色",
                     crate::theme::Appearance::Light => "浅色",
@@ -4344,20 +4437,21 @@ impl LauncherView {
                     crate::theme::Appearance::Light => "moon",
                 },
             ),
-            (
-                "玻璃效果".to_string(),
-                self.state.glass.label().to_string(),
-                "layers",
-            ),
-            (
-                "检查更新".to_string(),
-                if self.check_updates { "开" } else { "关" }.to_string(),
-                "refresh",
-            ),
-            ("编辑器字号".to_string(), self.font_row_value(4), "font"),
-            ("树形字号".to_string(), self.font_row_value(5), "font"),
-            (
-                "插件快捷键".to_string(),
+            row("玻璃效果", self.state.glass.label().to_string(), "layers"),
+            SettingRow {
+                label: "检查更新".to_string(),
+                value: if self.check_updates { "开" } else { "关" }.to_string(),
+                glyph: "refresh",
+                toggle: Some(SettingToggle {
+                    checked: self.check_updates,
+                    note: None,
+                    disabled: false,
+                }),
+            },
+            row("编辑器字号", self.font_row_value(4), "font"),
+            row("树形字号", self.font_row_value(5), "font"),
+            row(
+                "插件快捷键",
                 match self.plugin_hotkeys.records().len() {
                     0 => "无".to_string(),
                     count => format!("{count} 项"),
@@ -4732,6 +4826,7 @@ impl LauncherView {
                     if let Some(selected) = self.state.switcher {
                         self.state.activate_page(selected);
                         self.state.close_switcher();
+                        self.refresh_active_page_metadata();
                         self.refresh_idle();
                         self.sync_window_size(window);
                     }

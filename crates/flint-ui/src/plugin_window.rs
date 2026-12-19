@@ -1598,6 +1598,7 @@ impl Render for PluginWindowView {
                         gpui_kit_assets::IconName::PinOff
                     })
                     .accessibility_label(if has_unpin { "取消置顶" } else { "置顶" })
+                    .tooltip(if has_unpin { "取消置顶" } else { "置顶" })
                     // Only colors change on state, never the box: a pin toggles
                     // without shifting its neighbors. The background tint makes
                     // the active state readable; the icon switches between
@@ -1690,6 +1691,7 @@ impl Render for PluginWindowView {
                             .with_size(px(20.0))
                             .icon(IconName::Minus)
                             .accessibility_label("最小化")
+                            .tooltip("最小化")
                             .on_click(|_event, window, _cx| window.minimize_window()),
                     )
                     .child(
@@ -1698,6 +1700,7 @@ impl Render for PluginWindowView {
                             .with_size(px(20.0))
                             .icon(IconName::Close)
                             .accessibility_label("关闭")
+                            .tooltip("关闭")
                             .on_click(|_event, window, _cx| {
                                 crate::mac_window::disable_touch_bar();
                                 window.remove_window();

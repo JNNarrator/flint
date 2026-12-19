@@ -39,6 +39,13 @@
 - 窗口切换器改用 `SwitcherDelegate` + kit `List`：删除手绘 `switcher` 行循环，自动获得 kit 的 hover/选中样式；模态的 ↑↓/Enter/保存关闭逻辑仍在 `on_key`，行点击经 `window.defer` 执行页面切换。
 - 两个列表都包在 `flex_1 + min_h(0)` 容器内，保持定高面板头部/页脚不被 `size_full()` 的 `List` 挤压。
 
+### P2 补迁：设置页 Switch + 图标按钮 Tooltip（2026-12-19）
+
+- 设置页的布尔项（开机启动、检查更新）改用 kit `Switch`（controlled，`small`）：点击开关走 `on_change` 并 `stop_propagation`，整行点击仍走 `activate_setting`，两者不会重复触发；开机启动的非二态状态（需要授权/被系统禁用/不支持）在开关旁显示简短说明。
+- 主题桥把 `switch`（未选中轨道）改映射到 `item_selected_bg`、`switch_thumb` 保持 `panel`，选中轨道继续走 `primary`（accent），开关开/关可区分。
+- 只有图标的按钮补 kit `Tooltip`：设置页字号 `−`/`+`，插件窗标题栏的置顶/取消置顶、最小化、关闭。
+- 顺带修复：经页签条或窗口切换器进入设置页时也会刷新缓存的 autostart 状态（此前只有从搜索/最近记录打开才刷新，恢复的“设置”页签会显示陈旧的开关）。
+
 ## 波次执行情况
 
 | 波次 | 内容 | 状态 |
