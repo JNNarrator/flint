@@ -1852,7 +1852,18 @@ impl Render for LauncherView {
                 .as_ref()
                 .expect("settings list just created");
             state.update(cx, |state, _cx| state.delegate_mut().refresh(self));
-            let body = List::new(state);
+            // Same bounded flex wrapper as the plugin manager list: a bare
+            // `List` is `size_full()`, and as a direct child of the fixed-height
+            // page column it would claim the whole panel height and force the
+            // header, page strip and footer to shrink (the strip then clipped
+            // the TabBar underline). `flex_1` lets the list take only the
+            // space left between the chrome rows.
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(div().flex_1().min_h(px(0.0)).child(List::new(state)));
 
             return div()
                 .id("settings")
