@@ -22,12 +22,14 @@ use crate::state::{LauncherState, WINDOW_ROWS};
 use crate::theme::{Theme, rgba};
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::description_list::{DescriptionList, DescriptionText};
 use gpui_component::dialog::{AlertDialog, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::kbd::Kbd;
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
+use gpui_component::tree::{Tree, TreeItem, TreeState};
 use gpui_component::{Disableable as _, IconName, Sizable};
 
 // The launcher's plugin manager keeps its row-removal key even though the
@@ -291,6 +293,15 @@ pub struct LauncherView {
     /// The window switcher rows as a gpui-kit List: hover and selection come
     /// from the component; the modal navigation stays in `on_key`.
     switcher_list: Option<Entity<ListState<SwitcherDelegate>>>,
+    /// Attached plugin page preview as a gpui-kit List (P3): read-only rows
+    /// for `View::List`, snapshotted in `sync_attached_preview`.
+    attached_list: Option<Entity<ListState<AttachedListDelegate>>>,
+    /// Attached plugin page preview as a gpui-kit Tree (P3).
+    attached_tree: Option<Entity<TreeState>>,
+    /// The page whose attached preview is currently snapshotted, and whether
+    /// its view changed since the last sync.
+    attached_preview_page: u64,
+    attached_preview_dirty: bool,
     /// The launcher search box, rendered with the kit Input (wave 6): the kit
     /// engine owns caret, selection, undo and IME. Created lazily on the first
     /// render of an editable search surface (`InputState::new` needs a window).
@@ -626,6 +637,10 @@ impl LauncherView {
             launcher_list: None,
             launcher_scroll_to_top: false,
             switcher_list: None,
+            attached_list: None,
+            attached_tree: None,
+            attached_preview_page: 0,
+            attached_preview_dirty: false,
             search_input: None,
             _search_input_sub: None,
             page_input: None,
@@ -1897,6 +1912,8 @@ impl Render for LauncherView {
             let page = self.state.pages.active();
             let input_label = page.input_label.clone();
             let view = page.view.clone();
+            let attached_list = self.attached_list.clone();
+            let attached_tree = self.attached_tree.clone();
             let page_input = self
                 .page_input
                 .as_ref()
@@ -1941,7 +1958,12 @@ impl Render for LauncherView {
                 ))
                 .child(page_input_row(&input_label, &page_input, theme))
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(view_pane(view.as_ref(), theme))
+                .child(view_pane(
+                    view.as_ref(),
+                    theme,
+                    attached_list.as_ref(),
+                    attached_tree.as_ref(),
+                ))
                 .child({
                     let mut column = div().flex().flex_col();
                     if let Some(notice) = &self.state.notice {
@@ -2745,8 +2767,152 @@ pub(crate) fn page_input_row(
         )
 }
 
+/// One read-only list row on an attached plugin page.
+struct AttachedListRow {
+    title: String,
+    subtitle: String,
+}
+
+/// The attached plugin page's `View::List` preview as a kit List (P3). The
+/// preview is read-only (`selectable(false)`): hover and virtual scrolling
+/// come from the component, rows are snapshotted in `sync_attached_preview`.
+struct AttachedListDelegate {
+    rows: Vec<AttachedListRow>,
+    theme: Theme,
+}
+
+impl AttachedListDelegate {
+    fn new(items: &[flint_protocol::LauncherItem], theme: Theme) -> Self {
+        let mut delegate = Self {
+            rows: Vec::new(),
+            theme,
+        };
+        delegate.refresh(items, theme);
+        delegate
+    }
+
+    fn refresh(&mut self, items: &[flint_protocol::LauncherItem], theme: Theme) {
+        self.rows = items
+            .iter()
+            .map(|item| AttachedListRow {
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone().unwrap_or_default(),
+            })
+            .collect();
+        self.theme = theme;
+    }
+}
+
+impl ListDelegate for AttachedListDelegate {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.rows.get(ix.row)?;
+        let theme = self.theme;
+        let content = div()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(1.0))
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(color(theme.item_text))
+                    .text_ellipsis()
+                    .child(row.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(theme.item_subtitle))
+                    .text_ellipsis()
+                    .child(row.subtitle.clone()),
+            );
+        Some(
+            ListItem::new(format!("attached-list-{}", ix.row))
+                .min_w(px(0.0))
+                .h(px(40.0))
+                .px(px(0.0))
+                .py(px(0.0))
+                .child(content),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(color(self.theme.hint_text))
+            .child("没有内容".to_string())
+    }
+
+    fn set_selected_index(
+        &mut self,
+        _ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+    }
+}
+
+/// Build the attached page's read-only tree preview as kit TreeItems, all
+/// expanded so the whole document is visible in the fixed-height pane.
+fn attached_tree_items(root: &flint_protocol::TreeNode) -> Vec<TreeItem> {
+    fn item(node: &flint_protocol::TreeNode, parent_path: &str) -> TreeItem {
+        let path = if parent_path.is_empty() {
+            node.key.clone()
+        } else {
+            format!("{parent_path}.{}", node.key)
+        };
+        let label = if node.value.is_empty() {
+            node.key.clone()
+        } else {
+            format!("{}: {}", node.key, node.value)
+        };
+        let children = node
+            .children
+            .iter()
+            .map(|child| item(child, &path))
+            .collect::<Vec<_>>();
+        TreeItem::new(path, label)
+            .expanded(true)
+            .folder(!node.children.is_empty())
+            .children(children)
+    }
+
+    if root.key.is_empty() && !root.children.is_empty() {
+        root.children.iter().map(|child| item(child, "")).collect()
+    } else {
+        vec![item(root, "")]
+    }
+}
+
 /// What the plugin asked the host to draw.
-pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> impl IntoElement {
+fn view_pane(
+    view: Option<&flint_protocol::View>,
+    theme: Theme,
+    attached_list: Option<&Entity<ListState<AttachedListDelegate>>>,
+    attached_tree: Option<&Entity<TreeState>>,
+) -> impl IntoElement {
     let height = match view {
         Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
         _ => PAGE_VIEW_HEIGHT,
@@ -2795,33 +2961,82 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
                         .child(message.clone().to_string()),
                 );
         }
-        Some(flint_protocol::View::List { items, .. }) => {
-            for item in items.iter().take(6) {
+        Some(flint_protocol::View::List { .. }) => {
+            if let Some(state) = attached_list {
                 pane = pane.child(
                     div()
                         .flex()
                         .flex_col()
-                        .py(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(color(theme.item_text))
-                                .child(item.title.clone().to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(color(theme.item_subtitle))
-                                .child(item.subtitle.clone().unwrap_or_default().to_string()),
-                        ),
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(List::new(state).scrollbar_visible(false)),
                 );
             }
         }
-        // A tree in the attached (page) mode has no split to live in, so it
-        // renders as a flat indented outline. The detached window gives it the
-        // real split layout; this is the fallback that keeps the view legal.
-        Some(flint_protocol::View::Tree { root }) => {
-            pane = pane.child(tree_outline(root, theme, 0));
+        Some(flint_protocol::View::Tree { .. }) => {
+            if let Some(state) = attached_tree {
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(Tree::new(
+                            state,
+                            move |_ix, entry, selected, _window, _cx| {
+                                let theme = theme;
+                                let text = if selected {
+                                    theme.item_selected_text
+                                } else {
+                                    theme.item_text
+                                };
+                                let arrow = if entry.is_folder() {
+                                    div()
+                                        .flex_none()
+                                        .w(px(14.0))
+                                        .text_size(px(10.0))
+                                        .text_color(color(theme.hint_text))
+                                        .child(SharedString::from(if entry.is_expanded() {
+                                            "\u{25BE}"
+                                        } else {
+                                            "\u{25B8}"
+                                        }))
+                                } else {
+                                    div().flex_none().w(px(14.0))
+                                };
+                                let content = div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .pl(px(entry.depth() as f32 * 14.0))
+                                    .child(arrow)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .text_size(px(12.0))
+                                            .text_color(color(text))
+                                            .text_ellipsis()
+                                            .child(entry.item().label.clone()),
+                                    );
+                                ListItem::new(format!("attached-tree-{}", entry.item().id))
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .h(px(24.0))
+                                    .px(px(0.0))
+                                    .py(px(0.0))
+                                    .child(content)
+                            },
+                        )),
+                );
+            }
         }
         None => {
             pane = pane.child(
@@ -2833,29 +3048,6 @@ pub(crate) fn view_pane(view: Option<&flint_protocol::View>, theme: Theme) -> im
         }
     }
     pane
-}
-
-/// A flat outline of a tree, for the attached (page) mode where there is no
-/// split layout. The detached window renders the interactive tree instead.
-fn tree_outline(node: &flint_protocol::TreeNode, theme: Theme, depth: usize) -> gpui::Div {
-    let mut block = div()
-        .text_size(px(12.5))
-        .text_color(color(theme.item_text))
-        .pl(px(depth as f32 * 14.0))
-        .child(node.key.clone().to_string());
-    if !node.value.is_empty() {
-        block = block.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(color(theme.item_subtitle))
-                .child(node.value.clone().to_string()),
-        );
-    }
-    let mut block = block;
-    for child in &node.children {
-        block = block.child(tree_outline(child, theme, depth + 1));
-    }
-    block
 }
 
 /// A font row's value with a step button on each side. The buttons stop their
@@ -3733,28 +3925,31 @@ fn detail_pane(
     icon: Option<Arc<Image>>,
     theme: Theme,
 ) -> impl IntoElement {
-    let mut fields = div().flex().flex_col().gap_3().mt(px(18.0));
+    let mut fields = DescriptionList::vertical()
+        .columns(1)
+        .bordered(false)
+        .with_size(gpui_component::Size::Large);
     for field in &detail.fields {
-        fields = fields.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(color(theme.hint_text))
-                        .child(field.label.clone().to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(color(theme.item_text))
-                        .text_ellipsis()
-                        .child(field.value.clone().to_string()),
-                ),
+        fields = fields.item(
+            DescriptionText::AnyElement(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child(field.label.clone())
+                    .into_any_element(),
+            ),
+            DescriptionText::AnyElement(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(color(theme.item_text))
+                    .text_ellipsis()
+                    .child(field.value.clone())
+                    .into_any_element(),
+            ),
+            1,
         );
     }
+    let fields = div().mt(px(18.0)).child(fields);
 
     div()
         .flex()
@@ -3914,6 +4109,62 @@ impl LauncherView {
         if self.state.active_body() == &crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
         }
+    }
+
+    /// Refresh the attached plugin page's list/tree preview when its view or
+    /// active page changes. Runs in the controller tick, not in render:
+    /// `TreeState::set_items` notifies the tree entity.
+    fn sync_attached_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (page_id, owns_input) = {
+            let active = self.state.pages.active();
+            (active.id, active.owns_input())
+        };
+        if !owns_input {
+            if self.attached_preview_page != page_id || self.attached_preview_dirty {
+                self.attached_preview_page = page_id;
+                self.attached_preview_dirty = false;
+            }
+            return false;
+        }
+        if self.attached_preview_page == page_id && !self.attached_preview_dirty {
+            return false;
+        }
+        let theme = self.state.theme();
+        let view = self.state.pages.active().view.clone();
+        match view.as_ref() {
+            Some(flint_protocol::View::List { items, .. }) => {
+                if let Some(list) = self.attached_list.clone() {
+                    list.update(cx, |list, _cx| {
+                        list.delegate_mut().refresh(items, theme);
+                    });
+                    list.update(cx, |list, cx| {
+                        list.scroll_to_item(
+                            gpui_component::IndexPath::default(),
+                            gpui::ScrollStrategy::Top,
+                            window,
+                            cx,
+                        );
+                    });
+                } else {
+                    let delegate = AttachedListDelegate::new(items, theme);
+                    let state = cx.new(|cx| ListState::new(delegate, window, cx).selectable(false));
+                    self.attached_list = Some(state);
+                }
+            }
+            Some(flint_protocol::View::Tree { root }) => {
+                let items = attached_tree_items(root);
+                if let Some(tree) = self.attached_tree.clone() {
+                    tree.update(cx, |state, cx| state.set_items(items, cx));
+                } else {
+                    let state = cx.new(|cx| TreeState::new(cx).items(items));
+                    self.attached_tree = Some(state);
+                }
+            }
+            _ => {}
+        }
+        self.attached_preview_page = page_id;
+        self.attached_preview_dirty = false;
+        true
     }
 
     /// Switch to a strip slot, whichever kind of window it holds.
@@ -4187,6 +4438,7 @@ impl LauncherView {
             return false;
         };
         self.state.pages.pages_mut()[index].view = Some(view);
+        self.attached_preview_dirty = true;
         true
     }
 
@@ -6158,6 +6410,14 @@ fn controller_tick(
             }
         });
     }
+    // Keep the attached page's kit List/Tree preview in step with its view.
+    // Off-render so rebuilding TreeState items cannot notify mid-draw.
+    if state
+        .view
+        .update(cx, |view, cx| view.sync_attached_preview(window, cx))
+    {
+        state.view.update(cx, |_, cx| cx.notify());
+    }
 
     // Program icons (Windows): the extraction worker answered since the
     // last frame. One wake-up per frame is enough - the refresh re-reads
@@ -7026,6 +7286,38 @@ mod tests {
         .expect("cmd+alt is capturable");
         assert_eq!(chord.key, "v");
         assert_eq!(chord.to_string(), "cmd+alt+v");
+    }
+
+    #[test]
+    fn attached_tree_items_expand_the_document_and_skip_empty_root() {
+        let root = flint_protocol::TreeNode {
+            key: String::new(),
+            value: String::new(),
+            children: vec![
+                flint_protocol::TreeNode {
+                    key: "a".to_string(),
+                    value: String::new(),
+                    children: vec![flint_protocol::TreeNode {
+                        key: "b".to_string(),
+                        value: "1".to_string(),
+                        children: Vec::new(),
+                    }],
+                },
+                flint_protocol::TreeNode {
+                    key: "c".to_string(),
+                    value: "2".to_string(),
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let items = attached_tree_items(&root);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label.as_str(), "a");
+        assert!(items[0].is_expanded());
+        assert_eq!(items[0].children.len(), 1);
+        assert_eq!(items[0].children[0].label.as_str(), "b: 1");
+        assert_eq!(items[1].label.as_str(), "c: 2");
+        assert!(!items[1].is_folder());
     }
 
     #[test]

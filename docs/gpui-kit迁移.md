@@ -31,7 +31,7 @@
   3. `TreeState::set_items` 会 `notify`，只能在 render 之外调用；`ListState::scroll_to_item` 也放进 `window.defer`。
   4. `InputState::set_value` 不发 `Change`，且绝不在 `is_composing()` 时写值。
   5. 不主动升级 gpui / gpui-component；升级跟随 gpui-kit，GPUI 固定 `=0.3.0`。构建/测试用 `RUSTUP_TOOLCHAIN=1.100.0`。
-- **2026-12-19 现状盘点**：启动器首页 / 设置 / 插件管理 / 附着插件页 / 页签条 / footer，插件管理里的插件快捷键子页与窗口切换器，以及插件窗口的工具栏、chip、徽章、列表、编辑器、JSON 树、通知、对话框和图标都已使用 gpui-kit。仍保留自绘的是有意为之的宿主 / 定制层：透明窗口 chrome 与玻璃遮罩、系统图标与托盘；插件窗自绘标题栏与双栏分隔条（窗口级拖动 + 双栏滚动联动）；附着插件页的只读列表 / 树预览（190px 固定高度降级展示，独立窗的树用 kit `Tree`）；详情面板与通用文本 / 提示内容是布局而非控件。新功能按上面的默认规则走；这些例外在改动时按需补迁，不为了“清零自绘”而强行替换。
+- **2026-12-19 现状盘点**：启动器首页 / 设置 / 插件管理 / 附着插件页 / 页签条 / footer，插件管理里的插件快捷键子页与窗口切换器，以及插件窗口的工具栏、chip、徽章、列表、编辑器、JSON 树、通知、对话框和图标都已使用 gpui-kit。仍保留自绘的是有意为之的宿主 / 定制层：透明窗口 chrome 与玻璃遮罩、系统图标与托盘；插件窗自绘标题栏与双栏分隔条（窗口级拖动 + 双栏滚动联动）；详情面板与通用文本 / 提示内容是布局而非控件（详情字段现已用 `DescriptionList`；附着页列表/树预览已用 kit `List`/`Tree`）。新功能按上面的默认规则走；这些例外在改动时按需补迁，不为了“清零自绘”而强行替换。
 
 ### P1 补迁：快捷键子页 + 窗口切换器（2026-12-19）
 
@@ -45,6 +45,13 @@
 - 主题桥把 `switch`（未选中轨道）改映射到 `item_selected_bg`、`switch_thumb` 保持 `panel`，选中轨道继续走 `primary`（accent），开关开/关可区分。
 - 只有图标的按钮补 kit `Tooltip`：设置页字号 `−`/`+`，插件窗标题栏的置顶/取消置顶、最小化、关闭。
 - 顺带修复：经页签条或窗口切换器进入设置页时也会刷新缓存的 autostart 状态（此前只有从搜索/最近记录打开才刷新，恢复的“设置”页签会显示陈旧的开关）。
+
+### P3 补迁：详情面板 + 附着页只读预览（2026-12-19）
+
+- 搜索结果详情面板的字段改用 kit `DescriptionList::vertical().columns(1).bordered(false)`；标签和值通过 `DescriptionText::AnyElement` 保留 Flint 主题的字号与颜色。
+- 附着插件页的 `View::List` 预览改用 kit `List` + `AttachedListDelegate`（`selectable(false)` 只读，虚拟滚动，隐藏滚动条；替换原来只画前 6 项的手绘循环）。
+- 附着插件页的 `View::Tree` 预览改用 kit `Tree` + `TreeState`/`TreeItem`（全部展开，空 key 根跳过，单行显示 `key: value`，可点击折叠/展开）；删除 `tree_outline` 手绘递归。
+- 预览状态在 `controller_tick` 的 `sync_attached_preview` 中同步：页面切换或 `apply_page_view` 置 dirty 后重建，避免在 render 中调用会 notify 的 `TreeState::set_items`。
 
 ## 波次执行情况
 
