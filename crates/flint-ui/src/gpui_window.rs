@@ -264,6 +264,12 @@ pub struct LauncherView {
     /// The plugin-shortcut list, when the settings page is showing it
     /// instead of the settings rows. `None` is the normal settings page.
     hotkey_panel: Option<HotkeyPanel>,
+    /// The plugin-shortcut rows as a gpui-kit List: hover, selection and
+    /// scrolling come from the component instead of a hand-drawn row loop.
+    hotkey_list: Option<Entity<ListState<HotkeyListDelegate>>>,
+    /// Set when the shortcut sub-page opens, so the next render scrolls the
+    /// kit List back to the top.
+    hotkey_scroll_to_top: bool,
     /// The settings rows as a gpui-kit List (wave 2b): selection highlight
     /// and keyboard navigation come from the component; clicking a row
     /// triggers the setting directly. Created lazily on the page's first
@@ -281,6 +287,9 @@ pub struct LauncherView {
     /// Set when the results were replaced (new query or idle list), so the
     /// next render scrolls the kit List back to the top.
     launcher_scroll_to_top: bool,
+    /// The window switcher rows as a gpui-kit List: hover and selection come
+    /// from the component; the modal navigation stays in `on_key`.
+    switcher_list: Option<Entity<ListState<SwitcherDelegate>>>,
     /// The launcher search box, rendered with the kit Input (wave 6): the kit
     /// engine owns caret, selection, undo and IME. Created lazily on the first
     /// render of an editable search surface (`InputState::new` needs a window).
@@ -447,7 +456,6 @@ impl PromptSnapshot {
 /// binding the selected action instead of navigating.
 struct HotkeyPanel {
     selected: usize,
-    scroll: usize,
     capturing: bool,
     /// Capture prompt, conflict, or confirmation line under the list.
     message: Option<String>,
@@ -610,10 +618,13 @@ impl LauncherView {
             detached: Vec::new(),
             plugin_hotkeys,
             hotkey_panel: None,
+            hotkey_list: None,
+            hotkey_scroll_to_top: false,
             settings_list: None,
             plugins_list: None,
             launcher_list: None,
             launcher_scroll_to_top: false,
+            switcher_list: None,
             search_input: None,
             _search_input_sub: None,
             page_input: None,
@@ -1641,56 +1652,29 @@ impl Render for LauncherView {
 
         // The window switcher: every open surface in one list, including home.
         if self.state.switcher_open() {
-            let selected = self.state.switcher.unwrap_or(0);
-            let pages: Vec<(String, bool)> = self
-                .state
-                .pages
-                .pages()
-                .iter()
-                .map(|page| (page.title.clone(), page.owns_input()))
-                .collect();
-
-            let mut body = div().flex().flex_col().py(px(6.0));
-            for (index, (title, plugin)) in pages.iter().enumerate() {
-                let is_selected = index == selected;
-                body = body.child(
-                    div()
-                        .id(("switcher", index))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |view: &mut LauncherView, _event, window, cx| {
-                                view.state.activate_page(index);
-                                view.state.close_switcher();
-                                view.refresh_idle();
-                                view.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .h(px(ROW_HEIGHT))
-                        .px(px(INPUT_PADDING_X))
-                        .when(is_selected, |el| el.bg(color(theme.item_selected_bg)))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .text_color(color(if is_selected {
-                                    theme.item_selected_text
-                                } else {
-                                    theme.item_text
-                                }))
-                                .child(title.clone().to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(color(theme.hint_text))
-                                .child(if *plugin { "插件窗口" } else { "宿主" }.to_string()),
-                        ),
-                );
+            let page_count = self.state.pages.pages().len();
+            if self.switcher_list.is_none() {
+                let state = SwitcherDelegate::new(cx.weak_entity(), window, cx);
+                self.switcher_list = Some(state);
             }
+            let state = self
+                .switcher_list
+                .as_ref()
+                .expect("switcher list just created")
+                .clone();
+            state.update(cx, |list, cx| {
+                let selected = list.delegate_mut().refresh(self);
+                list.set_selected_index(selected, window, cx);
+            });
+            // The kit List is size_full(); bound it to the space between the
+            // modal header and footer so the hand-drawn chrome keeps its height.
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .py(px(6.0))
+                .child(div().flex_1().min_h(px(0.0)).child(List::new(&state)));
 
             return div()
                 .id("switcher")
@@ -1707,7 +1691,7 @@ impl Render for LauncherView {
                 .w(px(PANEL_WIDTH))
                 .h(px(INPUT_HEIGHT
                     + 1.0
-                    + pages.len() as f32 * ROW_HEIGHT
+                    + page_count as f32 * ROW_HEIGHT
                     + 12.0
                     + FOOTER_HEIGHT))
                 .bg(color(theme.panel))
@@ -1750,52 +1734,45 @@ impl Render for LauncherView {
             // rows swapped for the registered actions. It shares the settings
             // page's one-way transitions so leaving settings drops it (see the
             // guard at the top of render).
-            if let Some(panel) = &self.hotkey_panel {
-                let records = self.plugin_hotkeys.records();
-                let selected = panel.selected.min(records.len().saturating_sub(1));
-                let (start, end) = hotkey_window(records.len(), selected, panel.scroll);
-                let message = panel.message.clone();
-
-                let mut body = div().flex().flex_col().py(px(6.0));
-                if records.is_empty() {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(ROW_HEIGHT))
-                            .text_size(px(12.0))
-                            .text_color(color(theme.hint_text))
-                            .child("还没有插件注册快捷键".to_string()),
-                    );
-                } else {
-                    for (offset, record) in records[start..end].iter().enumerate() {
-                        let index = start + offset;
-                        let plugin_name = self
-                            .engine
-                            .registry()
-                            .get(&record.plugin)
-                            .map(|provider| provider.display_name().to_string())
-                            .unwrap_or_else(|| record.plugin.clone());
-                        body = body.child(
-                            hotkey_row(record, &plugin_name, index == selected, theme)
-                                .id(("hotkey", index))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(
-                                        move |view: &mut LauncherView, _event, window, cx| {
-                                            if let Some(panel) = view.hotkey_panel.as_mut() {
-                                                panel.selected = index;
-                                            }
-                                            view.sync_window_size(window);
-                                            cx.notify();
-                                        },
-                                    ),
-                                ),
-                        );
-                    }
+            if self.hotkey_panel.is_some() {
+                let message = self
+                    .hotkey_panel
+                    .as_ref()
+                    .and_then(|panel| panel.message.clone());
+                if self.hotkey_list.is_none() {
+                    let state = HotkeyListDelegate::new(cx.weak_entity(), window, cx);
+                    self.hotkey_list = Some(state);
                 }
+                let state = self
+                    .hotkey_list
+                    .as_ref()
+                    .expect("hotkey list just created")
+                    .clone();
+                let scroll_to_top = std::mem::take(&mut self.hotkey_scroll_to_top);
+                state.update(cx, |list, cx| {
+                    let selected = list.delegate_mut().refresh(self);
+                    list.set_selected_index(selected, window, cx);
+                });
+                if scroll_to_top {
+                    let scroll_state = state.clone();
+                    window.defer(cx, move |window, cx| {
+                        scroll_state.update(cx, |list, cx| {
+                            list.scroll_to_item(
+                                gpui_component::IndexPath::default(),
+                                gpui::ScrollStrategy::Top,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .py(px(6.0))
+                    .child(div().flex_1().min_h(px(0.0)).child(List::new(&state)));
 
                 return div()
                     .id("settings-hotkeys")
@@ -2932,6 +2909,373 @@ fn font_stepper(
         .child(step(true, IconName::Plus, "增大"))
 }
 
+/// One plugin-shortcut row, snapshotted for the kit List.
+struct HotkeyListRow {
+    title: String,
+    subtitle: String,
+    value: String,
+    error: bool,
+    has_chord: bool,
+}
+
+/// The plugin-shortcut sub-page as a gpui-kit List (P1). Hover, selection and
+/// scrolling come from the component; chord capture and the modal keys stay in
+/// `on_hotkey_panel_key`.
+struct HotkeyListDelegate {
+    view: WeakEntity<LauncherView>,
+    selected: Option<gpui_component::IndexPath>,
+    rows: Vec<HotkeyListRow>,
+    theme: Theme,
+}
+
+impl HotkeyListDelegate {
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    rows: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Refresh the snapshot from the view and return the selected row path.
+    pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
+        self.theme = view.state.theme();
+        let records = view.plugin_hotkeys.records();
+        self.rows = records
+            .iter()
+            .map(|record| {
+                let title = if record.title.is_empty() {
+                    record.action.clone()
+                } else {
+                    record.title.clone()
+                };
+                let plugin_name = view
+                    .engine
+                    .registry()
+                    .get(&record.plugin)
+                    .map(|provider| provider.display_name().to_string())
+                    .unwrap_or_else(|| record.plugin.clone());
+                let (value, error, has_chord) = if let Some(error) = &record.error {
+                    (error.clone(), true, false)
+                } else {
+                    match record
+                        .key
+                        .as_deref()
+                        .and_then(|raw| raw.parse::<flint_config::Chord>().ok())
+                        .map(|chord| chord.display())
+                    {
+                        Some(chord) => (
+                            format!("{} · {}", chord, record.source.label()),
+                            false,
+                            true,
+                        ),
+                        None => ("未启用".to_string(), false, false),
+                    }
+                };
+                HotkeyListRow {
+                    title,
+                    subtitle: format!("{plugin_name} · {}", record.action),
+                    value,
+                    error,
+                    has_chord,
+                }
+            })
+            .collect();
+        let selected = view
+            .hotkey_panel
+            .as_ref()
+            .map(|panel| panel.selected)
+            .unwrap_or(0);
+        self.selected = self.position_of(selected);
+        self.selected
+    }
+
+    fn position_of(&self, index: usize) -> Option<gpui_component::IndexPath> {
+        (index < self.rows.len()).then(|| gpui_component::IndexPath::new(index))
+    }
+}
+
+impl ListDelegate for HotkeyListDelegate {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.rows.get(ix.row)?;
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let value_color = if row.error || (row.has_chord && selected) {
+            theme.accent
+        } else {
+            theme.item_subtitle
+        };
+        let content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(color(if selected {
+                                theme.item_selected_text
+                            } else {
+                                theme.item_text
+                            }))
+                            .text_ellipsis()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(color(theme.hint_text))
+                            .text_ellipsis()
+                            .child(row.subtitle.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(320.0))
+                    .overflow_hidden()
+                    .text_size(px(12.0))
+                    .text_color(color(value_color))
+                    .text_ellipsis()
+                    .child(row.value.clone()),
+            );
+        Some(
+            ListItem::new(format!("hotkey-{}", ix.row))
+                .min_w(px(0.0))
+                .h(px(ROW_HEIGHT))
+                .px(px(INPUT_PADDING_X))
+                .py(px(0.0))
+                .child(content),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(color(self.theme.hint_text))
+            .child("还没有插件注册快捷键".to_string())
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let index = ix.row;
+        let view = self.view.clone();
+        // Deferred: this runs inside the List's click handling, and updating
+        // the launcher there would re-render mid-event.
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |view, cx| {
+                if let Some(panel) = view.hotkey_panel.as_mut() {
+                    panel.selected = index;
+                }
+                view.sync_window_size(window);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+}
+
+/// One row of the window switcher, snapshotted for the kit List.
+struct SwitcherRow {
+    title: String,
+    plugin: bool,
+}
+
+/// The window switcher as a gpui-kit List (P1). It is small and modal, so the
+/// keyboard handling stays in `on_key`; the kit owns row hover/selection.
+struct SwitcherDelegate {
+    view: WeakEntity<LauncherView>,
+    selected: Option<gpui_component::IndexPath>,
+    rows: Vec<SwitcherRow>,
+    theme: Theme,
+}
+
+impl SwitcherDelegate {
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    rows: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    /// Refresh the snapshot from the view and return the selected row path.
+    pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
+        self.rows = view
+            .state
+            .pages
+            .pages()
+            .iter()
+            .map(|page| SwitcherRow {
+                title: page.title.clone(),
+                plugin: page.owns_input(),
+            })
+            .collect();
+        self.theme = view.state.theme();
+        let selected = view.state.switcher.unwrap_or(0);
+        self.selected = (!self.rows.is_empty())
+            .then(|| gpui_component::IndexPath::new(selected.min(self.rows.len() - 1)));
+        self.selected
+    }
+}
+
+impl ListDelegate for SwitcherDelegate {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.rows.get(ix.row)?;
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_size(px(13.5))
+                    .text_color(color(if selected {
+                        theme.item_selected_text
+                    } else {
+                        theme.item_text
+                    }))
+                    .text_ellipsis()
+                    .child(row.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child(if row.plugin { "插件窗口" } else { "宿主" }.to_string()),
+            );
+        Some(
+            ListItem::new(format!("switcher-{}", ix.row))
+                .min_w(px(0.0))
+                .h(px(ROW_HEIGHT))
+                .px(px(INPUT_PADDING_X))
+                .py(px(0.0))
+                .child(content),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let index = ix.row;
+        let view = self.view.clone();
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.state.activate_page(index);
+                view.state.close_switcher();
+                view.refresh_idle();
+                view.sync_window_size(window);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+}
+
 /// The settings rows as a gpui-kit List (wave 2b). Selection highlight and
 /// keyboard navigation come from the component; clicking a row triggers the
 /// setting directly - the settings page is "click to toggle", not
@@ -3250,86 +3594,6 @@ impl ListDelegate for PluginManagerDelegate {
     }
 }
 
-/// One plugin-shortcut row: the action on the left, its effective chord and
-/// where that chord came from on the right.
-fn hotkey_row(
-    record: &crate::plugin_hotkeys::HotkeyRecord,
-    plugin_name: &str,
-    selected: bool,
-    theme: Theme,
-) -> gpui::Div {
-    let title = if record.title.is_empty() {
-        record.action.clone()
-    } else {
-        record.title.clone()
-    };
-    let (value, value_color) = if let Some(error) = &record.error {
-        (error.clone(), theme.accent)
-    } else {
-        match record
-            .key
-            .as_deref()
-            .and_then(|raw| raw.parse::<flint_config::Chord>().ok())
-            .map(|chord| chord.display())
-        {
-            Some(chord) => (
-                format!("{} · {}", chord, record.source.label()),
-                if selected {
-                    theme.accent
-                } else {
-                    theme.item_subtitle
-                },
-            ),
-            None => ("未启用".to_string(), theme.item_subtitle),
-        }
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .h(px(ROW_HEIGHT))
-        .px(px(INPUT_PADDING_X))
-        .when(selected, |el| el.bg(color(theme.item_selected_bg)))
-        .when(!selected, |el| {
-            el.hover(move |style| style.bg(color(theme.item_selected_bg)))
-        })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(color(if selected {
-                            theme.item_selected_text
-                        } else {
-                            theme.item_text
-                        }))
-                        .text_ellipsis()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(color(theme.hint_text))
-                        .text_ellipsis()
-                        .child(format!("{plugin_name} · {}", record.action)),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .max_w(px(320.0))
-                .overflow_hidden()
-                .text_size(px(12.0))
-                .text_color(color(value_color))
-                .text_ellipsis()
-                .child(value),
-        )
-}
-
 /// GPUI also delivers key-down events for modifier keys themselves; while a
 /// chord is being captured those are not the chord's key half.
 fn is_modifier_key(key: &str) -> bool {
@@ -3383,24 +3647,6 @@ fn chord_from_parts(
         modifiers,
         key: key.to_ascii_lowercase(),
     })
-}
-
-/// Visible slice of the plugin-shortcut list: keeps the selected row inside
-/// the window and scrolls no further than the end.
-fn hotkey_window(len: usize, selected: usize, scroll: usize) -> (usize, usize) {
-    if len == 0 {
-        return (0, 0);
-    }
-    let selected = selected.min(len - 1);
-    let mut start = scroll.min(len - 1);
-    if selected < start {
-        start = selected;
-    }
-    if selected >= start + MAX_HOTKEY_VISIBLE_ROWS {
-        start = selected + 1 - MAX_HOTKEY_VISIBLE_ROWS;
-    }
-    start = start.min(len.saturating_sub(MAX_HOTKEY_VISIBLE_ROWS));
-    (start, (start + MAX_HOTKEY_VISIBLE_ROWS).min(len))
 }
 
 /// A plugin group header. Deliberately small and quiet: it marks where one
@@ -4178,10 +4424,10 @@ impl LauncherView {
             6 => {
                 self.hotkey_panel = Some(HotkeyPanel {
                     selected: 0,
-                    scroll: 0,
                     capturing: false,
                     message: None,
                 });
+                self.hotkey_scroll_to_top = true;
             }
             _ => {}
         }
@@ -4382,10 +4628,9 @@ impl LauncherView {
                     let next =
                         (selected as i32 + delta).clamp(0, records.len() as i32 - 1) as usize;
                     if let Some(panel) = self.hotkey_panel.as_mut() {
-                        let (start, _) = hotkey_window(records.len(), next, panel.scroll);
                         panel.selected = next;
-                        panel.scroll = start;
                     }
+                    self.sync_hotkey_selection(window, cx);
                 }
             }
             "enter" => {
@@ -4417,6 +4662,24 @@ impl LauncherView {
         self.sync_window_size(window);
         cx.notify();
         true
+    }
+
+    /// Mirror a keyboard selection move into the hotkey kit List, scrolling
+    /// just enough to bring the selected row into view.
+    fn sync_hotkey_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.hotkey_list.clone() else {
+            return;
+        };
+        let Some(selected) = self.hotkey_panel.as_ref().map(|panel| panel.selected) else {
+            return;
+        };
+        list.update(cx, |list, cx| {
+            let ix = list.delegate().position_of(selected);
+            list.set_selected_index(ix, window, cx);
+            if let Some(ix) = ix {
+                list.scroll_to_item(ix, gpui::ScrollStrategy::Nearest, window, cx);
+            }
+        });
     }
 
     /// Mirror a keyboard selection move into the kit List, scrolling just
@@ -6676,19 +6939,5 @@ mod tests {
         assert!(is_modifier_key("alt"));
         assert!(!is_modifier_key("v"));
         assert!(!is_modifier_key("space"));
-    }
-
-    #[test]
-    fn hotkey_window_keeps_the_selection_visible() {
-        assert_eq!(hotkey_window(0, 0, 0), (0, 0));
-        let (start, end) = hotkey_window(12, 0, 5);
-        assert_eq!(start, 0);
-        assert!(end <= MAX_HOTKEY_VISIBLE_ROWS);
-        let (start, end) = hotkey_window(12, 11, 0);
-        assert_eq!(end, 12);
-        assert!(start > 0);
-        assert!(end - start <= MAX_HOTKEY_VISIBLE_ROWS);
-        // Scrolling stays clamped to the list length.
-        assert_eq!(hotkey_window(3, 2, 99), (0, 3));
     }
 }
