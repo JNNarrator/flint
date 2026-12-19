@@ -313,7 +313,7 @@ crates/
   flint-platform/   平台边界：扫描、数据目录、单实例锁、原生窗口
   flint-host/       Provider 注册表、查询引擎、能力网关、审计
   flint-config/     TOML 配置、快捷键解析与匹配
-  flint-ui/         主题、视图状态机、GPUI 窗口、gpui-kit 组件桥接（Root/List/Input/Editor/AlertDialog）、Lucide 图标、热键、双击 Shift
+  flint-ui/         主题、视图状态机、GPUI 窗口、gpui-kit 组件桥接（Root/List/Tree/Input/Editor/TabBar/Kbd/Tag/AlertDialog）、Lucide 图标、热键、双击 Shift
   flint-app/        flint 命令行
 plugins/
   flint-plugin-files/  内置文件搜索插件（Provider 参考实现）
@@ -327,6 +327,7 @@ spikes/             一次性可行性验证（独立 crate，不参与主构建
 1. `flint-core` 不认识 GPUI，也不认识 Win32/Cocoa，只依赖 `flint-protocol`。
 2. 插件永远不直接操作 OS，只能通过 `Provider` 返回数据、向宿主申请能力。
 3. `CapabilityGate` 是高危操作的唯一入口；`FsTrash`、`ShellExec` 每次执行都要逐次确认，安全模式下全部挂起。
+4. **UI 优先使用 gpui-kit**：新增或改动的界面优先用 gpui-kit 组件（Button / Input / Editor / List / Tree / TabBar / Kbd / Tag / AlertDialog / Notification 等），主题经 `theme_bridge` 单向桥接；只有宿主窗口层、kit 缺失组件或组件与窗口级交互冲突时才自绘，并在代码或文档里注明原因。详细约定与现状见 [docs/gpui-kit迁移.md](docs/gpui-kit迁移.md)。
 
 ## 构建与发布
 

@@ -1,6 +1,6 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-19（波次 7 已落地，待真机手测）
+> 最后更新：2026-12-19（波次 7 已落地；UI 优先使用 gpui-kit 已记为持续约定）
 >
 > 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
@@ -11,6 +11,27 @@
 - **主题方案 A**：Flint 深/浅主题保留为唯一来源，桥接层把色板映射成 kit 的 `ThemeColor`，单向映射；玻璃模式（frosted/glass 是窗口级 NSVisualEffectView）组件不管。
 - **编辑器方案 A**：`EditorState` 接管文本所有权，`EditorModel` 降级为高亮提供者（波次 4，见下）。
 - **GPUI 升级节奏**听 gpui-kit 的。
+
+## 持续约定：UI 优先使用 gpui-kit（2026-12-19 起）
+
+- **默认用 kit**：新增或改动的界面优先用 gpui-kit 组件，不再手写可替代控件：
+  - 按钮 / 图标按钮 / chip → `Button`（`ghost`、`primary` 等，颜色在调用点用 Flint 主题色覆写）
+  - 单行输入 → `InputState` + `Input`（`InputEvent::Change` 同步回业务状态；`set_value` 避开 IME 组合）
+  - 代码 / JSON 编辑器 → `EditorState` + `Editor`
+  - 列表 / 设置 / 插件管理 / 结果列表 → `List` + `ListDelegate` + `ListItem`（分节用 `sections_count` / `render_section_header`）
+  - 树 → `Tree` + `TreeState` + `TreeItem`
+  - 页签 / 页面条 → `TabBar` + `Tab`；快捷键提示 → `Kbd`；徽章 / 状态标签 → `Tag`
+  - 确认 / 选择弹窗 → `AlertDialog`（或 `Dialog`）；通知 / toast → `Notification`
+  - 图标 → Lucide（`ui_icons` / `kit_assets`）
+  - 主题 → `theme_bridge::sync_if_changed` 单向映射，不用 kit 默认配色覆盖 Flint 主题
+- **什么时候允许自绘**：宿主窗口层（透明窗 / 拖动、Liquid Glass、系统应用图标、托盘与热键服务）；kit 没有对应组件，或组件与窗口级交互 / 按键捕获 / 焦点模型冲突；以及 kit 容器内的纯展示内容（行内容、详情字段、文本与提示文案）。自绘时保持 Flint 主题 token、键盘可达，并与相邻 kit 组件同一视觉密度，同时在代码注释或本文档里注明原因。
+- **实现约束（避免重复踩坑）**：
+  1. kit `List` 行必须等高；`ListItem` 已内建 hover / selected，不要再叠 `.hover`；delegate 内不读 state 实体，`confirm` 用 `cx.defer` / `window.defer` 回到视图。
+  2. `List` 根节点是 `size_full()`：放进定高页面列时必须外套 `flex_1 + min_h(0)`，否则会挤压头部、页签条和页脚（波次 7 设置页曾因此变矮并裁掉 TabBar 下划线）。
+  3. `TreeState::set_items` 会 `notify`，只能在 render 之外调用；`ListState::scroll_to_item` 也放进 `window.defer`。
+  4. `InputState::set_value` 不发 `Change`，且绝不在 `is_composing()` 时写值。
+  5. 不主动升级 gpui / gpui-component；升级跟随 gpui-kit，GPUI 固定 `=0.3.0`。构建/测试用 `RUSTUP_TOOLCHAIN=1.100.0`。
+- **2026-12-19 现状盘点**：启动器首页 / 设置 / 插件管理 / 附着插件页 / 页签条 / footer，以及插件窗口的工具栏、chip、徽章、列表、编辑器、JSON 树、通知、对话框和图标都已使用 gpui-kit。仍保留自绘的是有意为之的宿主 / 定制层：透明窗口 chrome 与玻璃遮罩、系统图标与托盘；插件窗自绘标题栏与双栏分隔条（窗口级拖动 + 双栏滚动联动）；附着插件页的只读列表 / 树预览（190px 固定高度降级展示，独立窗的树用 kit `Tree`）；窗口切换浮层与插件快捷键子页（小型弹层 / 按键捕获列表，行样式已对齐 kit 主题，后续扩展时可再迁 `ListDelegate`）；详情面板与通用文本 / 提示内容是布局而非控件。新功能按上面的默认规则走；这些例外在改动时按需补迁，不为了“清零自绘”而强行替换。
 
 ## 波次执行情况
 
@@ -94,6 +115,7 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
 3. `TreeState::set_items` 会 `cx.notify`，不能在 `render` 里调用（会重入绘制）；改在构造、timer tick、搜索按键与展开/折叠按钮回调里用 `refresh_tree_state` 重建，并用 `tree_dirty` / `tree_built_query` 避免每帧重建。
 4. 点击树节点由 kit Tree 自己切换展开并发出 `TreeEvent`，此时不要置 `tree_dirty`；否则每帧重建会重置选中并重新克隆文档。
 5. 结果列表的滚动复位（新查询/返回空闲）用 `window.defer` 调 `ListState::scroll_to_item`，避免在 `render` 中 notify；列表选中同步用 `set_selected_index`（不 notify）+ `scroll_to_item(..., Nearest)`。
+6. 定高页面列里的 kit `List` 必须包在 `flex_1 + min_h(0)` 容器内，否则 `size_full()` 的列表会挤压输入行、页签条和 footer；设置页曾因此比插件页矮、`TabBar` 下划线被裁掉（已修复）。
 
 **波次 7 真机手测清单（待执行）**：
 
