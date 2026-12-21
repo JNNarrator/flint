@@ -1,6 +1,6 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-19（波次 7 已落地；UI 优先使用 gpui-kit 已记为持续约定）
+> 最后更新：2026-12-21（波次 7 已落地；UI 优先使用 gpui-kit 已记为持续约定；macOS 27 毛玻璃确认由 GPUI 0.3.0 修复）
 >
 > 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
@@ -64,7 +64,7 @@
 | 4 | 编辑器（方案 A） | ✅ spike + 增量 1（`9aff06c`）+ 增量 2/3（`70adf2b`）落地：kit `Editor` 接管面板（-790 行）、closer 反缩进补齐（`InputEditsEvent` 后处理 + 纯函数单测）、双栏滚动跟随恢复（kit 滚动 API）、`Cmd+F`/`Esc` 走 kit action 分发。真机手测见波次 6（已修重入崩溃） |
 | 5 | `Root` / `Notification` / 插件窗 `Input` / `AlertDialog` / Lucide 图标 | ✅ 已随 v1.3.12 落地（2026-12-18） |
 | 6 | 启动器搜索框 → kit `Input`（`Tab` / `Delete` / 焦点 / 页面切换适配） | ✅ 已落地（2026-12-18，见下） |
-| 7 | 插件窗按钮/chip/徽章、页签条/页脚、附着页输入、结果列表、JSON 树 | ✅ 已落地（2026-12-19，见下；真机手测待执行） |
+| 7 | 插件窗按钮/chip/徽章、页签条/页脚、附着页输入、结果列表、JSON 树 | ✅ 已落地（2026-12-19，见下）；手测回归与后续修复见 `docs/进度与问题.md`（v1.3.13 / v1.3.14） |
 
 ## 波次 1+2 落地内容（`30de572`）
 
@@ -137,7 +137,7 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
 5. 结果列表的滚动复位（新查询/返回空闲）用 `window.defer` 调 `ListState::scroll_to_item`，避免在 `render` 中 notify；列表选中同步用 `set_selected_index`（不 notify）+ `scroll_to_item(..., Nearest)`。
 6. 定高页面列里的 kit `List` 必须包在 `flex_1 + min_h(0)` 容器内，否则 `size_full()` 的列表会挤压输入行、页签条和 footer；设置页曾因此比插件页矮、`TabBar` 下划线被裁掉（已修复）。
 
-**波次 7 真机手测清单（待执行）**：
+**波次 7 真机手测清单（已纳入 2026-12-18/19 多轮回归，保留作后续复查清单）**：
 
 - 启动器首页：鼠标悬停/点击行、↑↓ 跨页滚动、多来源分组 header、空闲「最近」header、空态「输入以开始搜索 / 没有匹配项」、结果很多时窗口高度不裁切。
 - 附着插件页：输入、IME 组合、撤销/选区、切页保留缓冲、点击空白回焦。

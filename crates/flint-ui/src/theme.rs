@@ -68,13 +68,14 @@ impl GlassMode {
 
     /// Panel alpha per mode.
     ///
-    /// Two hard constraints shaped these numbers:
+    /// Two hard constraints shape these numbers:
     ///
     /// 1. Solid must be fully opaque, or the "off" position is a lie.
-    /// 2. Text has to stay readable over a busy wallpaper. Measured by eye at
-    ///    0xA8 the underlying window's text was legible *through* the panel,
-    ///    which makes the launcher unusable - so translucency is a tint, not a
-    ///    window onto the desktop.
+    /// 2. Text has to stay readable over a busy wallpaper. Earlier values
+    ///    (frosted `0xE6`/`0xF0`) were chosen when GPUI's blur did not produce
+    ///    a backdrop on macOS 27: with real blur working again the tint is
+    ///    lowered enough for the blurred desktop to show through, while still
+    ///    keeping a dark/light wash behind the text.
     ///
     /// L3 lowers alpha slightly more than L2 because the light and shadow
     /// overlays add visual depth without adding opacity - the panel itself can
@@ -82,10 +83,10 @@ impl GlassMode {
     fn panel_alpha(self, appearance: Appearance) -> u32 {
         match (self, appearance) {
             (GlassMode::Solid, _) => 0xFF,
-            (GlassMode::Frosted, Appearance::Dark) => 0xE6,
-            (GlassMode::Frosted, Appearance::Light) => 0xF0,
-            (GlassMode::Glass, Appearance::Dark) => 0xC8,
-            (GlassMode::Glass, Appearance::Light) => 0xD6,
+            (GlassMode::Frosted, Appearance::Dark) => 0xD2,
+            (GlassMode::Frosted, Appearance::Light) => 0xE2,
+            (GlassMode::Glass, Appearance::Dark) => 0xBC,
+            (GlassMode::Glass, Appearance::Light) => 0xCE,
         }
     }
 }

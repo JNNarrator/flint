@@ -74,9 +74,15 @@ enum Command {
     /// Check GitHub for a newer release of Flint itself.
     Update {
         /// Download the installer and verify it, instead of only reporting.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "install")]
         download: bool,
+        /// Download, verify, replace this installation in place and restart.
+        #[arg(long)]
+        install: bool,
     },
+    /// Internal: swap in a staged update after the old process has exited.
+    #[command(name = "__apply-update", hide = true)]
+    ApplyUpdate { manifest: PathBuf },
     /// Move paths into the quarantine, with a preview and an undo record.
     Trash {
         paths: Vec<PathBuf>,
@@ -210,14 +216,24 @@ fn main() -> Result<()> {
             Command::Stats
         }
     };
-    match cli.command.unwrap_or(default_command) {
+    let command = cli.command.unwrap_or(default_command);
+    // The update helper runs from a copy inside the updates directory and must
+    // read its manifest before anything cleans that directory.
+    if !matches!(command, Command::ApplyUpdate { .. }) {
+        flint_host::self_update::cleanup_stale(&platform::data_dir());
+    }
+    match command {
         Command::Index {
             root,
             depth,
             max_entries,
         } => cmd_index(root, depth, max_entries),
         Command::Search { query, limit, json } => cmd_search(&query, limit, json),
-        Command::Update { download } => cmd_update(download),
+        Command::Update { download, install } => cmd_update(download, install),
+        Command::ApplyUpdate { manifest } => {
+            flint_host::self_update::run_helper(&manifest)?;
+            Ok(())
+        }
         Command::Stats => cmd_stats(),
         Command::Bench { iterations, query } => cmd_bench(iterations, query.as_deref()),
         Command::Plugin { action } => cmd_plugin(action),
@@ -331,11 +347,8 @@ fn start_index_watch(
     flint_platform::index_watch::IndexWatcher::new(index, roots).start(platform::index_path())
 }
 
-/// Report, and optionally download, a newer release.
-///
-/// Deliberately does not install: the bundle is ad-hoc signed, and an app
-/// that replaces itself has no way back if the write is interrupted.
-fn cmd_update(download: bool) -> Result<()> {
+/// Report, download, or install a newer release.
+fn cmd_update(download: bool, install: bool) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     println!("当前版本 {current}");
 
@@ -368,6 +381,28 @@ fn cmd_update(download: bool) -> Result<()> {
     println!("{}", release.html_url);
 
     let platform = flint_platform::platform_key();
+    if install {
+        if !cfg!(feature = "gui") {
+            println!("\n这个构建没有图形界面，无法原地替换并重启；请用 --download。");
+            return Ok(());
+        }
+        let Some(asset) = release.update_asset_for(platform) else {
+            println!("\n这个 release 没有适用于 {platform} 的可原地更新包。");
+            return Ok(());
+        };
+        println!("\n下载 {} 并原地更新…", asset.name);
+        // The restart should open the launcher, not replay `update --install`.
+        let launch_args = vec!["gui".to_string()];
+        flint_host::self_update::install(
+            &release,
+            platform,
+            &flint_platform::data_dir(),
+            &launch_args,
+        )?;
+        println!("更新已就绪，Flint 正在退出并启动新版本。");
+        return Ok(());
+    }
+
     let Some(asset) = release.asset_for(platform) else {
         println!("\n这个 release 没有适用于 {platform} 的安装包。");
         return Ok(());
@@ -375,7 +410,7 @@ fn cmd_update(download: bool) -> Result<()> {
 
     if !download {
         println!("\n下载：{}", asset.browser_download_url);
-        println!("（加 --download 可以直接下到 ~/Downloads 并校验）");
+        println!("（加 --download 下到 ~/Downloads 并校验；加 --install 原地替换并重启）");
         return Ok(());
     }
 

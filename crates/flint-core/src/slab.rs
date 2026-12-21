@@ -23,10 +23,11 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Bumped to 4 when pinyin aliases (ASCII spellings of Chinese app names) were
-/// added. An older index simply fails to load, which makes the app rebuild
-/// rather than silently lacking the new search terms.
-const MAGIC: &[u8; 8] = b"FLNTSLB5";
+/// Bumped to 6 when location ranking changed (mounted volumes are demoted and
+/// standard application directories are preferred). Earlier versions were 5
+/// for Windows paths and 4 for pinyin aliases. An older index fails to load,
+/// which makes the app rebuild rather than silently keeping stale scores.
+const MAGIC: &[u8; 8] = b"FLNTSLB6";
 /// One record per entry, written field by field, little-endian.
 const NODE_BYTES: usize = 20;
 
@@ -151,6 +152,12 @@ fn path_penalty(dir: &str) -> i16 {
     if dir.starts_with("/System/") {
         return HARD;
     }
+    // Mounted disk images (usually the installer DMG an app was downloaded
+    // in) and external volumes are real paths and stay searchable, but the
+    // copy installed on the local disk should outrank them.
+    if dir == "/Volumes" || dir.starts_with("/Volumes/") {
+        return SOFT;
+    }
     // Windows has the same trees under drive roots. Only the top of the drive
     // counts: `\Windows\` anywhere would also hit the Start Menu, which lives
     // under `Microsoft\Windows` and is exactly what someone is searching.
@@ -167,6 +174,42 @@ fn path_penalty(dir: &str) -> i16 {
     0
 }
 
+/// Bonus for applications that live where applications are actually installed.
+///
+/// The same bundle can exist in several places at once: `/Applications`, the
+/// DMG under `/Volumes`, a copy in Downloads, or a build output. Their name
+/// scores are identical, so without a location signal the tie falls to
+/// whichever path the scan saw first (often the mounted DMG). This lifts the
+/// installed copy above the rest. It is deliberately small: it should break
+/// ties and favour real installs without letting a weak match in
+/// `/Applications` beat a much better name match elsewhere.
+fn app_location_bonus(dir: &str) -> i16 {
+    const BONUS: i16 = 30;
+
+    if dir == "/Applications" || dir.starts_with("/Applications/") {
+        return BONUS;
+    }
+    // Per-user installs live in ~/Applications (and its subfolders).
+    if let Some(rest) = dir.strip_prefix("/Users/")
+        && let Some((_user, remainder)) = rest.split_once('/')
+        && (remainder == "Applications" || remainder.starts_with("Applications/"))
+    {
+        return BONUS;
+    }
+    // Windows installs show up as Start Menu shortcuts or binaries under
+    // Program Files, whatever drive letter they sit on.
+    let lower = dir.to_ascii_lowercase();
+    if lower.contains(r"\start menu\programs")
+        || lower.contains(r"\program files\")
+        || lower.ends_with(r"\program files")
+        || lower.contains(r"\program files (x86)\")
+        || lower.ends_with(r"\program files (x86)")
+    {
+        return BONUS;
+    }
+    0
+}
+
 #[derive(Debug, Default)]
 pub struct SlabIndex {
     nodes: Vec<u8>,
@@ -177,6 +220,9 @@ pub struct SlabIndex {
     /// dir id -> ranking penalty. Computed once when the directory is interned
     /// so the hot loop pays a single array read instead of re-parsing a path.
     dir_penalty: Vec<i16>,
+    /// dir id -> app-only bonus for standard install locations. Derived from
+    /// the directory string, so it is recomputed on load, not persisted.
+    dir_app_bonus: Vec<i16>,
     dir_ids: rustc_hash::FxHashMap<Box<str>, u32>,
     stats: SlabStats,
     kind_at: Vec<Kind>,
@@ -386,6 +432,7 @@ impl SlabIndex {
         self.dirs.extend_from_slice(key.as_bytes());
         self.dir_spans.push((offset, key.len() as u32));
         self.dir_penalty.push(path_penalty(&key));
+        self.dir_app_bonus.push(app_location_bonus(&key));
         self.dir_ids.insert(key.into_owned().into_boxed_str(), id);
         id
     }
@@ -452,6 +499,7 @@ impl SlabIndex {
             let mut score = base as f32;
             if self.kind(node) == Kind::App {
                 score += 120.0;
+                score += self.dir_app_bonus[self.parent(node) as usize] as f32;
             }
             score -= self.dir_penalty[self.parent(node) as usize] as f32;
             hits.push(Hit { node, score });
@@ -590,7 +638,12 @@ impl SlabIndex {
         // "Google Chrome.app", so the type bonus has to be decisive.
         let kind = self.kind(node);
         match kind {
-            Kind::App => score += 120.0,
+            Kind::App => {
+                score += 120.0;
+                // Prefer the installed copy over the same app on a mounted
+                // disk image or in a download/build directory.
+                score += self.dir_app_bonus[self.parent(node) as usize] as f32;
+            }
             Kind::Dir => score += 4.0,
             Kind::File => {}
         }
@@ -786,17 +839,21 @@ impl SlabIndex {
 
         let mut dir_spans = Vec::with_capacity(dir_count);
         let mut dir_penalty = Vec::with_capacity(dir_count);
+        let mut dir_app_bonus = Vec::with_capacity(dir_count);
         let mut dir_ids = rustc_hash::FxHashMap::default();
         for id in 0..dir_count {
             let offset = read_u32(&mut r)?;
             let len = read_u32(&mut r)?;
             let mut buf = [0u8; 2];
             r.read_exact(&mut buf)?;
+            let mut bonus = 0;
             if let Ok(text) = std::str::from_utf8(&dirs[offset as usize..(offset + len) as usize]) {
                 dir_ids.insert(text.to_string().into_boxed_str(), id as u32);
+                bonus = app_location_bonus(text);
             }
             dir_spans.push((offset, len));
             dir_penalty.push(i16::from_le_bytes(buf));
+            dir_app_bonus.push(bonus);
         }
 
         let mut kind_at = Vec::with_capacity(count);
@@ -831,6 +888,7 @@ impl SlabIndex {
             dirs,
             dir_spans,
             dir_penalty,
+            dir_app_bonus,
             dir_ids,
             stats: SlabStats {
                 nodes: count,
@@ -857,6 +915,7 @@ impl SlabIndex {
             + self.names.len()
             + self.dirs.len()
             + self.dir_spans.len() * 10
+            + self.dir_app_bonus.len() * 2
             + self.kind_at.len()
             + self.names_lower.len()
             + self.name_offsets.len() * 4
@@ -920,6 +979,21 @@ mod tests {
         );
         assert_eq!(path_penalty(r"D:\proj\Windows\out"), 0);
         assert_eq!(path_penalty(r"C:\$Recycle.BIN\S-1-5-21"), windows);
+    }
+
+    #[test]
+    fn standard_app_locations_get_a_bonus() {
+        let applications = app_location_bonus("/Applications");
+        assert!(applications > 0);
+        assert_eq!(app_location_bonus("/Applications/Utilities"), applications);
+        assert_eq!(app_location_bonus("/Users/x/Applications"), applications);
+        assert!(
+            app_location_bonus(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Start Menu\Programs")
+                > 0
+        );
+        assert!(app_location_bonus(r"C:\Program Files\ZCode") > 0);
+        assert_eq!(app_location_bonus("/Users/x/Downloads"), 0);
+        assert_eq!(app_location_bonus("/Volumes/ZCode 4.2.1-arm64"), 0);
     }
 
     #[test]
@@ -1065,6 +1139,45 @@ mod tests {
         nodes.sort_unstable();
         nodes.dedup();
         assert_eq!(nodes.len(), before, "duplicate nodes in {hits:?}");
+    }
+
+    #[test]
+    fn the_installed_app_outranks_a_mounted_volume_copy() {
+        let mut index = SlabIndex::new();
+        // The mounted DMG was scanned first; node order alone would pick it.
+        let volume = index.intern_dir(Path::new("/Volumes/ZCode 4.2.1-arm64"));
+        let applications = index.intern_dir(Path::new("/Applications"));
+        index.push(volume, Kind::App, "ZCode.app");
+        index.push(applications, Kind::App, "ZCode.app");
+        index.finalize();
+
+        let hits = index.search("zcode", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            index.path(hits[0].node),
+            PathBuf::from("/Applications/ZCode.app")
+        );
+        assert_eq!(
+            index.path(hits[1].node),
+            PathBuf::from("/Volumes/ZCode 4.2.1-arm64/ZCode.app")
+        );
+    }
+
+    #[test]
+    fn applications_rank_above_downloaded_copies() {
+        let mut index = SlabIndex::new();
+        let downloads = index.intern_dir(Path::new("/Users/x/Downloads"));
+        let applications = index.intern_dir(Path::new("/Applications"));
+        index.push(downloads, Kind::App, "ZCode.app");
+        index.push(applications, Kind::App, "ZCode.app");
+        index.finalize();
+
+        let hits = index.search("zcode", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            index.path(hits[0].node),
+            PathBuf::from("/Applications/ZCode.app")
+        );
     }
 
     #[test]

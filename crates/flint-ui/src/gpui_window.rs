@@ -279,11 +279,11 @@ pub struct LauncherView {
     plugins_page_active: bool,
     /// Outcome of the background release check, drained by the controller.
     update_rx: Option<std::sync::mpsc::Receiver<flint_host::update::Outcome>>,
-    /// A newer Flint release asking whether to download its installer.
+    /// A newer Flint release asking whether to install its update.
     update_prompt: Option<UpdatePrompt>,
-    /// A downloaded installer being fetched/verified off the main thread.
-    update_download_rx:
-        Option<std::sync::mpsc::Receiver<Result<flint_host::update::Downloaded, String>>>,
+    /// A self-update being downloaded, staged and handed to the restart
+    /// helper off the main thread.
+    update_download_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// When the current notice stops being useful.
     notice_until: Option<std::time::Instant>,
     /// A font size being typed on the settings page: the row and the digits
@@ -1052,9 +1052,9 @@ impl LauncherView {
         version_is_newer(&entry.version, &info.version).then(|| entry.clone())
     }
 
-    /// Fetch the new release's installer in the background, verify it and
-    /// show it in the file manager. The launcher never replaces its own
-    /// bundle: an ad-hoc signed app swapping itself can leave no way back.
+    /// Download and verify the new release, stage it beside the current
+    /// installation and launch the helper that swaps it in after this process
+    /// exits. The controller quits when the worker reports success.
     fn start_update_download(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.update_prompt.take() else {
             return;
@@ -1065,13 +1065,21 @@ impl LauncherView {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_download_rx = Some(rx);
-        self.notify(format!("正在下载 Flint {}…", prompt.latest));
+        self.notify(format!("正在下载并准备 Flint {}…", prompt.latest));
         let platform = flint_platform::platform_key();
+        let release = prompt.release;
+        // Keep the way Flint was started (`gui`, or `gui --autostart` when it
+        // was launched at login) so the new process behaves the same way.
+        let mut launch_args: Vec<String> = std::env::args().skip(1).collect();
+        if launch_args.is_empty() {
+            launch_args.push("gui".to_string());
+        }
         std::thread::spawn(move || {
-            let result = flint_host::update::download_installer(
-                &prompt.release,
+            let result = flint_host::self_update::install(
+                &release,
                 platform,
-                &flint_platform::downloads_dir(),
+                &flint_platform::data_dir(),
+                &launch_args,
             )
             .map_err(|error| error.to_string());
             let _ = tx.send(result);
@@ -6639,35 +6647,24 @@ fn controller_tick(
             }
         });
         if let Some(result) = download_result {
-            state.view.update(cx, |view, cx| {
-                match result {
-                    Ok(downloaded) => {
-                        // Say what happened, not what was meant to happen:
-                        // the old message claimed the folder was opened
-                        // whether or not the reveal worked. The reveal runs
-                        // off the UI thread (`off_ui_thread`), so its result
-                        // is logged rather than guessed at here.
-                        let name = downloaded
-                            .path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let saved = if downloaded.verified {
-                            format!("已下载并校验：{name}")
-                        } else {
-                            format!("已下载：{name}（无校验文件，仅靠 HTTPS）")
-                        };
-                        off_ui_thread("reveal-download", move || {
-                            if let Err(error) = flint_platform::reveal_path(&downloaded.path) {
-                                tracing::debug!(target: "flint", %error, "downloaded installer folder not revealed");
-                            }
-                        });
-                        view.notify(format!("{saved}，在「下载」文件夹里，运行它即可升级"));
-                    }
-                    Err(error) => view.notify(format!("更新下载失败：{error}")),
+            match result {
+                Ok(()) => {
+                    state.view.update(cx, |view, cx| {
+                        view.notify("更新已下载并校验，正在替换并重启…");
+                        cx.notify();
+                    });
+                    // The helper is already waiting for this PID to exit; it
+                    // swaps the staged version in and starts it.
+                    cx.quit();
+                    return;
                 }
-                cx.notify();
-            });
+                Err(error) => {
+                    state.view.update(cx, |view, cx| {
+                        view.notify(format!("更新失败：{error}"));
+                        cx.notify();
+                    });
+                }
+            }
         }
     }
 
@@ -6981,7 +6978,7 @@ fn prompt_alert(
                     .text_size(px(11.0))
                     .text_color(color(theme.hint_text))
                     .child(
-                        "下载到「下载」文件夹并校验，随后手动安装；Flint 不会替换自身。"
+                        "下载并按 SHA256 校验后，替换当前版本并自动重启；新版本启动失败会恢复旧版本。"
                             .to_string(),
                     ),
             );
@@ -6992,7 +6989,7 @@ fn prompt_alert(
                 .description(format!("{current} → {latest}"))
                 .width(px(520.0))
                 .show_cancel(true)
-                .ok_text("下载安装包")
+                .ok_text("下载并重启")
                 .cancel_text("稍后")
                 .child(body)
                 .on_ok(move |_event, window, cx| {

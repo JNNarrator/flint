@@ -22,7 +22,7 @@
 
 - **全盘索引**：字符串池 + 定长记录表，每条约 54 字节；建库一次，之后查询全在内存里完成。
 - **两条查询路径**：1–2 个 ASCII 字符走前缀索引（二分查找），其余走 SIMD 子串预筛 + 模糊打分。p95 0.28 ms，远在单帧之内。
-- **应用优先 + 位置惩罚**：按所在目录扣分，`~/.cache/puppeteer/chrome` 不会挤掉 `Google Chrome.app`。
+- **应用优先 + 位置优先**：标准安装位置（`/Applications`、`~/Applications`、Windows 开始菜单 / Program Files）里的应用获得加分，`/Volumes` 挂载卷和 `.cache` / `/Library` 等目录降权——安装盘 DMG 里的同名副本不会挤掉已安装的版本，`~/.cache/puppeteer/chrome` 也不会挤掉 `Google Chrome.app`。
 - **中文名与拼音**：应用的中文显示名和它的全拼 / 首字母都进别名——搜「微信」、`wei`、`weixin`、`wx` 都能把 WeChat.app 排第一。
 - **关键词作用域**：`f chrome` 只在「文件与应用」插件里搜。关键词后必须有空格。
 - **多来源合并**：多个插件的结果按分数合并；来源超过一个时自动加分组标题。
@@ -37,9 +37,9 @@
 - **窗口条**：搜索框下方一行，列出所有打开的窗口，可点击切换、`⌘1..9` 切换、`⌘W` 关闭。
 - **窗口切换器** `⌘⇧P`：一个列表看全所有窗口，`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
-- 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。
+- 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。macOS 上后两档使用系统 `NSVisualEffectView` 模糊（GPUI 0.3.0 已适配 macOS 27，图层树确认有 `CABackdropLayer`），叠加层只负责液态玻璃的光影线索。
 - 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作。
-- 应用显示真实图标：macOS 直接解析 `.icns`，Windows 经 shell 取 `.exe` / `.lnk` 的图标（后台线程提取并缓存）；其余文件按类型用 Lucide 字形。
+- 应用显示真实图标：macOS 直接解析 `.icns`，Windows 经 shell 取 `.exe` / `.lnk` / `.appref-ms` 的图标（后台线程提取并缓存）；其余文件按类型用 Lucide 字形。
 
 ### <img src="packaging/icons/ui-light/keyboard-96.png" width="20" align="center"> 唤出
 
@@ -47,7 +47,7 @@
 - **双击 `Shift` 呼出**（Windows）：不占任何快捷键。
 - **单实例**：重复启动不会开第二个窗口，而是把已有窗口叫出来。
 - **托盘图标**：菜单栏常驻火焰标志，右键菜单可显示窗口、打开插件管理或退出。热键被别的软件抢走时，至少还有地方能点。
-- 两个平台都用原生显示/隐藏，不最小化、不进 Dock / 任务栏。
+- 启动器主窗口在两个平台都用原生显示/隐藏，不最小化，也不占 Dock / 任务栏（声明 `standalone` 的独立插件窗口例外）。
 
 ### <img src="packaging/icons/ui-light/plugin-96.png" width="20" align="center"> 插件
 
@@ -62,9 +62,9 @@
 
 ### <img src="packaging/icons/ui-light/window-96.png" width="20" align="center"> 插件窗口
 
-插件不能画像素，只能返回结构化内容（文本 / 列表 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
+插件不能画像素，只能返回结构化内容（文本 / 列表 / 树 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
 
-- **两种呈现**：附着在启动器里，或开自己的 OS 窗口。设置里可切换，插件代码不用改。
+- **两种呈现**：附着在启动器里，或开自己的 OS 窗口，由插件清单的 `window` 字段决定（`attached` / `detached`）。
 - **窗口有自己的输入区**（gpui-kit `Input`：IME、选区、撤销、粘贴），和搜索框互不影响；点列表行/筛选/空白处后焦点自动回到输入框。
 - **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走；右上角图钉（Lucide `pin` / `pin-off`）可把窗口置顶。
 - 输入事件 80 ms 防抖后发给插件，传**全量文本**；插件慢或超时不闪屏，保留上一次结果。
@@ -85,7 +85,7 @@
 - 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
 - 每一次请求都进审计日志，**包括被拒绝的**。
 - 高风险能力（删除、执行命令）每次都要用户确认——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
-- 当前可用：`storage.kv`（插件私有键值存储，有大小上限）、`ui.window`。
+- 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
 
@@ -100,7 +100,7 @@
 - `executor.rs`：唯一动磁盘的模块，执行前**再查一遍**路径防护——计划是之前建的，不能假设它还有效。
 - `Journal`：撤销日志持久化，重启后仍可撤销。
 
-目前只接了 `fs.trash` 一个操作。命令行可以直接体验：
+能力侧已接入 `fs.trash` 与 `app.uninstall`（都走同一套 Plan → 隔离区 → 撤销日志）。命令行提供 `flint trash` / `flint undo` 体验：
 
 ```bash
 flint trash a.txt b.txt          # 只预览，不动文件
@@ -113,7 +113,7 @@ flint undo undo-1796348705       # 撤销
 
 ### <img src="packaging/icons/ui-light/config-96.png" width="20" align="center"> 配置
 
-- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、主题/玻璃、检查更新开关，以及编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）。
+- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
 - **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
 - 所有按键可改，界面里没有硬编码的键。
 - 缺项自动补默认值，升级后新功能不会因为老配置失效。
@@ -136,7 +136,7 @@ cargo build --release --features flint-app/gui
 
 | 操作 | macOS | Windows |
 | --- | --- | --- |
-| 唤起 | `⌘⇧Space` 或双击 `Shift` | `Ctrl+Shift+Space` 或双击 `Shift` |
+| 唤起 | `⌘⇧Space` | `Ctrl+Shift+Space` 或双击 `Shift` |
 | 搜索 | 直接打字 | 直接打字 |
 | 选择 | `↑` `↓` | `↑` `↓` |
 | 打开 | `⏎` | `Enter` |
@@ -145,21 +145,27 @@ cargo build --release --features flint-app/gui
 | 复制路径 | `⌘⇧C` | `Ctrl+Shift+C` |
 | 明暗 | `Tab` | `Tab` |
 | 玻璃档位 | `⌘G` | `Ctrl+G` |
+| 窗口切换器 | `⌘⇧P` | `Ctrl+Shift+P` |
+| 打开设置 | `⌘,` | `Ctrl+,` |
+| 关闭当前页面 | `⌘W` | `Ctrl+W` |
 | 返回上一层 / 隐藏 | `Esc` | `Esc` |
 | 退出 | `⌘Q` | `Ctrl+Q` |
 
-页脚显示的是你实际绑定的键，不是源码里写死的。
+页脚显示的是你实际绑定的键，不是源码里写死的。双击 `Shift` 仅在 Windows 提供；macOS 需要辅助功能权限，Flint 不申请，因此不启用。
 
 ## 配置
 
 首次运行生成 `~/Library/Application Support/Flint/config.toml`（Windows 为 `%APPDATA%\Flint\config.toml`）：
 
 ```toml
-appearance = "auto"          # auto | light | dark
+appearance = "auto"          # auto | light | dark（auto 目前等同 dark）
 glass      = "frosted"       # solid | frosted | glass
 hotkey     = "cmd+shift+space"   # Windows 默认 "ctrl+shift+space"
 roots      = []              # 空 = 平台默认
 exclude    = []
+check_updates = true         # 每日最多检查一次更新
+editor_font_size = 13
+tree_font_size   = 12
 
 [keys]
 open              = "enter"
@@ -170,9 +176,18 @@ move_up           = "up"
 move_down         = "down"
 dismiss           = "escape"
 quit              = "cmd+q"         # Windows: "ctrl+q"
+open_settings     = "cmd+,"         # Windows: "ctrl+,"
+close_page        = "cmd+w"         # Windows: "ctrl+w"
+switch_window     = "cmd+shift+p"   # Windows: "ctrl+shift+p"
 toggle_appearance = "tab"
 cycle_glass       = "cmd+g"         # Windows: "ctrl+g"
+
+[plugin_keys]
+# 插件全局快捷键覆盖：键为 "<插件 id>.<action>"
+# "dev.flint.clipboard.toggle" = "cmd+alt+v"   # Windows: "ctrl+alt+v"；"" 或 "none" 禁用
 ```
+
+（节选；其余缺项自动补默认值。）
 
 ## 插件开发
 
@@ -203,8 +218,10 @@ capabilities = ["ui.window", "storage.kv"]
 | `query` | 每次按键 |
 | `detail` | 用户按 `⌘⏎` |
 | `open_window` | 用户激活窗口条目 |
-| `window_event` | 窗口输入变化（80ms 防抖） |
+| `window_event` | 窗口输入变化（80ms 防抖）、列表/筛选/工具条动作、刷新与关闭 |
 | `close_window` | 窗口关闭 |
+| `clipboard_event` | 插件订阅 `clipboard.watch` 后，剪贴板变化时由宿主推送 |
+| `hotkey_event` | 插件注册的全局快捷键被按下 |
 
 ### 插件调宿主
 
@@ -218,7 +235,7 @@ capabilities = ["ui.window", "storage.kv"]
 
 ### 三条硬约束
 
-1. **插件不能碰像素**：只返回 `Text` / `List` / `Notice`，宿主渲染。
+1. **插件不能碰像素**：只返回 `Text` / `List` / `Tree` / `Notice`，宿主渲染。
 2. **插件不能直接动系统**：只能请求能力，宿主决定执不执行。
 3. **`query` 在每次按键时调用**：只做内存计算。
 
@@ -268,6 +285,18 @@ gpui-kit 默认资产只带 101 个组件图标；Flint 额外用到的 Lucide �
 
 GPUI 的图片是 **BGRA** 不是 RGBA。忘了换通道不会报错，只会把橙色火焰渲染成蓝色。
 
+## 检查更新
+
+```bash
+flint update              # 报告新版本、改动说明、下载地址
+flint update --download   # 下到 ~/Downloads 并校验 sha256
+flint update --install    # 下载、校验、替换当前安装并重启
+```
+
+界面里发现新版本时也会提示「下载并重启」：下载到数据目录的 `updates/`、按 `SHA256SUMS` 校验，然后由更新助手在当前进程退出后替换安装（macOS 替换整个 `.app`，Windows 从便携 zip 取 `flint.exe`），启动新版本并短暂确认它没有崩溃；失败则恢复备份并重新启动旧版本。macOS 需要安装位置可写（通常在「应用程序」），不在 `.app` 里运行或目录无写权限时会给出提示，不会动原文件。启动时会清理 `updates/` 里的旧下载与助手。`--install` 需要带 GUI 的构建（正式发布的包都带）；没有 GUI 的构建会提示改用 `--download`。
+
+每天最多查一次（GitHub 未认证 API 限 60 次/小时，而且每次启动都弹更新会让人直接关掉这个功能）。设置页可以关；`flint update` 是主动命令，任何时候都能用。
+
 ## 插件分发
 
 **没有插件商店。** 插件靠一份索引发现：索引是一个文件，指向每位作者自己的仓库。
@@ -287,16 +316,6 @@ flint plugin update
               把数据发到网上——确认框只能告诉你它要跑什么，
               拦不住命令本身的破坏力。
 ```
-### 检查更新
-
-```bash
-flint update              # 报告新版本、改动说明、下载地址
-flint update --download   # 下到 ~/Downloads 并校验 sha256
-```
-
-**只提示，不自动安装。** 应用是 ad-hoc 签名，让它替换自己的 bundle 风险太大——写到一半中断，用户手上就没有能修它的东西了。
-
-每天最多查一次（GitHub 未认证 API 限 60 次/小时，而且每次启动都弹更新会让人直接关掉这个功能）。设置页可以关；`flint update` 是主动命令，任何时候都能用。
 ### 为什么只存指针
 
 - **只有一个更新路径。** 代码在谁的仓库，更新就在谁那儿发版。
@@ -304,6 +323,7 @@ flint update --download   # 下到 ~/Downloads 并校验 sha256
 - **许可干净。** 别人的代码不进本仓库。
 
 详细规范见 [docs/插件分发规范.md](docs/插件分发规范.md)，索引在 [registry/](registry/)。
+
 ## 仓库结构
 
 ```text
@@ -311,7 +331,7 @@ crates/
   flint-protocol/   Spark Protocol：Item / Action / Detail / Capability / Risk
   flint-core/       纯逻辑：slab 索引、前缀视图、模糊排序、frecency
   flint-platform/   平台边界：扫描、数据目录、单实例锁、原生窗口
-  flint-host/       Provider 注册表、查询引擎、能力网关、审计
+  flint-host/       Provider 注册表、查询引擎、能力网关、审计、更新与原地自更新
   flint-config/     TOML 配置、快捷键解析与匹配
   flint-ui/         主题、视图状态机、GPUI 窗口、gpui-kit 组件桥接（Root/List/Tree/Input/Editor/TabBar/Kbd/Tag/AlertDialog）、Lucide 图标、热键、双击 Shift
   flint-app/        flint 命令行
@@ -333,8 +353,8 @@ spikes/             一次性可行性验证（独立 crate，不参与主构建
 
 ```bash
 # CI 在 macOS + Windows 上跑构建 / 测试 / clippy（-D warnings）
-cargo test --workspace
-cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
+RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
+RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
 ./scripts/package-macos.sh 1.0.0 target/release dist   # .app + .dmg

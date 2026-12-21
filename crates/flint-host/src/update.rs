@@ -123,6 +123,25 @@ impl Release {
             .find(|asset| asset.name.ends_with(wanted))
     }
 
+    /// The archive an in-place update unpacks.
+    ///
+    /// macOS uses the same DMG as the manual installer. Windows prefers the
+    /// portable zip because it contains the bare `flint.exe`: that can replace
+    /// either an NSIS-installed copy or a portable one without asking the
+    /// installer where Flint lives.
+    pub fn update_asset_for(&self, platform: &str) -> Option<&ReleaseAsset> {
+        if platform.starts_with("macos") {
+            self.asset_for(platform)
+        } else if platform.starts_with("windows") {
+            self.assets.iter().find(|asset| {
+                let name = asset.name.to_lowercase();
+                name.ends_with(".zip") && name.contains("windows")
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn checksums(&self) -> Option<&ReleaseAsset> {
         self.assets.iter().find(|asset| asset.name == "SHA256SUMS")
     }
@@ -194,6 +213,27 @@ pub fn download_installer(
     let asset = release
         .asset_for(platform)
         .ok_or_else(|| UpdateError::NoAsset(platform.to_string()))?;
+    download_asset(release, asset, dest_dir)
+}
+
+/// Download the archive an in-place update needs (see
+/// [`Release::update_asset_for`]) and verify it just like an installer.
+pub fn download_update_bundle(
+    release: &Release,
+    platform: &str,
+    dest_dir: &std::path::Path,
+) -> Result<Downloaded, UpdateError> {
+    let asset = release
+        .update_asset_for(platform)
+        .ok_or_else(|| UpdateError::NoAsset(platform.to_string()))?;
+    download_asset(release, asset, dest_dir)
+}
+
+fn download_asset(
+    release: &Release,
+    asset: &ReleaseAsset,
+    dest_dir: &std::path::Path,
+) -> Result<Downloaded, UpdateError> {
     std::fs::create_dir_all(dest_dir)?;
     let path = dest_dir.join(&asset.name);
     // curl leaves whatever it had fetched when the clock runs out. A half
@@ -350,6 +390,28 @@ mod tests {
                 .contains("SHA256")
         );
         assert!(release.asset_for("plan9-mips").is_none());
+    }
+
+    #[test]
+    fn the_self_update_archive_is_chosen_per_os() {
+        let release = release(
+            "v1.4.0",
+            &[
+                ("Flint-1.4.0.dmg", "https://example/dmg"),
+                ("Flint-1.4.0-windows-x64.zip", "https://example/zip"),
+                ("Flint-1.4.0-windows-x64-setup.exe", "https://example/exe"),
+                ("SHA256SUMS", "https://example/sums"),
+            ],
+        );
+        assert_eq!(
+            release.update_asset_for("macos-aarch64").unwrap().name,
+            "Flint-1.4.0.dmg"
+        );
+        assert_eq!(
+            release.update_asset_for("windows-x86_64").unwrap().name,
+            "Flint-1.4.0-windows-x64.zip"
+        );
+        assert!(release.update_asset_for("plan9-mips").is_none());
     }
 
     #[test]

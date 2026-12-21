@@ -24,6 +24,7 @@ pub mod quarantine;
 pub mod registry;
 pub mod registry_client;
 pub mod safety;
+pub mod self_update;
 pub mod sha256;
 pub mod sidecar;
 pub mod update;
