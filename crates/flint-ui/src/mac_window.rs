@@ -24,6 +24,7 @@
 use gpui::Window;
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
+use objc2_app_kit::NSWindowStyleMask;
 use objc2_foundation::{NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -217,6 +218,25 @@ pub fn hide_traffic_lights(window: &Window) -> bool {
             }
             let _: () = msg_send![button, setHidden: true];
         }
+    }
+    true
+}
+
+/// Make a window resizable by the user.
+///
+/// GPUI 0.3.0 drops `NSWindowStyleMask::Resizable` when `titlebar` is `None`
+/// (the detached plugin window path draws its own title bar), even though
+/// `WindowOptions::is_resizable` is true. The window still resizes
+/// programmatically, but AppKit gives no edge/corner resize handles, so the
+/// user cannot drag it larger or smaller. Add the missing style bit back.
+pub fn ensure_resizable(window: &Window) -> bool {
+    let native = ns_window(window);
+    if native.is_null() {
+        return false;
+    }
+    unsafe {
+        let mask: NSWindowStyleMask = msg_send![native, styleMask];
+        let _: () = msg_send![native, setStyleMask: mask | NSWindowStyleMask::Resizable];
     }
     true
 }

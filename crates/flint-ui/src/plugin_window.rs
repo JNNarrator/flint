@@ -2138,6 +2138,9 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         },
         move |window, cx| {
             window.activate_window();
+            // GPUI 0.3.0 leaves the Resizable style off titlebar-less windows;
+            // without it the custom-chrome plugin window has no resize handles.
+            crate::mac_window::ensure_resizable(window);
             // A new window wakes AppKit's touch bar finder again (macOS 27
             // bug: it crashes on the next window-activation churn). An
             // accessory launcher has no touch bar, so say so once more on

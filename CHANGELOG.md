@@ -1,10 +1,13 @@
 # 变更日志
 
-## 未发布 · 2026-12-21
+## 1.3.15 · 2026-12-21
+
+**原地自更新、macOS 27 毛玻璃可见、搜索优先标准安装位置；修复独立插件窗口无法缩放。**
 
 - **搜索结果优先级**：同名的多个应用（例如挂载在 `/Volumes/...` 的安装盘 DMG 副本和 `/Applications` 里的安装版）分数相同，以前由索引顺序决定先后。现在挂载卷降权，`/Applications`、`~/Applications` 以及 Windows 开始菜单 / Program Files 等标准安装位置里的应用获得小幅加分；索引格式升到 `FLNTSLB6`，旧索引自动重建。
 - **原地自更新**：新增 `flint-host::self_update`。`flint update --install` 与 GUI 更新提示（「下载并重启」）会下载并校验更新包（macOS DMG / Windows 便携 zip），暂存到安装位置同目录并核对版本；退出后由更新助手等待旧进程结束，备份旧版本、换入新版本并启动，观察启动失败则自动回滚并重启旧版本。macOS 用 `ditto` 复制 `.app`（不在 `.app` 内或目录不可写时报错且不动原文件），Windows 直接替换 `flint.exe`（NSIS 安装版与便携版通用）；`--download` 保留原行为，启动时清理 `updates/` 残留。
 - **macOS 27 毛玻璃**：确认 GPUI 0.3.0 的 `Blurred` 在 macOS 27 已生成带 `gaussianBlur` 的 `CABackdropLayer`（旧 0.2.2 的 `Selection` 材质才是失效根因）；调低 Frosted / Glass 面板染色 alpha（深色 0xD2 / 0xBC，浅色 0xE2 / 0xCE），让系统模糊可见并保持文字可读。
+- **独立插件窗口可缩放（macOS）**：GPUI 0.3.0 在 `titlebar: None` 时没有给窗口加 `NSWindowStyleMask::Resizable`，剪贴板、jsonfmt 等自绘标题栏的窗口无法拖动边缘调整大小。新增 `mac_window::ensure_resizable` 补回该样式位（Windows 由 GPUI 正常处理）。
 
 ## 1.3.14 · 2026-12-19
 

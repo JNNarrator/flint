@@ -299,6 +299,12 @@ pub fn hide_traffic_lights(_window: &Window) -> bool {
     false
 }
 
+/// GPUI already applies `is_resizable` on Windows, including titlebar-less
+/// windows; nothing to repair here.
+pub fn ensure_resizable(_window: &Window) -> bool {
+    true
+}
+
 /// The window level exists to keep the panel below the macOS input method's
 /// candidate window. Windows draws its candidates inside the app, so there is
 /// nothing to stay below.
