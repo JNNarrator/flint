@@ -2141,6 +2141,10 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
             // GPUI 0.3.0 leaves the Resizable style off titlebar-less windows;
             // without it the custom-chrome plugin window has no resize handles.
             crate::mac_window::ensure_resizable(window);
+            // This window draws its own title bar with minimize/close; AppKit's
+            // traffic lights would sit on top of the title text (the green
+            // zoom button lands on the first characters).
+            crate::mac_window::hide_traffic_lights(window);
             // A new window wakes AppKit's touch bar finder again (macOS 27
             // bug: it crashes on the next window-activation churn). An
             // accessory launcher has no touch bar, so say so once more on
