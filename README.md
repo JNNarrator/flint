@@ -245,7 +245,7 @@ capabilities = ["ui.window", "storage.kv"]
 插件不能直接动系统，只能请求：
 
 ```json
-{"method":"host","params":{"capability":"storage.kv","args":{"op":"set","key":"k","value":"v"}}}
+{"id":1,"method":"host","params":{"capability":"storage.kv","args":{"op":"set","key":"k","value":"v"}}}
 ```
 
 宿主按「解析能力名 → 查网关 → 执行 → 写审计」四步处理，每一步的拒绝都会进审计日志。
