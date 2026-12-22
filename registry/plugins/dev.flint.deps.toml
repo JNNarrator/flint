@@ -1,0 +1,23 @@
+schema = "flint-plugin/1"
+id = "dev.flint.deps"
+name = "依赖体检"
+summary = "检查 brew / npm -g / pip 的可升级包，显示当前 → 最新版本，复制升级命令。"
+repo = "https://github.com/JNNarrator/flint-plugin-deps"
+version = "0.1.1"
+release = "v0.1.1"
+commit = "5307300"
+protocol = 1
+license = "MIT"
+maintainer = "JNNarrator"
+capabilities = ["ui.window", "shell.exec", "clipboard.write"]
+
+# 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
+[[assets]]
+platform = "macos-aarch64"
+file = "dev.flint.deps-0.1.1-macos-universal.flintplugin"
+sha256 = "f0b36b05e660cfaeac21210b45bac6239fbdbf03a7742a536019ee72a067e0e3"
+
+[[assets]]
+platform = "macos-x86_64"
+file = "dev.flint.deps-0.1.1-macos-universal.flintplugin"
+sha256 = "f0b36b05e660cfaeac21210b45bac6239fbdbf03a7742a536019ee72a067e0e3"

@@ -1,0 +1,23 @@
+schema = "flint-plugin/1"
+id = "dev.flint.ports"
+name = "端口与进程"
+summary = "查看监听端口与占用进程；按 CPU 看进程，停止 / 重启 launchd 与 brew services 服务；每行可定位到程序。"
+repo = "https://github.com/JNNarrator/flint-plugin-ports"
+version = "0.2.0"
+release = "v0.2.0"
+commit = "6071226"
+protocol = 1
+license = "MIT"
+maintainer = "JNNarrator"
+capabilities = ["ui.window", "shell.exec", "process.kill", "clipboard.write"]
+
+# 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
+[[assets]]
+platform = "macos-aarch64"
+file = "dev.flint.ports-0.2.0-macos-universal.flintplugin"
+sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+
+[[assets]]
+platform = "macos-x86_64"
+file = "dev.flint.ports-0.2.0-macos-universal.flintplugin"
+sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"

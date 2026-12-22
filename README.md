@@ -51,12 +51,28 @@
 
 ### <img src="packaging/icons/ui-light/plugin-96.png" width="20" align="center"> 插件
 
-- **sidecar 进程**：插件是独立进程，JSON-RPC over stdio（4 字节大端长度前缀），单次调用 400 ms 超时。**任何语言都能写**。
+- **sidecar 进程**：插件是独立进程，JSON-RPC over stdio（4 字节大端长度前缀）。`query` 单次 400 ms 超时；打开窗口 3 s、窗口事件 40 s——权限确认要等用户读完提示。**任何语言都能写**。
 - **热插拔**：插件目录轮询（2 秒）。拖进去就加载，删掉就卸载，不重启。
 - **崩溃自动重启**：退避 1s→30s；连续失败 5 次才放弃。一个插件崩溃不影响启动器，也不影响别的插件。
 - **能力按插件隔离**：`CapabilityGate` 按插件 id 分桶；卸载或禁用时授权一起清掉。
 - 内置文件搜索和第三方插件走**同一个注册表**，没有两套加载路径。
 - **插件管理页**（搜「插件」）：打开时后台刷新 registry 清单，分「已安装 / 可安装」两组，搜索框过滤；`Enter` 安装 / 更新 / 启停，安装前先列权限确认；`⌘⌫` 或「移除」按钮删除。
+
+#### 插件目录
+
+索引在 [registry/](registry/)，`flint plugin search <关键词>` 可查。目前维护中的插件：
+
+| 插件 | 版本 | 做什么 |
+| --- | --- | --- |
+| **剪贴板** `dev.flint.clipboard` | 0.3.2 | 文字 / 图片历史，按来源筛选，可置顶窗口与独立全局快捷键 |
+| **JSON 格式化器** `dev.flint.jsonfmt` | 0.3.0 | 输入或打开 JSON，实时格式化成可折叠的树 |
+| **端口与进程** `dev.flint.ports` | 0.2.0 | 谁占用了端口；按 CPU 看进程；停止 / 重启 launchd 与 `brew services` 服务 |
+| **依赖体检** `dev.flint.deps` | 0.1.1 | 检查 brew / npm / pip 的可升级包，复制升级命令 |
+
+```bash
+flint plugin install dev.flint.ports
+flint plugin install dev.flint.deps
+```
 
 完整接口说明见 [docs/插件开发.md](docs/插件开发.md)。
 
@@ -84,7 +100,7 @@
 - 身份由**宿主指定**，插件不能在请求里自称是谁。
 - 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
 - 每一次请求都进审计日志，**包括被拒绝的**。
-- 高风险能力（删除、执行命令）每次都要用户确认——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
+- 高风险能力（删除、执行命令）默认每次都要用户确认，也可以对某个插件选「始终允许」——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
 - 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
@@ -113,7 +129,7 @@ flint undo undo-1796348705       # 撤销
 
 ### <img src="packaging/icons/ui-light/config-96.png" width="20" align="center"> 配置
 
-- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
+- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、插件窗口模式（附着 / 独立）、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
 - **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
 - 所有按键可改，界面里没有硬编码的键。
 - 缺项自动补默认值，升级后新功能不会因为老配置失效。
@@ -160,6 +176,7 @@ cargo build --release --features flint-app/gui
 ```toml
 appearance = "auto"          # auto | light | dark（auto 目前等同 dark）
 glass      = "frosted"       # solid | frosted | glass
+plugin_windows = "attached"  # attached | detached（插件清单可覆盖）
 hotkey     = "cmd+shift+space"   # Windows 默认 "ctrl+shift+space"
 roots      = []              # 空 = 平台默认
 exclude    = []
@@ -346,7 +363,7 @@ spikes/             一次性可行性验证（独立 crate，不参与主构建
 
 1. `flint-core` 不认识 GPUI，也不认识 Win32/Cocoa，只依赖 `flint-protocol`。
 2. 插件永远不直接操作 OS，只能通过 `Provider` 返回数据、向宿主申请能力。
-3. `CapabilityGate` 是高危操作的唯一入口；`FsTrash`、`ShellExec` 每次执行都要逐次确认，安全模式下全部挂起。
+3. `CapabilityGate` 是高危操作的唯一入口；`FsTrash`、`ShellExec` 等默认每次确认，用户可对某个插件选择「始终允许」；安全模式下全部挂起。
 4. **UI 优先使用 gpui-kit**：新增或改动的界面优先用 gpui-kit 组件（Button / Input / Editor / List / Tree / TabBar / Kbd / Tag / AlertDialog / Notification 等），主题经 `theme_bridge` 单向桥接；只有宿主窗口层、kit 缺失组件或组件与窗口级交互冲突时才自绘，并在代码或文档里注明原因。详细约定与现状见 [docs/gpui-kit迁移.md](docs/gpui-kit迁移.md)。
 
 ## 构建与发布
@@ -357,11 +374,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.0.0 target/release dist   # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.0.0      # zip + NSIS 安装器
+./scripts/package-macos.sh 1.3.15 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.3.15     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.0.0 && git push --tags
+git tag v1.3.15 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。

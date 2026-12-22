@@ -41,6 +41,36 @@
     },
     {
       "schema": "flint-plugin/1",
+      "id": "dev.flint.deps",
+      "name": "依赖体检",
+      "summary": "检查 brew / npm -g / pip 的可升级包，显示当前 → 最新版本，复制升级命令。",
+      "repo": "https://github.com/JNNarrator/flint-plugin-deps",
+      "version": "0.1.1",
+      "release": "v0.1.1",
+      "commit": "5307300",
+      "protocol": 1,
+      "license": "MIT",
+      "maintainer": "JNNarrator",
+      "capabilities": [
+        "ui.window",
+        "shell.exec",
+        "clipboard.write"
+      ],
+      "assets": [
+        {
+          "platform": "macos-aarch64",
+          "file": "dev.flint.deps-0.1.1-macos-universal.flintplugin",
+          "sha256": "f0b36b05e660cfaeac21210b45bac6239fbdbf03a7742a536019ee72a067e0e3"
+        },
+        {
+          "platform": "macos-x86_64",
+          "file": "dev.flint.deps-0.1.1-macos-universal.flintplugin",
+          "sha256": "f0b36b05e660cfaeac21210b45bac6239fbdbf03a7742a536019ee72a067e0e3"
+        }
+      ]
+    },
+    {
+      "schema": "flint-plugin/1",
       "id": "dev.flint.jsonfmt",
       "name": "JSON 格式化器",
       "summary": "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。独立窗口运行，左右分栏编辑 + 树。",
@@ -71,6 +101,37 @@
           "platform": "windows-x86_64",
           "file": "jsonfmt-0.3.0-windows-x86_64.flintplugin",
           "sha256": "62d5f69c95f8b43c7bffbb9aea3405002729ef5bdb16d681313c18c7733eed6d"
+        }
+      ]
+    },
+    {
+      "schema": "flint-plugin/1",
+      "id": "dev.flint.ports",
+      "name": "端口与进程",
+      "summary": "查看监听端口与占用进程；按 CPU 看进程，停止 / 重启 launchd 与 brew services 服务；每行可定位到程序。",
+      "repo": "https://github.com/JNNarrator/flint-plugin-ports",
+      "version": "0.2.0",
+      "release": "v0.2.0",
+      "commit": "6071226",
+      "protocol": 1,
+      "license": "MIT",
+      "maintainer": "JNNarrator",
+      "capabilities": [
+        "ui.window",
+        "shell.exec",
+        "process.kill",
+        "clipboard.write"
+      ],
+      "assets": [
+        {
+          "platform": "macos-aarch64",
+          "file": "dev.flint.ports-0.2.0-macos-universal.flintplugin",
+          "sha256": "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+        },
+        {
+          "platform": "macos-x86_64",
+          "file": "dev.flint.ports-0.2.0-macos-universal.flintplugin",
+          "sha256": "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
         }
       ]
     }
