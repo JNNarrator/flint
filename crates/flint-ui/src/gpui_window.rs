@@ -358,6 +358,12 @@ pub struct LauncherView {
     /// Prompts the host is waiting on. The host has no idea what a window is,
     /// so it hands them here and the controller loop picks them up.
     prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>>,
+    /// Set when a prompt is queued. The launcher's frame source stops while
+    /// it is hidden, so the watcher thread watches this and summons the
+    /// window: a plugin's own window can ask for a capability while the
+    /// launcher is not on screen, and an invisible dialog would leave the
+    /// plugin waiting for an answer nobody can give.
+    prompt_wake: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set when a prompt just appeared: the tick applies the window size
     /// the prompt needs (the modal panel is taller than the search row).
     focus_prompt: bool,
@@ -544,14 +550,21 @@ impl LauncherView {
         // prompt. Nothing in the host crate knows this window exists.
         let prompts: std::sync::Arc<std::sync::Mutex<Vec<flint_host::ConfirmationRequest>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let prompt_wake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let queue = prompts.clone();
+            let wake = prompt_wake.clone();
             host.set_confirmer(std::sync::Arc::new(
                 move |request: flint_host::ConfirmationRequest| {
                     queue
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(request);
+                    // The launcher may be hidden with a plugin window on
+                    // screen; its frame source is stopped, so the watcher
+                    // thread has to bring the window up before the tick can
+                    // show the dialog.
+                    wake.store(true, std::sync::atomic::Ordering::Relaxed);
                 },
             ));
         }
@@ -661,6 +674,7 @@ impl LauncherView {
             font_edit: None,
             focus_prompt: false,
             prompts,
+            prompt_wake,
             detached: Vec::new(),
             plugin_hotkeys,
             hotkey_panel: None,
@@ -6086,6 +6100,7 @@ pub fn run(
                         use tray_icon::menu::MenuEvent;
 
                         let native = crate::mac_window::native_handle(window);
+                        let prompt_wake = view.read(cx).prompt_wake.clone();
                         let show_rx = show_rx;
                         std::thread::Builder::new()
                             .name("flint-watcher".to_string())
@@ -6122,6 +6137,17 @@ pub fn run(
                                         .lock()
                                         .map(|rx| rx.try_recv().is_ok())
                                         .unwrap_or(false)
+                                    {
+                                        summon_now = true;
+                                    }
+
+                                    // A capability prompt queued while the
+                                    // launcher was hidden (a plugin's own
+                                    // window asked for it): the tick is not
+                                    // running, so the window has to be shown
+                                    // for the dialog to be visible.
+                                    if prompt_wake
+                                        .swap(false, std::sync::atomic::Ordering::Relaxed)
                                     {
                                         summon_now = true;
                                     }
@@ -6287,8 +6313,26 @@ fn controller_tick(
         window.focus(&handle, cx);
     }
 
+    // Host confirmations: the worker pushed a request; show it as the modal
+    // prompt, one at a time - the prompt UI is single-request. Drained before
+    // the show/hide split because a plugin window can raise a prompt while
+    // the launcher is hidden: waiting for a summon nobody asked for leaves
+    // the plugin blocked on a dialog that is not on screen.
+    let prompt_raised = state.view.update(cx, |view, cx| {
+        if view.state.prompt.is_none()
+            && let Some(request) = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            view.state.prompt = Some(request);
+            view.focus_prompt = true;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    });
+
     // A prompt that just appeared needs the taller modal window; the flag
-    // is set by the prompt drain below, the size applies on this frame.
+    // is set by the drain above, the size applies on this frame.
     let prompt_just_shown = state
         .view
         .update(cx, |view, _cx| std::mem::take(&mut view.focus_prompt));
@@ -6476,18 +6520,6 @@ fn controller_tick(
             cx.notify();
         });
     }
-
-    // Host confirmations: the worker pushed a request; show it as the modal
-    // prompt, one at a time - the prompt UI is single-request.
-    state.view.update(cx, |view, cx| {
-        if view.state.prompt.is_none()
-            && let Some(request) = view.prompts.lock().unwrap_or_else(|e| e.into_inner()).pop()
-        {
-            view.state.prompt = Some(request);
-            view.focus_prompt = true;
-            cx.notify();
-        }
-    });
 
     // Forget detached windows that closed themselves; the strip would keep
     // offering dead tabs forever otherwise.
@@ -6679,6 +6711,19 @@ fn controller_tick(
         // lose focus to the launcher on the next summon.
         if crate::mac_window::is_visible(window) {
             reconcile_prompt_dialog(state, window, cx, false);
+        } else if prompt_raised {
+            // A plugin window can ask for a high-risk capability while the
+            // launcher is hidden (the plugin's own window is the one on
+            // screen). The dialog lives over the launcher, so bring it up
+            // like a summon - with the same guard against the activation
+            // churn being read as a click-away.
+            let _ = crate::mac_window::take_click_away();
+            state.view.update(cx, |view, _cx| {
+                view.pending_show = true;
+                view.has_been_active = true;
+                view.suppress_hide_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
+            });
         }
         rearm(state, window);
         return;

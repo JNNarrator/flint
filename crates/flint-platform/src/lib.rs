@@ -1006,6 +1006,31 @@ pub struct CommandOutput {
 /// with it; the tail beyond this is dropped and the truncation is reported.
 pub const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 
+/// Read a pipe to EOF, keeping at most [`MAX_COMMAND_OUTPUT`] bytes.
+///
+/// The rest is drained and dropped rather than left in the pipe: closing it
+/// early kills the writer with SIGPIPE. `ps -Ao ...` on a busy machine prints
+/// more than the cap, and the old code reported that SIGPIPE as "exit code -1"
+/// for a command that had answered fine.
+fn drain_pipe(mut pipe: impl std::io::Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = MAX_COMMAND_OUTPUT.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
 /// Run a program **without a shell**.
 ///
 /// No `sh -c`: a shell turns `args` into a language, and a prompt cannot show a
@@ -1021,7 +1046,6 @@ pub fn run_command(
     cwd: Option<&Path>,
     timeout: std::time::Duration,
 ) -> std::io::Result<CommandOutput> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
 
     let mut command = Command::new(program);
@@ -1038,30 +1062,8 @@ pub fn run_command(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let read = |pipe: Option<std::process::ChildStdout>| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe
-                    .take(MAX_COMMAND_OUTPUT as u64)
-                    .read_to_end(&mut buffer);
-            }
-            buffer
-        })
-    };
-    let err = |pipe: Option<std::process::ChildStderr>| {
-        std::thread::spawn(move || {
-            let mut buffer = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe
-                    .take(MAX_COMMAND_OUTPUT as u64)
-                    .read_to_end(&mut buffer);
-            }
-            buffer
-        })
-    };
-    let out_handle = read(stdout);
-    let err_handle = err(stderr);
+    let out_handle = std::thread::spawn(move || stdout.map(drain_pipe).unwrap_or_default());
+    let err_handle = std::thread::spawn(move || stderr.map(drain_pipe).unwrap_or_default());
 
     // Poll rather than block: a command that ignores SIGTERM still has to be
     // given up on, and `wait` has no timeout.
@@ -1149,5 +1151,24 @@ mod tests {
     #[test]
     fn english_names_need_no_pinyin_alias() {
         assert!(pinyin_aliases("WeChat").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_output_is_truncated_without_killing_the_command() {
+        // Closing the pipe at the cap used to kill the writer with SIGPIPE,
+        // which surfaced as "exit code -1" for a command that had answered.
+        let script =
+            "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done";
+        let output = super::run_command(
+            "/bin/sh",
+            &["-c".to_string(), script.to_string()],
+            None,
+            std::time::Duration::from_secs(20),
+        )
+        .expect("spawn /bin/sh");
+        assert_eq!(output.code, Some(0), "the writer must not die of SIGPIPE");
+        assert_eq!(output.stdout.len(), super::MAX_COMMAND_OUTPUT);
+        assert!(output.stdout.starts_with("0123456789"));
     }
 }
