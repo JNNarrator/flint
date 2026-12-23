@@ -731,6 +731,30 @@ impl PluginWindowView {
                         }),
                 );
             }
+            // A plugin action can take seconds (a package scan, a network
+            // query). Without this the window looks frozen: the click changes
+            // nothing until the answer arrives.
+            if self.awaiting_action {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(3.5))
+                                .bg(color(theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(color(theme.hint_text))
+                                .child(SharedString::from("处理中…")),
+                        ),
+                );
+            }
             body = body
                 .child(bar)
                 .child(div().h(px(1.0)).bg(color(theme.separator)));
