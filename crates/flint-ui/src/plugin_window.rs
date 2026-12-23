@@ -758,12 +758,38 @@ impl PluginWindowView {
                 };
                 let selected = filter.selected;
                 let weak = cx.weak_entity();
-                let mut chip = Button::new(format!("filter-{}", filter.id))
-                    .xsmall()
+                // A plain chip rather than a kit Button: the button's hover
+                // and selected states both use the accent, so merely hovering
+                // "监听端口" made it look selected while the list was showing
+                // 进程. Keep the selected chip solid accent and give the
+                // unselected chips a neutral hover.
+                let chip_bg = if selected {
+                    color(theme.accent)
+                } else {
+                    color(theme.item_selected_bg)
+                };
+                let chip_text = if selected {
+                    color(theme.panel)
+                } else {
+                    color(theme.item_text)
+                };
+                let hover_bg = color(if selected {
+                    theme.accent
+                } else {
+                    theme.item_selected_bg
+                });
+                let chip = div()
+                    .id(SharedString::from(format!("plugin-filter-{}", filter.id)))
+                    .flex()
+                    .items_center()
                     .h(px(22.0))
                     .px(px(8.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
                     .text_size(px(11.0))
-                    .label(label)
+                    .bg(chip_bg)
+                    .text_color(chip_text)
+                    .hover(move |style| style.bg(hover_bg))
                     .on_click(move |_event, window, cx| {
                         if let Some(view) = weak.upgrade() {
                             view.update(cx, |view, cx| {
@@ -771,17 +797,8 @@ impl PluginWindowView {
                                 view.refocus_search_input(window, cx);
                             });
                         }
-                    });
-                chip = if selected {
-                    chip.primary()
-                        .bg(color(theme.accent))
-                        .text_color(color(theme.panel))
-                        .border_color(color(theme.accent))
-                } else {
-                    chip.ghost()
-                        .bg(color(theme.item_selected_bg))
-                        .text_color(color(theme.item_text))
-                };
+                    })
+                    .child(label);
                 bar = bar.child(chip);
             }
             for action in actions {
