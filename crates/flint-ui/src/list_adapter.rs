@@ -21,11 +21,16 @@ use crate::ui_icons;
 /// The caption column: wide enough for "来自 " plus an application's name,
 /// and the same for every row, which is the point of it.
 const CAPTION_WIDTH: f32 = 112.0;
+/// Width reserved for one row action. The action column is sized from the
+/// largest action count in the view, so a row with 服务 / 停止 / 重启 does not
+/// squeeze the PID and CPU columns left of the rows without them.
+const ACTION_SLOT_WIDTH: f32 = 42.0;
+const ACTION_GAP: f32 = 6.0;
 /// The subtitle column beside a caption. Fixed as well: the title is the
 /// flexible cell, so a subtitle that sizes to its own text ("刚刚 · 2 字"
 /// next to "12 分钟前 · 1234 字") would drag the caption column left or
 /// right from one row to the next and undo the alignment.
-const SUBTITLE_WIDTH: f32 = 108.0;
+const SUBTITLE_WIDTH: f32 = 150.0;
 
 /// One rendered row's data, snapshotted from the view.
 #[derive(Clone)]
@@ -61,6 +66,9 @@ pub struct PluginListDelegate {
     selected: Option<gpui_component::IndexPath>,
     /// Snapshot of the rows to render. Refreshed by the view.
     rows: Vec<Row>,
+    /// Most actions any row in this view has; the action column reserves
+    /// room for that many so all rows keep their columns aligned.
+    action_slots: usize,
     /// The host palette. Refreshed by the view.
     theme: Theme,
     /// When a row's own action chip was pressed (e.g. 删除). The List turns
@@ -84,6 +92,7 @@ impl PluginListDelegate {
                     view,
                     selected: None,
                     rows: Vec::new(),
+                    action_slots: 0,
                     theme: Theme::dark(),
                     action_press: std::rc::Rc::new(std::cell::Cell::new(None)),
                 },
@@ -125,6 +134,7 @@ impl PluginListDelegate {
                 },
             });
         }
+        self.action_slots = rows.iter().map(|row| row.actions.len()).max().unwrap_or(0);
         self.rows = rows;
         self.theme = theme;
     }
@@ -237,37 +247,55 @@ impl ListDelegate for PluginListDelegate {
         }
         content = content.child(texts);
 
-        for action in &row.actions {
-            let action_id = action.id.clone();
-            let view = view_weak.clone();
-            let press = action_press.clone();
-            content = content.child(
-                Button::new(format!("plugin-list-action-{}-{}", row.id, action.id))
-                    .ghost()
-                    .xsmall()
-                    .h(px(20.0))
-                    .px(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(color(theme.accent))
-                    .label(action.title.clone())
-                    .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, _cx| {
-                        // Remember that this press belongs to the chip so the
-                        // row's confirm (primary copy) is skipped on mouse-up.
-                        press.set(Some(std::time::Instant::now()));
-                    })
-                    .on_click(move |_event, window, cx| {
-                        if let Some(view) = view.upgrade() {
-                            let action_id = action_id.clone();
-                            let input = view.read(cx).search_input();
-                            view.update(cx, |view, _cx| {
-                                view.send_action_silent(Some(action_id), Some(row_id));
-                            });
-                            if let Some(input) = input {
-                                input.update(cx, |state, cx| state.focus(window, cx));
+        // Reserve the same action width on every row. The action list is
+        // variable (a service row adds 停止 / 重启), and without a fixed slot
+        // its extra buttons squeezed the caption and subtitle columns left,
+        // so PID/CPU no longer lined up with the other rows.
+        if self.action_slots > 0 {
+            let slots = self.action_slots as f32;
+            let width = slots * ACTION_SLOT_WIDTH + (slots - 1.0) * ACTION_GAP;
+            let mut actions_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(ACTION_GAP))
+                .w(px(width))
+                .flex_shrink_0()
+                .overflow_hidden();
+            for action in &row.actions {
+                let action_id = action.id.clone();
+                let view = view_weak.clone();
+                let press = action_press.clone();
+                actions_row = actions_row.child(
+                    Button::new(format!("plugin-list-action-{}-{}", row.id, action.id))
+                        .ghost()
+                        .xsmall()
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(color(theme.accent))
+                        .label(action.title.clone())
+                        .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, _cx| {
+                            // Remember that this press belongs to the chip so the
+                            // row's confirm (primary copy) is skipped on mouse-up.
+                            press.set(Some(std::time::Instant::now()));
+                        })
+                        .on_click(move |_event, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                let action_id = action_id.clone();
+                                let input = view.read(cx).search_input();
+                                view.update(cx, |view, _cx| {
+                                    view.send_action_silent(Some(action_id), Some(row_id));
+                                });
+                                if let Some(input) = input {
+                                    input.update(cx, |state, cx| state.focus(window, cx));
+                                }
                             }
-                        }
-                    }),
-            );
+                        }),
+                );
+            }
+            content = content.child(actions_row);
         }
         Some(
             ListItem::new(format!("plugin-list-row-{}", row.id))
