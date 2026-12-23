@@ -66,6 +66,11 @@
           "platform": "macos-x86_64",
           "file": "dev.flint.deps-0.1.1-macos-universal.flintplugin",
           "sha256": "f0b36b05e660cfaeac21210b45bac6239fbdbf03a7742a536019ee72a067e0e3"
+        },
+        {
+          "platform": "windows-x86_64",
+          "file": "dev.flint.deps-0.1.1-windows-x86_64.flintplugin",
+          "sha256": "a95ff78252dff0ecfc1046c2e4a07d4d75fefeb01a338b888904940e18f00fd3"
         }
       ]
     },
@@ -132,6 +137,11 @@
           "platform": "macos-x86_64",
           "file": "dev.flint.ports-0.2.0-macos-universal.flintplugin",
           "sha256": "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+        },
+        {
+          "platform": "windows-x86_64",
+          "file": "dev.flint.ports-0.2.0-windows-x86_64.flintplugin",
+          "sha256": "cb65b8a3d2426e20c6f7cdd873e5f2d92e236eded97cfd70b5b850a2955df505"
         }
       ]
     }

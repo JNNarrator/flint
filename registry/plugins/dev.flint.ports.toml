@@ -21,3 +21,8 @@ sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
 platform = "macos-x86_64"
 file = "dev.flint.ports-0.2.0-macos-universal.flintplugin"
 sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+
+[[assets]]
+platform = "windows-x86_64"
+file = "dev.flint.ports-0.2.0-windows-x86_64.flintplugin"
+sha256 = "cb65b8a3d2426e20c6f7cdd873e5f2d92e236eded97cfd70b5b850a2955df505"
