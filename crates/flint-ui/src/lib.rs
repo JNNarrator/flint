@@ -21,6 +21,8 @@ pub mod system_provider;
 pub mod theme;
 #[cfg(feature = "gui")]
 pub mod ui_icons;
+#[cfg(feature = "gui")]
+pub mod workspace;
 
 #[cfg(feature = "gui")]
 pub mod double_shift;

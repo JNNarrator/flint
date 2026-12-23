@@ -46,8 +46,16 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// The raw `[keys]` table, exactly as written in the file.
     pub keys: keymap::RawKeymap,
-    /// Where a plugin's window appears.
+    /// Legacy plugin window placement setting, kept so existing files parse.
+    ///
+    /// Plugin windows are declared detached or attached by the plugin itself;
+    /// the user-facing choice is now [`Config::plugin_window_layout`]. This
+    /// field is accepted for backwards compatibility and no longer read.
     pub plugin_windows: PluginWindowMode,
+    /// How detached plugin windows are presented: tabs in one workspace
+    /// window, or separate OS windows.
+    #[serde(default)]
+    pub plugin_window_layout: PluginWindowLayout,
     /// Whether to ask GitHub once a day whether a newer release exists.
     ///
     /// On by default, because most people want to know. Off is a single
@@ -78,6 +86,33 @@ fn default_editor_font_size() -> u32 {
 
 fn default_tree_font_size() -> u32 {
     12
+}
+
+/// How detached plugin windows are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginWindowLayout {
+    /// One workspace window with a tab per plugin. Shortcuts switch tabs.
+    #[default]
+    Tabs,
+    /// Every plugin gets its own OS window.
+    Windows,
+}
+
+impl PluginWindowLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginWindowLayout::Tabs => "多标签",
+            PluginWindowLayout::Windows => "独立窗口",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            PluginWindowLayout::Tabs => PluginWindowLayout::Windows,
+            PluginWindowLayout::Windows => PluginWindowLayout::Tabs,
+        }
+    }
 }
 
 /// Where a plugin's window appears.
@@ -120,6 +155,7 @@ impl Default for Config {
             exclude: Vec::new(),
             keys: keymap::RawKeymap::default(),
             plugin_windows: PluginWindowMode::default(),
+            plugin_window_layout: PluginWindowLayout::default(),
             check_updates: true,
             editor_font_size: 13,
             tree_font_size: 12,
@@ -179,6 +215,7 @@ mod tests {
         let parsed = Config::from_toml(&text).expect("defaults must parse");
         assert_eq!(parsed.hotkey, config.hotkey);
         assert_eq!(parsed.keys.0.get("open"), config.keys.0.get("open"));
+        assert_eq!(parsed.plugin_window_layout, PluginWindowLayout::Tabs);
     }
 
     #[test]

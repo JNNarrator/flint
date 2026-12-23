@@ -121,8 +121,9 @@ const INSTALL_PROMPT_BASE_HEIGHT: f32 = 150.0;
 const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Autostart, appearance, glass, plugin window mode, font sizes, plugin keys.
-const SETTINGS_ROWS: usize = 7;
+/// Autostart, appearance, glass, updates, font sizes, plugin window layout,
+/// plugin shortcuts.
+const SETTINGS_ROWS: usize = 8;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +136,8 @@ pub struct InitialSettings {
     pub editor_font_size: u32,
     /// Font size for the tree pane in detached plugin windows.
     pub tree_font_size: u32,
+    /// How detached plugin windows are laid out.
+    pub window_layout: flint_config::PluginWindowLayout,
 }
 /// The input area a plugin page owns.
 pub(crate) const PAGE_INPUT_HEIGHT: f32 = 56.0;
@@ -249,6 +252,9 @@ pub struct LauncherView {
     editor_font_size: u32,
     /// Font size for the tree pane in detached plugin windows.
     tree_font_size: u32,
+    /// Whether detached plugin windows share one tabbed workspace window or
+    /// each get their own OS window.
+    window_layout: flint_config::PluginWindowLayout,
     /// Ids for detached windows. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
@@ -327,6 +333,10 @@ pub struct LauncherView {
     /// The window switcher rows as a gpui-kit List: hover and selection come
     /// from the component; the modal navigation stays in `on_key`.
     switcher_list: Option<Entity<ListState<SwitcherDelegate>>>,
+    /// The kit List owns arrow selection while the switcher is open. The
+    /// delegate writes the row here; the launcher reads it for ⌘⌫ without
+    /// updating its own entity from inside a list callback.
+    switcher_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     /// Attached plugin page preview as a gpui-kit List (P3): read-only rows
     /// for `View::List`, snapshotted in `sync_attached_preview`.
     attached_list: Option<Entity<ListState<AttachedListDelegate>>>,
@@ -381,11 +391,12 @@ struct DetachedWindow {
     /// strip lists two identical entries otherwise.
     source: String,
     title: String,
+    /// Registry id shared with `plugin_windows`: focusing or closing the
+    /// window goes through the registry, so it works for both an independent
+    /// window and a tab in the shared workspace.
+    window: u64,
     /// Flipped off by the window itself when it goes away.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Filled in once the async open task finishes. Never dereferenced
-    /// before that, so a placeholder is safe.
-    handle: Option<gpui::AnyWindowHandle>,
 }
 
 /// One entry in the window strip.
@@ -395,7 +406,7 @@ struct DetachedWindow {
 /// inside this window.
 #[derive(Debug, Clone)]
 enum StripEntry {
-    Page { title: String },
+    Page { title: String, owns_input: bool },
     Detached { title: String },
 }
 
@@ -657,6 +668,7 @@ impl LauncherView {
             check_updates: settings.check_updates,
             editor_font_size: settings.editor_font_size,
             tree_font_size: settings.tree_font_size,
+            window_layout: settings.window_layout,
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
             registry_index: None,
@@ -685,6 +697,7 @@ impl LauncherView {
             launcher_list: None,
             launcher_scroll_to_top: false,
             switcher_list: None,
+            switcher_selection: std::rc::Rc::new(std::cell::Cell::new(None)),
             attached_list: None,
             attached_tree: None,
             attached_preview_page: 0,
@@ -744,7 +757,10 @@ impl LauncherView {
     /// manager. Settings shows its title and attached plugin pages show the
     /// saved home query, while typing there belongs to the page's own input.
     fn search_box_editable(&self) -> bool {
-        self.state.is_home() || self.state.active_body() == &crate::page::PageBody::Plugins
+        // The switcher replaces the search UI: leaving focus in the hidden
+        // Input swallowed ↑↓/Enter, so the switcher looked keyboard-dead.
+        !self.state.switcher_open()
+            && (self.state.is_home() || self.state.active_body() == &crate::page::PageBody::Plugins)
     }
 
     fn search_placeholder(&self) -> &'static str {
@@ -1724,9 +1740,14 @@ impl Render for LauncherView {
 
         // The window switcher: every open surface in one list, including home.
         if self.state.switcher_open() {
-            let page_count = self.state.pages.pages().len();
+            let page_count = 1 + self.strip_entries().len();
             if self.switcher_list.is_none() {
-                let state = SwitcherDelegate::new(cx.weak_entity(), window, cx);
+                let state = SwitcherDelegate::new(
+                    cx.weak_entity(),
+                    self.switcher_selection.clone(),
+                    window,
+                    cx,
+                );
                 self.switcher_list = Some(state);
             }
             let state = self
@@ -2375,7 +2396,7 @@ fn page_strip(
     for (slot, entry) in entries.iter().enumerate() {
         let active = active_slot == Some(slot);
         let title = match entry {
-            StripEntry::Page { title } | StripEntry::Detached { title } => title.clone(),
+            StripEntry::Page { title, .. } | StripEntry::Detached { title, .. } => title.clone(),
         };
         // Home is the search surface; everything else is a page a plugin or the
         // host opened, so the window glyph fits both cases.
@@ -3386,12 +3407,15 @@ impl ListDelegate for HotkeyListDelegate {
 struct SwitcherRow {
     title: String,
     plugin: bool,
+    /// Strip slot; `None` is home.
+    slot: Option<usize>,
 }
 
 /// The window switcher as a gpui-kit List (P1). It is small and modal, so the
 /// keyboard handling stays in `on_key`; the kit owns row hover/selection.
 struct SwitcherDelegate {
     view: WeakEntity<LauncherView>,
+    selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
     selected: Option<gpui_component::IndexPath>,
     rows: Vec<SwitcherRow>,
     theme: Theme,
@@ -3400,6 +3424,7 @@ struct SwitcherDelegate {
 impl SwitcherDelegate {
     pub fn new(
         view: WeakEntity<LauncherView>,
+        selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
         window: &mut Window,
         cx: &mut Context<LauncherView>,
     ) -> Entity<ListState<Self>> {
@@ -3407,6 +3432,7 @@ impl SwitcherDelegate {
             ListState::new(
                 Self {
                     view,
+                    selection,
                     selected: None,
                     rows: Vec::new(),
                     theme: Theme::dark(),
@@ -3419,20 +3445,44 @@ impl SwitcherDelegate {
 
     /// Refresh the snapshot from the view and return the selected row path.
     pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
-        self.rows = view
+        let home = view
             .state
             .pages
             .pages()
-            .iter()
-            .map(|page| SwitcherRow {
-                title: page.title.clone(),
-                plugin: page.owns_input(),
-            })
-            .collect();
+            .first()
+            .map(|page| page.title.clone())
+            .unwrap_or_else(|| "首页".to_string());
+        self.rows = std::iter::once(SwitcherRow {
+            title: home,
+            plugin: false,
+            slot: None,
+        })
+        .chain(
+            view.strip_entries()
+                .into_iter()
+                .enumerate()
+                .map(|(slot, entry)| match entry {
+                    StripEntry::Page { title, owns_input } => SwitcherRow {
+                        title,
+                        plugin: owns_input,
+                        slot: Some(slot),
+                    },
+                    StripEntry::Detached { title, .. } => SwitcherRow {
+                        title,
+                        plugin: true,
+                        slot: Some(slot),
+                    },
+                }),
+        )
+        .collect();
         self.theme = view.state.theme();
-        let selected = view.state.switcher.unwrap_or(0);
-        self.selected = (!self.rows.is_empty())
-            .then(|| gpui_component::IndexPath::new(selected.min(self.rows.len() - 1)));
+        let selected = self
+            .selection
+            .get()
+            .or(view.state.switcher)
+            .unwrap_or(0)
+            .min(self.rows.len().saturating_sub(1));
+        self.selected = (!self.rows.is_empty()).then(|| gpui_component::IndexPath::new(selected));
         self.selected
     }
 }
@@ -3500,6 +3550,7 @@ impl ListDelegate for SwitcherDelegate {
         _cx: &mut Context<ListState<Self>>,
     ) {
         self.selected = ix;
+        self.selection.set(ix.map(|ix| ix.row));
     }
 
     fn confirm(
@@ -3515,11 +3566,21 @@ impl ListDelegate for SwitcherDelegate {
         let view = self.view.clone();
         window.defer(cx, move |window, cx| {
             view.update(cx, |view, cx| {
-                view.state.activate_page(index);
+                let slot = view.switcher_rows().get(index).and_then(|row| row.slot);
+                match slot {
+                    None => {
+                        view.state.activate_page(0);
+                        view.refresh_active_page_metadata();
+                        view.refresh_idle();
+                        view.sync_window_size(window);
+                    }
+                    Some(slot) => {
+                        view.activate_strip_slot(slot, cx);
+                        view.refresh_idle();
+                        view.sync_window_size(window);
+                    }
+                }
                 view.state.close_switcher();
-                view.refresh_active_page_metadata();
-                view.refresh_idle();
-                view.sync_window_size(window);
                 cx.notify();
             })
             .ok();
@@ -4085,10 +4146,30 @@ impl LauncherView {
                     .into_iter()
                     .map(|index| {
                         let item = &self.state.results[index];
+                        let subtitle = item.subtitle.clone();
+                        let opens_window = item
+                            .primary_action()
+                            .is_some_and(|action| action.kind == ActionKind::OpenWindow);
+                        let already_open = opens_window
+                            && item.source.as_deref().is_some_and(|source| {
+                                self.detached.iter().any(|window| {
+                                    window.source == source
+                                        && window.alive.load(std::sync::atomic::Ordering::Relaxed)
+                                })
+                            });
                         LauncherRow {
                             index,
                             title: item.title.clone(),
-                            subtitle: item.subtitle.clone(),
+                            subtitle: if already_open {
+                                Some(match subtitle {
+                                    Some(text) if !text.trim().is_empty() => {
+                                        format!("{text} · 已打开")
+                                    }
+                                    _ => "已打开".to_string(),
+                                })
+                            } else {
+                                subtitle
+                            },
                             icon: self.row_icons.get(index).cloned().flatten(),
                         }
                     })
@@ -4150,12 +4231,47 @@ impl LauncherView {
             .iter()
             .map(|page| StripEntry::Page {
                 title: page.title.clone(),
+                owns_input: page.owns_input(),
             })
             .collect();
         entries.extend(self.detached.iter().map(|window| StripEntry::Detached {
             title: window.title.clone(),
         }));
         entries
+    }
+
+    /// The switcher's rows, matching what `SwitcherDelegate::refresh` builds.
+    fn switcher_rows(&self) -> Vec<SwitcherRow> {
+        let home = self
+            .state
+            .pages
+            .pages()
+            .first()
+            .map(|page| page.title.clone())
+            .unwrap_or_else(|| "首页".to_string());
+        std::iter::once(SwitcherRow {
+            title: home,
+            plugin: false,
+            slot: None,
+        })
+        .chain(
+            self.strip_entries()
+                .into_iter()
+                .enumerate()
+                .map(|(slot, entry)| match entry {
+                    StripEntry::Page { title, owns_input } => SwitcherRow {
+                        title,
+                        plugin: owns_input,
+                        slot: Some(slot),
+                    },
+                    StripEntry::Detached { title, .. } => SwitcherRow {
+                        title,
+                        plugin: true,
+                        slot: Some(slot),
+                    },
+                }),
+        )
+        .collect()
     }
 
     /// Refresh page metadata that is read from the OS rather than per render.
@@ -4238,11 +4354,64 @@ impl LauncherView {
             return false;
         };
         // Focusing a window is a window operation, not a page one: the launcher
-        // does not own its content.
-        if let Some(handle) = window.handle {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-        }
+        // does not own its content. The registry knows whether it is an
+        // independent OS window or a tab inside the shared workspace.
+        crate::plugin_windows::focus_window_id(window.window);
+        cx.notify();
         true
+    }
+
+    /// Close one switcher row: 0 is home (not closable), the rest map to
+    /// strip entries in order.
+    fn close_switcher_row(&mut self, row: usize) {
+        if row == 0 {
+            self.notify("首页不能关闭");
+            return;
+        }
+        let slot = row - 1;
+        let pages = self.state.strip_pages().len();
+        if slot < pages {
+            // Page indices include home at 0, so row == page index.
+            self.close_page_at(row);
+            return;
+        }
+        let index = slot - pages;
+        if let Some(window) = self.detached.get(index) {
+            let id = window.window;
+            crate::plugin_windows::close_window_id(id);
+        }
+        if index < self.detached.len() {
+            self.detached.remove(index);
+        }
+        self.save_pages();
+    }
+
+    /// Close every strip entry except `keep` (a switcher row; 0 means keep all
+    /// detached windows and close every attached page).
+    fn close_other_switcher_rows(&mut self, keep: usize) {
+        let pages = self.state.strip_pages().len();
+        // Detached first, from the end, so their row math stays simple.
+        let mut detached_to_close: Vec<u64> = self
+            .detached
+            .iter()
+            .enumerate()
+            .filter_map(|(index, window)| {
+                let row = 1 + pages + index;
+                (row != keep).then_some(window.window)
+            })
+            .collect();
+        for id in detached_to_close.drain(..) {
+            crate::plugin_windows::close_window_id(id);
+            if let Some(index) = self.detached.iter().position(|window| window.window == id) {
+                self.detached.remove(index);
+            }
+        }
+        for row in (1..=pages).rev() {
+            if row != keep {
+                self.close_page_at(row);
+            }
+        }
+        self.save_pages();
     }
 
     /// Forget detached windows that have closed.
@@ -4272,10 +4441,9 @@ impl LauncherView {
         if let Some(existing) = self.detached.iter().find(|window| {
             window.source == owner && window.alive.load(std::sync::atomic::Ordering::Relaxed)
         }) {
-            let handle = existing.handle;
-            if let Some(handle) = handle {
-                let _ = handle.update(cx, |_view, window, _cx| window.activate_window());
-            }
+            crate::plugin_windows::focus_window_id(existing.window);
+            self.notify("已切换到已打开的窗口");
+            cx.notify();
             return;
         }
 
@@ -4285,7 +4453,17 @@ impl LauncherView {
             .into_iter()
             .find(|info| info.id == owner);
         let standalone = plugin_info.as_ref().is_some_and(|info| info.standalone);
-        let icon = plugin_info.and_then(|info| info.icon);
+        let icon = plugin_info.as_ref().and_then(|info| info.icon.clone());
+        // A plugin that pins its window needs a real OS window to stay on top
+        // (the workspace tab bar can only pin the shared window); standalone
+        // plugins own a Dock/taskbar entry and stay independent too.
+        let pins = plugin_info.as_ref().is_some_and(|info| {
+            info.capabilities
+                .iter()
+                .any(|capability| matches!(capability, flint_protocol::Capability::UiPin))
+        });
+        let in_workspace =
+            self.window_layout == flint_config::PluginWindowLayout::Tabs && !standalone && !pins;
 
         let window_id = self.next_detached_id;
         self.next_detached_id += 1;
@@ -4307,6 +4485,7 @@ impl LauncherView {
                 standalone,
                 icon,
                 editor: request.editor,
+                in_workspace,
             });
         // Fire-and-forget: `open` consumes the async open task itself.
         // Listed in the same strip as pages: to the user it is one more thing
@@ -4315,8 +4494,8 @@ impl LauncherView {
         self.detached.push(DetachedWindow {
             source: owner,
             title,
+            window: window_id,
             alive,
-            handle: None,
         });
         // No immediate hide: stepping aside before the plugin window has
         // taken key focus deactivates the app, and a Normal window of a
@@ -4391,16 +4570,6 @@ impl LauncherView {
             self.queue_page_close(window, source);
         }
         self.state.pages.close(index);
-    }
-
-    /// Close everything except the selected page and home.
-    fn close_other_pages(&mut self, keep: usize) {
-        // Backwards, so the indices ahead of keep stay valid.
-        for index in (1..self.state.pages.pages().len()).rev() {
-            if index != keep {
-                self.close_page_at(index);
-            }
-        }
     }
 
     /// Write one setting back to `config.toml`.
@@ -4759,6 +4928,11 @@ impl LauncherView {
             row("编辑器字号", self.font_row_value(4), "font"),
             row("树形字号", self.font_row_value(5), "font"),
             row(
+                "插件窗口样式",
+                self.window_layout.label().to_string(),
+                "layers",
+            ),
+            row(
                 "插件快捷键",
                 match self.plugin_hotkeys.records().len() {
                     0 => "无".to_string(),
@@ -4824,6 +4998,13 @@ impl LauncherView {
                 }
             }
             6 => {
+                self.window_layout = self.window_layout.next();
+                self.persist(flint_config::persist::Setting::PluginWindowLayout(
+                    self.window_layout,
+                ));
+                self.notify(format!("插件窗口样式：{}", self.window_layout.label()));
+            }
+            7 => {
                 self.hotkey_panel = Some(HotkeyPanel {
                     selected: 0,
                     capturing: false,
@@ -5118,24 +5299,31 @@ impl LauncherView {
                 alt: keystroke.modifiers.alt,
                 shift: keystroke.modifiers.shift,
             };
-            let rows = self.state.pages.pages().len();
+            let rows = 1 + self.strip_entries().len();
             match keystroke.key.as_str() {
                 "up" => {
                     self.state.move_switcher(-1, rows);
+                    self.switcher_selection.set(self.state.switcher);
                     cx.notify();
                     return;
                 }
                 "down" => {
                     self.state.move_switcher(1, rows);
+                    self.switcher_selection.set(self.state.switcher);
                     cx.notify();
                     return;
                 }
                 "enter" => {
                     if let Some(selected) = self.state.switcher {
-                        self.state.activate_page(selected);
+                        if selected == 0 {
+                            self.state.activate_page(0);
+                            self.refresh_active_page_metadata();
+                            self.refresh_idle();
+                        } else {
+                            self.activate_strip_slot(selected - 1, cx);
+                            self.refresh_idle();
+                        }
                         self.state.close_switcher();
-                        self.refresh_active_page_metadata();
-                        self.refresh_idle();
                         self.sync_window_size(window);
                     }
                     cx.notify();
@@ -5146,17 +5334,21 @@ impl LauncherView {
                 // context menu: the list is already on screen, so a menu would
                 // be a second way to do the same thing.
                 "backspace" if modifiers.cmd => {
-                    if let Some(selected) = self.state.switcher {
+                    if let Some(selected) = self.switcher_selection.get().or(self.state.switcher) {
                         if keystroke.modifiers.shift {
-                            self.close_other_pages(selected);
+                            self.close_other_switcher_rows(selected);
                         } else {
-                            self.close_page_at(selected);
+                            self.close_switcher_row(selected);
                         }
-                        let remaining = self.state.pages.pages().len();
+                        let remaining = 1 + self.strip_entries().len();
                         if remaining <= 1 {
                             self.state.close_switcher();
-                        } else if let Some(current) = self.state.switcher {
-                            self.state.switcher = Some(current.min(remaining - 1));
+                        } else if let Some(current) =
+                            self.switcher_selection.get().or(self.state.switcher)
+                        {
+                            let next = current.min(remaining - 1);
+                            self.state.switcher = Some(next);
+                            self.switcher_selection.set(Some(next));
                         }
                         self.save_pages();
                         self.sync_window_size(window);
@@ -5325,6 +5517,7 @@ impl LauncherView {
                     self.state.close_switcher();
                 } else {
                     self.state.open_switcher();
+                    self.switcher_selection.set(self.state.switcher);
                 }
                 self.sync_window_size(window);
             }
@@ -5771,6 +5964,7 @@ pub fn run(
         check_updates: config.check_updates,
         editor_font_size: config.editor_font_size,
         tree_font_size: config.tree_font_size,
+        window_layout: config.plugin_window_layout,
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
@@ -6044,10 +6238,9 @@ pub fn run(
                     let summon = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let summon_plugins =
                         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    // Captured before the state takes ownership: the ids
-                    // are what the watcher thread needs, and the objects
-                    // themselves are not Send.
-                    let tray_ids = tray.as_ref().map(crate::tray::Tray::action_ids);
+                    // The tray object itself is not Send and stays on the
+                    // main thread in the controller; the watcher parses the
+                    // crate-global menu channel directly.
                     let hotkey_id = hotkeys.as_ref().map(|hotkeys| hotkeys.hotkey_id());
                     // Plugin shortcuts work while the launcher is hidden:
                     // the watcher thread receives their system events and
@@ -6096,7 +6289,6 @@ pub fn run(
                     // queue (the tick is not running yet) and flagged for
                     // the next tick to focus the input.
                     {
-                        use tray_icon::TrayIconEvent;
                         use tray_icon::menu::MenuEvent;
 
                         let native = crate::mac_window::native_handle(window);
@@ -6153,36 +6345,37 @@ pub fn run(
                                     }
 
                                     // The tray menu and the icon click.
-                                    if let Some((show_id, plugins_id, quit_id)) = &tray_ids {
-                                        while let Ok(event) = MenuEvent::receiver().try_recv() {
-                                            if event.id == *show_id {
-                                                summon_now = true;
-                                            } else if event.id == *plugins_id {
+                                    while let Ok(event) = MenuEvent::receiver().try_recv() {
+                                        use crate::tray::TrayCommand;
+                                        match crate::tray::parse_menu_id(&event.id.0) {
+                                            Some(TrayCommand::Show) => summon_now = true,
+                                            Some(TrayCommand::ShowPlugins) => {
                                                 summon_plugins.store(
                                                     true,
                                                     std::sync::atomic::Ordering::Relaxed,
                                                 );
                                                 summon_now = true;
-                                            } else if event.id == *quit_id {
+                                            }
+                                            Some(TrayCommand::FocusWindow(id)) => {
+                                                crate::plugin_windows::focus_window_id(id);
+                                            }
+                                            Some(TrayCommand::HideAll) => {
+                                                crate::plugin_windows::hide_all_windows();
+                                            }
+                                            Some(TrayCommand::CloseAll) => {
+                                                crate::plugin_windows::close_all_windows();
+                                            }
+                                            Some(TrayCommand::Quit) => {
                                                 // Quit: terminate from the main
                                                 // queue; the tick is not
                                                 // reliable when hidden.
                                                 crate::mac_window::terminate_app();
                                             }
+                                            None => {}
                                         }
-                                        // A left click on the icon means "show me".
-                                        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                                            if matches!(
-                                                event,
-                                                TrayIconEvent::Click {
-                                                    button: tray_icon::MouseButton::Left,
-                                                    button_state: tray_icon::MouseButtonState::Up,
-                                                    ..
-                                                }
-                                            ) {
-                                                summon_now = true;
-                                            }
-                                        }
+                                    }
+                                    if crate::tray::take_icon_click() {
+                                        summon_now = true;
                                     }
 
                                     if summon_now {
@@ -6399,8 +6592,18 @@ fn controller_tick(
             std::mem::take(&mut view.pending_plugin_open)
         });
         for spec in specs {
-            crate::plugin_window::open(cx, engine.clone(), spec);
+            if spec.in_workspace {
+                crate::workspace::open_tab(cx, engine.clone(), spec);
+            } else {
+                crate::plugin_window::open(cx, engine.clone(), spec);
+            }
         }
+    }
+
+    // Keep the tray's "打开的窗口" submenu in step with the open plugin
+    // windows. The menu is rebuilt only when the list changes.
+    if let Some(tray) = state.tray.as_ref() {
+        tray.set_windows(&crate::plugin_windows::live_windows());
     }
 
     // Step aside for a plugin window: the panel resigns key to the plugin

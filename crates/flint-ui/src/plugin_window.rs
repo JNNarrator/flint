@@ -70,6 +70,9 @@ pub struct WindowSpec {
     /// on the split-editor path even when the plugin answers with a notice,
     /// and the notice renders beside the editor instead of replacing it.
     pub editor: bool,
+    /// Render this surface as a tab in the shared workspace window instead of
+    /// its own OS window.
+    pub in_workspace: bool,
 }
 
 pub struct PluginWindowView {
@@ -162,10 +165,11 @@ pub struct PluginWindowView {
     /// the split-editor layout even when the plugin answers with a notice.
     spec_editor: bool,
     /// The gpui window handle, captured each frame so edit-fixup code (the
-    /// closer-outdent) can reach a `Window` outside of render. The window's
-    /// root view is the kit `Root` (it owns the overlay layers); the plugin
-    /// view is reached back through `Root::view()`.
-    gpui_handle: Option<gpui::WindowHandle<gpui_component::Root>>,
+    /// closer-outdent) can reach a `Window` outside of render.
+    gpui_handle: Option<gpui::AnyWindowHandle>,
+    /// When this view is a tab inside the shared workspace window, the
+    /// workspace that owns it. `None` means a standalone OS window.
+    embed: Option<gpui::WeakEntity<crate::workspace::WorkspaceView>>,
     /// A user action is in flight: the next plugin answer's notice (e.g.
     /// 已复制到剪贴板) becomes a toast even when its text is unchanged.
     awaiting_action: bool,
@@ -203,6 +207,25 @@ pub struct PluginWindowView {
 
 impl PluginWindowView {
     pub fn new(engine: Arc<Engine>, spec: WindowSpec, cx: &mut Context<Self>) -> Self {
+        Self::new_with(engine, spec, None, cx)
+    }
+
+    /// Create a view that lives as a tab in the shared workspace window.
+    pub(crate) fn new_embedded(
+        engine: Arc<Engine>,
+        spec: WindowSpec,
+        workspace: gpui::WeakEntity<crate::workspace::WorkspaceView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with(engine, spec, Some(workspace), cx)
+    }
+
+    fn new_with(
+        engine: Arc<Engine>,
+        spec: WindowSpec,
+        embed: Option<gpui::WeakEntity<crate::workspace::WorkspaceView>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Kept before the destructuring moves `spec`: the persisted input is
         // read after it, and a moved field cannot be read again.
         let initial_input = spec.input.clone();
@@ -221,6 +244,7 @@ impl PluginWindowView {
             standalone,
             icon,
             editor: spec_editor,
+            in_workspace: _,
         } = spec;
         let _ = appearance;
         // Read and decode once. A malformed icon is not worth refusing the
@@ -348,6 +372,7 @@ impl PluginWindowView {
             editor_kit: None,
             spec_editor,
             gpui_handle: None,
+            embed,
             awaiting_action: false,
             last_notice: None,
             pending_toast: None,
@@ -374,6 +399,68 @@ impl PluginWindowView {
         view.refresh_tree_state(cx);
         view.start_timers(cx);
         view
+    }
+
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.embed.is_some()
+    }
+
+    pub(crate) fn icon_source(&self) -> Option<ImageSource> {
+        self.icon.clone()
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    /// `Some(true)` when the current view offers an unpin action, `Some(false)`
+    /// when it offers pin, and `None` when it has no pin action.
+    pub(crate) fn pin_prompt(&self) -> Option<bool> {
+        match &self.view {
+            Some(View::List { actions, .. }) => {
+                if actions.iter().any(|a| a.id == "unpin") {
+                    Some(true)
+                } else if actions.iter().any(|a| a.id == "pin") {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Send the pin / unpin action from the workspace tab bar.
+    pub(crate) fn trigger_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(pinned) = self.pin_prompt() else {
+            return;
+        };
+        let action_id = if pinned { "unpin" } else { "pin" };
+        self.awaiting_action = true;
+        let _ = self.tx.send(WindowEvent {
+            window: self.window,
+            kind: WindowEventKind::Action,
+            text: String::new(),
+            item: None,
+            action: Some(action_id.to_string()),
+        });
+        cx.notify();
+    }
+
+    /// Close this surface: a standalone window closes itself, a workspace tab
+    /// asks the workspace to drop the tab (and its window when it was last).
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::mac_window::disable_touch_bar();
+        if let Some(workspace) = self.embed.clone() {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.close_plugin(self.window, cx);
+                });
+            }
+            return;
+        }
+        self.close_requested = true;
+        window.remove_window();
     }
 
     /// Debounce and result draining, on the window's own clock.
@@ -611,9 +698,7 @@ impl PluginWindowView {
         // editing keys while focused; this handler keeps Escape as a fallback.
         if self.is_generic_view() {
             if key == "escape" {
-                self.close_requested = true;
-                crate::mac_window::disable_touch_bar();
-                window.remove_window();
+                self.request_close(window, cx);
                 return;
             }
             return;
@@ -634,11 +719,7 @@ impl PluginWindowView {
         // its own key context, and this handler never sees them. The window
         // keeps only the shortcuts that must work regardless of focus.
         match key {
-            "escape" => {
-                self.close_requested = true;
-                crate::mac_window::disable_touch_bar();
-                window.remove_window();
-            }
+            "escape" => self.request_close(window, cx),
             // ⌘↩ runs the primary toolbar action (format the input) - the
             // shortcut the "执行 ⌘↩" button has always promised.
             "enter" if command => self.format(window, cx),
@@ -944,6 +1025,7 @@ impl PluginWindowView {
             return;
         };
         let state = state.clone();
+        let weak = cx.weak_entity();
         self.outdenting = true;
         // Deferred: this method runs inside the editor's `InputEditsEvent`
         // subscriber, while the plugin view is being updated. Updating the
@@ -951,23 +1033,28 @@ impl PluginWindowView {
         // PluginWindowView while it is already being updated"), and the
         // panic aborts through the window procedure. The deferred effect runs
         // once the current update has unwound.
+        //
+        // The handle update is only used to get a `&mut Window` and app
+        // context; the view is reached through its weak entity, so this works
+        // whether the root view is the plugin view (standalone) or the
+        // workspace that embeds it (tabs).
         cx.defer(move |cx| {
-            let _ = handle.update(cx, |root, window, cx| {
-                let Ok(view) = root.view().clone().downcast::<Self>() else {
-                    return;
-                };
-                view.update(cx, |view, cx| {
-                    state.update(cx, |state, cx| {
-                        // Select the two spaces before the brace, delete them, and
-                        // park the caret back after the brace (byte offsets: the
-                        // selection API speaks bytes, see `selection.rs`).
-                        state.set_selected_range(range.clone(), cx);
-                        state.replace("", window, cx);
-                        state.set_selected_range(range.start + 1..range.start + 1, cx);
+            let _ = handle.update(cx, |_root, window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |view, cx| {
+                        state.update(cx, |state, cx| {
+                            // Select the two spaces before the brace, delete
+                            // them, and park the caret back after the brace
+                            // (byte offsets: the selection API speaks bytes,
+                            // see `selection.rs`).
+                            state.set_selected_range(range.clone(), cx);
+                            state.replace("", window, cx);
+                            state.set_selected_range(range.start + 1..range.start + 1, cx);
+                        });
+                        view.outdenting = false;
+                        cx.notify();
                     });
-                    view.outdenting = false;
-                    cx.notify();
-                });
+                }
             });
         });
     }
@@ -1532,7 +1619,7 @@ impl Render for PluginWindowView {
         // needs a `Window`; the handle is the only thing that survives the
         // frame, so capture it while it is live. The window root is the kit
         // Root; the plugin view is reached through `Root::view()`.
-        self.gpui_handle = window.window_handle().downcast::<gpui_component::Root>();
+        self.gpui_handle = Some(window.window_handle());
         // A plugin notice (已复制到剪贴板 / 复制失败 …) becomes a kit
         // notification. Deferred: pushing during render would re-enter the
         // window while the tree is being laid out.
@@ -1810,21 +1897,21 @@ impl Render for PluginWindowView {
                 // has focus; close the window on it like the editor branch.
                 .on_action(
                     cx.listener(|view: &mut Self, _: &Escape, window: &mut Window, cx| {
-                        view.close_requested = true;
-                        crate::mac_window::disable_touch_bar();
-                        window.remove_window();
+                        view.request_close(window, cx);
                         cx.notify();
                     }),
                 )
                 .flex()
                 .flex_col()
                 .size_full()
-                .rounded(px(platform_panel_radius(12.0)))
+                .when(!self.is_embedded(), |el| {
+                    el.rounded(px(platform_panel_radius(12.0)))
+                        .border_1()
+                        .border_color(color(theme.panel_border))
+                        .bg(color(theme.panel))
+                })
                 .overflow_hidden()
-                .border_1()
-                .border_color(color(theme.panel_border))
-                .bg(color(theme.panel))
-                .child(title_bar)
+                .when(!self.is_embedded(), |el| el.child(title_bar))
                 .child(input_row)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
@@ -1851,9 +1938,7 @@ impl Render for PluginWindowView {
             }))
             .on_action(
                 cx.listener(|view: &mut Self, _: &Escape, window: &mut Window, cx| {
-                    view.close_requested = true;
-                    crate::mac_window::disable_touch_bar();
-                    window.remove_window();
+                    view.request_close(window, cx);
                     cx.notify();
                 }),
             )
@@ -1861,13 +1946,16 @@ impl Render for PluginWindowView {
             .flex_col()
             .size_full()
             // Rounded corners need a transparent window behind them; without
-            // this the square OS background shows through the radius.
-            .rounded(px(platform_panel_radius(12.0)))
+            // this the square OS background shows through the radius. A tab
+            // inside the workspace leaves that chrome to the workspace.
+            .when(!self.is_embedded(), |el| {
+                el.rounded(px(platform_panel_radius(12.0)))
+                    .border_1()
+                    .border_color(color(theme.panel_border))
+                    .bg(color(theme.panel))
+            })
             .overflow_hidden()
-            .border_1()
-            .border_color(color(theme.panel_border))
-            .bg(color(theme.panel))
-            .child(title_bar)
+            .when(!self.is_embedded(), |el| el.child(title_bar))
             .child(toolbar(theme, self, cx))
             .child(div().h(px(1.0)).bg(color(theme.separator)))
             // The editor and the tree are always side by side: the tree is
@@ -2162,6 +2250,9 @@ pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
         },
         move |window, cx| {
             window.activate_window();
+            // Bring the window to the Space the user is looking at, even if
+            // it was left behind on another one.
+            crate::mac_window::move_to_active_space(window);
             // GPUI 0.3.0 leaves the Resizable style off titlebar-less windows;
             // without it the custom-chrome plugin window has no resize handles.
             crate::mac_window::ensure_resizable(window);

@@ -444,6 +444,17 @@ pub fn show_activated_raw(native: NativeWindow) -> bool {
     show_raw(native)
 }
 
+/// Windows has no Spaces; the window comes forward on the current virtual
+/// desktop through `show_activated_raw`.
+pub fn move_to_active_space(_window: &Window) -> bool {
+    true
+}
+
+/// Native-handle variant of [`move_to_active_space`]; Windows has no Spaces.
+pub fn move_to_active_space_raw(_native: NativeWindow) -> bool {
+    true
+}
+
 /// Quit from outside the UI thread: Windows has no GCD to hop to the main
 /// queue with, so the caller's thread runs it directly.
 pub fn terminate_app() {}

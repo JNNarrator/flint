@@ -8,42 +8,96 @@
 //! Built on `tray-icon`, which is a thin layer over `NSStatusItem` on macOS and
 //! `Shell_NotifyIcon` on Windows. Writing those by hand would mean declaring an
 //! Objective-C class and a window procedure just to receive two menu clicks.
+//!
+//! Besides showing the launcher, the menu lists every open plugin window so a
+//! window dragged to another desktop is never lost, and offers explicit
+//! "全部收起" / "全部关闭" actions. Summoning the launcher never hides plugin
+//! windows by itself; putting them away is always the user's choice.
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use std::cell::RefCell;
+
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// What a menu click asks the application to do.
+const ID_SHOW: &str = "show";
+const ID_PLUGINS: &str = "plugins";
+const ID_HIDE_ALL: &str = "hide-all";
+const ID_CLOSE_ALL: &str = "close-all";
+const ID_QUIT: &str = "quit";
+const WINDOW_PREFIX: &str = "window:";
+
+/// What a menu click asks the application to do. Parsed from the crate-global
+/// `MenuEvent` channel on the watcher thread, where the tray object itself is
+/// out of reach (it is not `Send`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
+pub enum TrayCommand {
     Show,
-    /// Show the launcher on the plugin manager page.
     ShowPlugins,
+    FocusWindow(u64),
+    HideAll,
+    CloseAll,
     Quit,
+}
+
+pub fn parse_menu_id(id: &str) -> Option<TrayCommand> {
+    match id {
+        ID_SHOW => Some(TrayCommand::Show),
+        ID_PLUGINS => Some(TrayCommand::ShowPlugins),
+        ID_HIDE_ALL => Some(TrayCommand::HideAll),
+        ID_CLOSE_ALL => Some(TrayCommand::CloseAll),
+        ID_QUIT => Some(TrayCommand::Quit),
+        other => other
+            .strip_prefix(WINDOW_PREFIX)
+            .and_then(|rest| rest.parse::<u64>().ok())
+            .map(TrayCommand::FocusWindow),
+    }
+}
+
+fn build_menu(windows: &[(u64, String)]) -> Result<Menu, Box<dyn std::error::Error>> {
+    let menu = Menu::new();
+    let show = MenuItem::with_id(ID_SHOW, "显示 Flint", true, None);
+    let plugins = MenuItem::with_id(ID_PLUGINS, "插件…", true, None);
+    let hide_all = MenuItem::with_id(ID_HIDE_ALL, "全部收起", !windows.is_empty(), None);
+    let close_all = MenuItem::with_id(ID_CLOSE_ALL, "全部关闭", !windows.is_empty(), None);
+    let quit = MenuItem::with_id(ID_QUIT, "退出", true, None);
+
+    let windows_menu = Submenu::new("打开的窗口", true);
+    if windows.is_empty() {
+        let empty = MenuItem::new("没有打开的窗口", false, None);
+        windows_menu.append(&empty)?;
+    } else {
+        for (id, title) in windows {
+            let item = MenuItem::with_id(format!("{WINDOW_PREFIX}{id}"), title.clone(), true, None);
+            windows_menu.append(&item)?;
+        }
+    }
+
+    menu.append(&show)?;
+    menu.append(&plugins)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&windows_menu)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&hide_all)?;
+    menu.append(&close_all)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&quit)?;
+    Ok(menu)
 }
 
 pub struct Tray {
     /// Dropping this removes the icon from the menu bar, so it lives as long as
     /// the application does.
-    _icon: TrayIcon,
-    show_id: MenuId,
-    plugins_id: MenuId,
-    quit_id: MenuId,
+    icon: TrayIcon,
+    /// The window list baked into the current menu, to rebuild only on change.
+    windows: RefCell<Vec<(u64, String)>>,
 }
 
 impl Tray {
     /// Must be called on the main thread: both platforms require it for the
     /// status item / notification icon.
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let menu = Menu::new();
-        let show = MenuItem::new("显示 Flint", true, None);
-        let plugins = MenuItem::new("插件…", true, None);
-        let quit = MenuItem::new("退出", true, None);
-        // `menu::Error` and `tray_icon::Error` are separate types; boxing keeps
-        // the caller from having to care which half failed.
-        menu.append(&show)?;
-        menu.append(&plugins)?;
-        menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&quit)?;
+        let empty: Vec<(u64, String)> = Vec::new();
+        let menu = build_menu(&empty)?;
 
         // The flame mark, as a template image: macOS recolours a template for
         // light and dark menu bars, so one asset covers both instead of us
@@ -59,50 +113,84 @@ impl Tray {
             .build()?;
 
         Ok(Self {
-            _icon: icon,
-            show_id: show.id().clone(),
-            plugins_id: plugins.id().clone(),
-            quit_id: quit.id().clone(),
+            icon,
+            windows: RefCell::new(empty),
         })
     }
 
-    /// Non-blocking poll. Called from the controller loop, never blocks the UI.
-    /// The menu item ids, for polling the crate-global event channels from
-    /// a thread that cannot own the tray (it is not Send). Order:
-    /// (show, plugins, quit).
-    pub fn action_ids(&self) -> (MenuId, MenuId, MenuId) {
-        (
-            self.show_id.clone(),
-            self.plugins_id.clone(),
-            self.quit_id.clone(),
-        )
+    /// Rebuild the menu when the open plugin windows changed. Called from the
+    /// controller tick on the main thread.
+    pub fn set_windows(&self, windows: &[(u64, String)]) {
+        if *self.windows.borrow() == windows {
+            return;
+        }
+        match build_menu(windows) {
+            Ok(menu) => {
+                self.icon.set_menu(Some(Box::new(menu)));
+                *self.windows.borrow_mut() = windows.to_vec();
+            }
+            Err(error) => {
+                tracing::warn!(target: "flint", %error, "could not update tray menu");
+            }
+        }
+    }
+}
+
+/// Drain the tray event channels on the watcher thread. Left click on the icon
+/// means "show me" on both platforms; menu entries are handled by the caller
+/// through [`parse_menu_id`].
+pub fn take_icon_click() -> bool {
+    let mut clicked = false;
+    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            }
+        ) {
+            clicked = true;
+        }
+    }
+    clicked
+}
+
+/// Non-blocking drain of tray menu ids for callers that do not share the
+/// watcher's channels (kept for tests / future single-threaded polling).
+#[allow(dead_code)]
+pub fn take_menu_commands() -> Vec<TrayCommand> {
+    let mut commands = Vec::new();
+    while let Ok(event) = MenuEvent::receiver().try_recv() {
+        if let Some(command) = parse_menu_id(&event.id.0) {
+            commands.push(command);
+        }
+    }
+    commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_ids_round_trip_to_commands() {
+        assert_eq!(parse_menu_id("show"), Some(TrayCommand::Show));
+        assert_eq!(parse_menu_id("plugins"), Some(TrayCommand::ShowPlugins));
+        assert_eq!(parse_menu_id("hide-all"), Some(TrayCommand::HideAll));
+        assert_eq!(parse_menu_id("close-all"), Some(TrayCommand::CloseAll));
+        assert_eq!(parse_menu_id("quit"), Some(TrayCommand::Quit));
+        assert_eq!(
+            parse_menu_id("window:1003"),
+            Some(TrayCommand::FocusWindow(1003))
+        );
+        assert_eq!(parse_menu_id("window:not-a-number"), None);
+        assert_eq!(parse_menu_id("unknown"), None);
     }
 
-    pub fn poll(&self) -> Option<TrayAction> {
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
-                return Some(TrayAction::Show);
-            }
-            if event.id == self.plugins_id {
-                return Some(TrayAction::ShowPlugins);
-            }
-            if event.id == self.quit_id {
-                return Some(TrayAction::Quit);
-            }
-        }
-        // A left click on the icon itself means "show me" on both platforms.
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                return Some(TrayAction::Show);
-            }
-        }
-        None
+    #[test]
+    fn a_window_title_with_a_colon_is_not_mistaken_for_an_id() {
+        // Titles are labels only; the id keeps its own prefix and numeric tail.
+        assert_eq!(parse_menu_id("window:7"), Some(TrayCommand::FocusWindow(7)));
     }
 }

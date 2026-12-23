@@ -24,7 +24,7 @@
 use gpui::Window;
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::NSWindowStyleMask;
+use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -618,6 +618,36 @@ pub fn dispatch_on_main(f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Let macOS move this window to whichever Space is active when it is shown.
+///
+/// Flint runs as an accessory app and creates its plugin windows outside the
+/// usual app activation flow. Without this collection behavior a window that
+/// was left on another Space stays there when the launcher opens or focuses
+/// it, which makes the window look like it never opened at all. Moving to the
+/// active Space is deliberate: the user asked for a pin to follow them, not to
+/// copy the window onto every Space.
+pub fn move_to_active_space_raw(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        let window = native.0 as *mut AnyObject;
+        let behavior: NSWindowCollectionBehavior = msg_send![window, collectionBehavior];
+        // CanJoinAllSpaces and MoveToActiveSpace are mutually exclusive in
+        // AppKit (it throws NSInternalInconsistencyException). Drop the former
+        // if something set it, then move to the active Space.
+        let behavior = behavior & !NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::MoveToActiveSpace;
+        let _: () = msg_send![window, setCollectionBehavior: behavior];
+    }
+    true
+}
+
+/// Compute the NSWindow pointer into a NativeWindow for the space fix.
+pub fn move_to_active_space(window: &Window) -> bool {
+    move_to_active_space_raw(native_handle(window))
+}
+
 /// Show the window and bring the application to the front - the summon path
 /// for when the controller tick is not running (the launcher is hidden and
 /// its frame source stopped). Call on the main thread only.
@@ -625,10 +655,15 @@ pub fn show_activated_raw(native: NativeWindow) -> bool {
     if !native.is_valid() {
         return false;
     }
+    // Do not touch collectionBehavior here: the launcher panel joins every
+    // Space (CanJoinAllSpaces), and AppKit throws when a window asks for both
+    // that and MoveToActiveSpace. Plugin windows get the behavior applied by
+    // the plugin-window focus path instead.
     unsafe {
         let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
         let _: () = msg_send![native.0 as *mut AnyObject, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+        let _: () = msg_send![native.0 as *mut AnyObject, orderFrontRegardless];
     }
     true
 }

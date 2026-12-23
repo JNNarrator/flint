@@ -1158,8 +1158,7 @@ mod tests {
     fn a_long_output_is_truncated_without_killing_the_command() {
         // Closing the pipe at the cap used to kill the writer with SIGPIPE,
         // which surfaced as "exit code -1" for a command that had answered.
-        let script =
-            "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done";
+        let script = "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done";
         let output = super::run_command(
             "/bin/sh",
             &["-c".to_string(), script.to_string()],

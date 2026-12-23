@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::{AppearancePref, GlassPref, PluginWindowMode};
+use crate::{AppearancePref, GlassPref, PluginWindowLayout, PluginWindowMode};
 
 /// One value the UI can change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum Setting {
     Appearance(AppearancePref),
     Glass(GlassPref),
     PluginWindows(PluginWindowMode),
+    PluginWindowLayout(PluginWindowLayout),
     CheckUpdates(bool),
     EditorFontSize(u32),
     TreeFontSize(u32),
@@ -29,6 +30,7 @@ impl Setting {
             Setting::Appearance(_) => "appearance",
             Setting::Glass(_) => "glass",
             Setting::PluginWindows(_) => "plugin_windows",
+            Setting::PluginWindowLayout(_) => "plugin_window_layout",
             Setting::CheckUpdates(_) => "check_updates",
             Setting::EditorFontSize(_) => "editor_font_size",
             Setting::TreeFontSize(_) => "tree_font_size",
@@ -46,6 +48,7 @@ impl Setting {
             Setting::Appearance(value) => serde_json::to_value(value),
             Setting::Glass(value) => serde_json::to_value(value),
             Setting::PluginWindows(value) => serde_json::to_value(value),
+            Setting::PluginWindowLayout(value) => serde_json::to_value(value),
             Setting::CheckUpdates(value) => serde_json::to_value(value),
             Setting::EditorFontSize(value) => serde_json::to_value(value),
             Setting::TreeFontSize(value) => serde_json::to_value(value),
@@ -237,6 +240,36 @@ mod tests {
     }
 
     #[test]
+    fn plugin_window_layout_round_trips_through_the_file() {
+        let path = temp("layout");
+        save(
+            &path,
+            Setting::PluginWindowLayout(PluginWindowLayout::Windows),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("plugin_window_layout = \"windows\""),
+            "the layout must be a snake_case string:\n{text}"
+        );
+        let (config, problem) = crate::Config::load_or_default(&path);
+        assert_eq!(problem, None);
+        assert_eq!(config.plugin_window_layout, PluginWindowLayout::Windows);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_plugin_windows_key_still_parses() {
+        let path = temp("legacy-windows");
+        std::fs::write(&path, "plugin_windows = \"detached\"\n").unwrap();
+        let (config, problem) = crate::Config::load_or_default(&path);
+        assert_eq!(problem, None);
+        assert_eq!(config.plugin_windows, PluginWindowMode::Detached);
+        assert_eq!(config.plugin_window_layout, PluginWindowLayout::Tabs);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn a_bool_toggle_writes_a_bare_boolean_and_reads_back() {
         let path = temp("check-updates");
         save(&path, Setting::CheckUpdates(false)).unwrap();
@@ -266,6 +299,8 @@ mod tests {
             Setting::Glass(GlassPref::Glass),
             Setting::PluginWindows(PluginWindowMode::Attached),
             Setting::PluginWindows(PluginWindowMode::Detached),
+            Setting::PluginWindowLayout(PluginWindowLayout::Tabs),
+            Setting::PluginWindowLayout(PluginWindowLayout::Windows),
             Setting::CheckUpdates(false),
             Setting::CheckUpdates(true),
             Setting::EditorFontSize(14),
