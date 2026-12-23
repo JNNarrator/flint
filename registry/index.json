@@ -116,9 +116,9 @@
       "name": "端口与进程",
       "summary": "查看监听端口与占用进程；按 CPU 看进程，停止 / 重启 launchd 与 brew services 服务；每行可定位到程序。",
       "repo": "https://github.com/JNNarrator/flint-plugin-ports",
-      "version": "0.2.1",
-      "release": "v0.2.1",
-      "commit": "d36d01b",
+      "version": "0.2.2",
+      "release": "v0.2.2",
+      "commit": "059d8d9",
       "protocol": 1,
       "license": "MIT",
       "maintainer": "JNNarrator",
@@ -131,18 +131,18 @@
       "assets": [
         {
           "platform": "macos-aarch64",
-          "file": "dev.flint.ports-0.2.1-macos-universal.flintplugin",
-          "sha256": "29af73e32241fea0798c472183eb093cd95c6412905fdcd525ae0bc993f0701a"
+          "file": "dev.flint.ports-0.2.2-macos-universal.flintplugin",
+          "sha256": "e5e1ed320ae67d74e29d1870c113681d66a470efa238519687f5ac01b5d40f68"
         },
         {
           "platform": "macos-x86_64",
-          "file": "dev.flint.ports-0.2.1-macos-universal.flintplugin",
-          "sha256": "29af73e32241fea0798c472183eb093cd95c6412905fdcd525ae0bc993f0701a"
+          "file": "dev.flint.ports-0.2.2-macos-universal.flintplugin",
+          "sha256": "e5e1ed320ae67d74e29d1870c113681d66a470efa238519687f5ac01b5d40f68"
         },
         {
           "platform": "windows-x86_64",
-          "file": "dev.flint.ports-0.2.1-windows-x86_64.flintplugin",
-          "sha256": "6ff2b707d74f44909535da7484b1aebe70b90b94c21756e286d9cd93388e517b"
+          "file": "dev.flint.ports-0.2.2-windows-x86_64.flintplugin",
+          "sha256": "fc3cad92c5b45df86f08c9db618ab351b8c712f149f54b5f666965bbd042cf36"
         }
       ]
     }
