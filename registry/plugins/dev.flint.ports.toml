@@ -3,9 +3,9 @@ id = "dev.flint.ports"
 name = "端口与进程"
 summary = "查看监听端口与占用进程；按 CPU 看进程，停止 / 重启 launchd 与 brew services 服务；每行可定位到程序。"
 repo = "https://github.com/JNNarrator/flint-plugin-ports"
-version = "0.2.0"
-release = "v0.2.0"
-commit = "6071226"
+version = "0.2.1"
+release = "v0.2.1"
+commit = "d36d01b"
 protocol = 1
 license = "MIT"
 maintainer = "JNNarrator"
@@ -14,15 +14,15 @@ capabilities = ["ui.window", "shell.exec", "process.kill", "clipboard.write"]
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]
 platform = "macos-aarch64"
-file = "dev.flint.ports-0.2.0-macos-universal.flintplugin"
-sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+file = "dev.flint.ports-0.2.1-macos-universal.flintplugin"
+sha256 = "29af73e32241fea0798c472183eb093cd95c6412905fdcd525ae0bc993f0701a"
 
 [[assets]]
 platform = "macos-x86_64"
-file = "dev.flint.ports-0.2.0-macos-universal.flintplugin"
-sha256 = "2fb42e391d4cef1bd29ab5967458a946970ce3199df3f00f0e673426689804d4"
+file = "dev.flint.ports-0.2.1-macos-universal.flintplugin"
+sha256 = "29af73e32241fea0798c472183eb093cd95c6412905fdcd525ae0bc993f0701a"
 
 [[assets]]
 platform = "windows-x86_64"
-file = "dev.flint.ports-0.2.0-windows-x86_64.flintplugin"
-sha256 = "cb65b8a3d2426e20c6f7cdd873e5f2d92e236eded97cfd70b5b850a2955df505"
+file = "dev.flint.ports-0.2.1-windows-x86_64.flintplugin"
+sha256 = "6ff2b707d74f44909535da7484b1aebe70b90b94c21756e286d9cd93388e517b"
