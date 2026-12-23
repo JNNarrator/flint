@@ -377,11 +377,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.3.15 target/release dist  # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.3.15     # zip + NSIS 安装器
+./scripts/package-macos.sh 1.3.16 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.3.16     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.3.15 && git push --tags
+git tag v1.3.16 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。
