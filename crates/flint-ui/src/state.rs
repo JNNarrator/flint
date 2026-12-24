@@ -189,14 +189,6 @@ impl LauncherState {
         opened
     }
 
-    /// Open a page a plugin asked for.
-    pub fn open_plugin_page(&mut self, page: crate::page::Page) -> bool {
-        self.save_active_input();
-        let opened = self.pages.open(page).is_ok();
-        self.load_active_input();
-        opened
-    }
-
     pub fn activate_page(&mut self, index: usize) -> bool {
         self.save_active_input();
         let switched = self.pages.activate(index);
@@ -245,21 +237,8 @@ impl LauncherState {
     }
 
     /// The launcher's search text.
-    ///
-    /// While a plugin page owns the input, `input` belongs to that page. The
-    /// search box must keep showing what the user searched, or going back to
-    /// home would look like the query was thrown away.
     pub fn search_text(&self) -> &str {
-        if self.page_owns_input() {
-            &self.pages.pages()[0].state.input
-        } else {
-            &self.input
-        }
-    }
-
-    /// Does the active page draw its own input area?
-    pub fn page_owns_input(&self) -> bool {
-        self.pages.active().owns_input()
+        &self.input
     }
 
     pub fn is_home(&self) -> bool {
@@ -278,18 +257,6 @@ impl LauncherState {
 
     pub fn push_char(&mut self, ch: char) {
         self.input.push(ch);
-    }
-
-    /// Replace the active plugin page's input buffer from its kit Input.
-    ///
-    /// `input` mirrors the active page's buffer, so keeping both in step makes
-    /// a later page switch save exactly what the user typed instead of
-    /// clobbering it with the text the page opened with.
-    pub fn set_page_input(&mut self, text: String) {
-        if self.page_owns_input() {
-            self.pages.active_mut().state.input = text.clone();
-            self.input = text;
-        }
     }
 
     pub fn backspace(&mut self) {

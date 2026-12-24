@@ -20,7 +20,7 @@
   `docs/插件开发.md`，只依赖 Spark Protocol 不链接宿主代码）、发布（打 tag →
   上传 `.flintplugin` → 回宿主仓库登记条目）
 - `plugin.toml` 清单：id 全局唯一，capabilities 少报比多报危险。
-  新增字段：`standalone`（是否在任务栏/程序坞单独占一项）、`icon`（插件图标路径）。
+  插件清单里的 `icon` 是工作台标签页图标；旧字段 `standalone` / `window` 仍能解析但会被宿主忽略。
 - release 产物：`<id>-<版本>-<平台>.flintplugin`，随 `SHA256SUMS` 一起上传
 
 ## 为什么只存指针
@@ -42,7 +42,6 @@
 | `protocol` | 固定 `1`，宿主协议版本 |
 | `license` / `maintainer` | 许可证、维护者 |
 | `capabilities` | 插件会申请的能力，安装前展示给用户 |
-| `standalone` | 可选。`true` 表示这个插件窗口要独立的程序坞 / 任务栏条目，省略即 `false` |
 | `[[assets]]` | 每个平台一条：`platform` / `file` / `sha256` |
 
 平台名格式：`macos-aarch64`、`macos-x86_64`、`windows-x86_64`。

@@ -319,43 +319,6 @@ pub fn set_accessory_policy() -> bool {
     false
 }
 
-/// Make a window appear as its own taskbar entry, independent of the launcher.
-///
-/// Sets `WS_EX_APPWINDOW` on the window's extended style. Without this, all
-/// windows of the process share one taskbar button; with it, the window gets
-/// its own button that can be closed independently.
-pub fn acquire_standalone_entry(window: &Window) -> bool {
-    let handle = hwnd(window);
-    if handle.is_null() {
-        return false;
-    }
-    unsafe {
-        let ex_style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-        SetWindowLongPtrW(handle, GWL_EXSTYLE, ex_style | WS_EX_APPWINDOW);
-    }
-    true
-}
-
-/// Nothing to release here: a taskbar button belongs to its window, and
-/// destroying the window destroys the button. Only macOS needs the
-/// acquire/release pair, because only macOS ties the entry to the process.
-pub fn release_standalone_entry() -> bool {
-    false
-}
-
-/// The taskbar icon is not taken from the plugin yet.
-///
-/// Windows wants an `HICON`, which means decoding the PNG into a DIB and
-/// wrapping it (`CreateDIBSection` + `CreateIconIndirect`). A malformed
-/// `HICON` shows up as garbage in the taskbar - a worse outcome than the
-/// launcher's own icon - and unlike macOS there is no `imageWithContentsOfFile:`
-/// to hand the work to. The plugin's icon is drawn in the window's title bar
-/// instead, which is where a user looks while the window is in front.
-/// Deliberately unimplemented, not overlooked.
-pub fn set_app_icon(_path: Option<&std::path::Path>) -> bool {
-    false
-}
-
 /// Windows has no touch bar to keep AppKit's finder away from.
 pub fn disable_touch_bar() -> bool {
     false

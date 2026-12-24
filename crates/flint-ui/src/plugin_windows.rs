@@ -1,11 +1,10 @@
-//! Plugin windows the host knows about, plus the `ui.pin` service.
+//! Plugin tabs the host knows about, plus the `ui.pin` service.
 //!
-//! A plugin names the window it wants pinned by the id it was handed. The
-//! host must not take that number on faith: every open detached window is
-//! recorded here with the plugin that owns it, and `ui.pin` only accepts a
-//! window whose owner matches the calling plugin. Window ids are per-launcher
-//! (a counter), so a plugin cannot pin or move the launcher or another
-//! plugin's window by guessing.
+//! Every plugin window lives as a tab in the shared workspace window. A plugin
+//! names its window by the id it was handed; the host records each live tab
+//! with its plugin and the shared window's native handle, and routes focus and
+//! close through the workspace. `ui.pin` only accepts a window whose owner
+//! matches the calling plugin, and pins the shared window it lives in.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,17 +14,14 @@ use serde_json::{Value, json};
 
 use crate::mac_window::NativeWindow;
 
-/// One live detached plugin window.
+/// One live plugin tab in the shared workspace.
 struct OwnedWindow {
     plugin: String,
     title: String,
+    /// The shared workspace window's native handle.
     native: NativeWindow,
     alive: Arc<AtomicBool>,
     pinned: bool,
-    /// True when the window is a tab inside the shared workspace: its
-    /// `native` is the workspace window, and focus/close go through the
-    /// workspace rather than raw AppKit calls on the shared window.
-    embedded: bool,
 }
 
 impl OwnedWindow {
@@ -39,37 +35,14 @@ fn windows() -> &'static Mutex<HashMap<u64, OwnedWindow>> {
     WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Record a newly created detached window. Called on the main thread with
-/// the NSWindow/HWND in hand.
+/// Record a tab in the shared workspace window. The native handle is the
+/// workspace window; focusing or closing this tab is routed through it.
 pub(crate) fn register(
     plugin: &str,
     window: u64,
     title: &str,
     native: NativeWindow,
     alive: Arc<AtomicBool>,
-) {
-    insert(plugin, window, title, native, alive, false);
-}
-
-/// Record a tab in the shared workspace window. The native handle is the
-/// workspace window; focusing or closing this tab is routed through it.
-pub(crate) fn register_embedded(
-    plugin: &str,
-    window: u64,
-    title: &str,
-    native: NativeWindow,
-    alive: Arc<AtomicBool>,
-) {
-    insert(plugin, window, title, native, alive, true);
-}
-
-fn insert(
-    plugin: &str,
-    window: u64,
-    title: &str,
-    native: NativeWindow,
-    alive: Arc<AtomicBool>,
-    embedded: bool,
 ) {
     windows().lock().unwrap_or_else(|e| e.into_inner()).insert(
         window,
@@ -79,7 +52,6 @@ fn insert(
             native,
             alive,
             pinned: false,
-            embedded,
         },
     );
 }
@@ -100,19 +72,13 @@ pub(crate) fn native_for(plugin: &str, window: u64) -> Option<NativeWindow> {
     (entry.plugin == plugin && entry.is_alive() && entry.native.is_valid()).then_some(entry.native)
 }
 
-/// A live window owned by `plugin`, if any, with whether it is embedded.
-fn find_entry_by_plugin(plugin: &str) -> Option<(u64, NativeWindow, bool)> {
+/// A live window owned by `plugin`, if any.
+fn find_by_plugin(plugin: &str) -> Option<(u64, NativeWindow)> {
     let guard = windows().lock().unwrap_or_else(|e| e.into_inner());
     guard
         .iter()
         .find(|(_, entry)| entry.plugin == plugin && entry.is_alive() && entry.native.is_valid())
-        .map(|(id, entry)| (*id, entry.native, entry.embedded))
-}
-
-/// A live window owned by `plugin`, if any. Used by the hotkey service to
-/// focus a window that is already open and to close it on toggle-off.
-pub(crate) fn find_by_plugin(plugin: &str) -> Option<(u64, NativeWindow)> {
-    find_entry_by_plugin(plugin).map(|(id, native, _)| (id, native))
+        .map(|(id, entry)| (*id, entry.native))
 }
 
 /// Whether the plugin has a live window recorded. Used to decide whether a
@@ -121,34 +87,22 @@ pub(crate) fn has_window(plugin: &str) -> bool {
     find_by_plugin(plugin).is_some()
 }
 
-/// Ask the window to close natively. Runs on the main queue: the AppKit
-/// `close` path re-enters GPUI's app state, so it must not run inside a
-/// plugin capability thread or a GPUI borrow.
+/// Ask the tab to close through the workspace, which also closes the shared
+/// window when it was the last tab.
 pub(crate) fn close_plugin_window(plugin: &str) -> bool {
-    let Some((id, native, embedded)) = find_entry_by_plugin(plugin) else {
+    let Some((id, _native)) = find_by_plugin(plugin) else {
         return false;
     };
-    if embedded {
-        crate::workspace::queue_close(id);
-        return true;
-    }
-    // Fire-and-forget: this is also called from the launcher's own UI thread
-    // (window strip / switcher), where waiting for the main queue would
-    // deadlock until the timeout.
-    crate::mac_window::dispatch_on_main(move || {
-        crate::mac_window::close_raw(native);
-    });
+    crate::workspace::queue_close(id);
     true
 }
 
 /// Bring an existing plugin window to the front and make it key.
 pub(crate) fn focus_plugin_window(plugin: &str) -> bool {
-    let Some((id, native, embedded)) = find_entry_by_plugin(plugin) else {
+    let Some((id, native)) = find_by_plugin(plugin) else {
         return false;
     };
-    if embedded {
-        crate::workspace::queue_focus(id);
-    }
+    crate::workspace::queue_focus(id);
     crate::mac_window::dispatch_on_main(move || {
         crate::mac_window::move_to_active_space_raw(native);
         crate::mac_window::show_activated_raw(native);
@@ -164,13 +118,11 @@ pub(crate) fn focus_window_id(window: u64) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&window)
         .filter(|entry| entry.is_alive() && entry.native.is_valid())
-        .map(|entry| (entry.native, entry.embedded));
-    let Some((native, embedded)) = entry else {
+        .map(|entry| entry.native);
+    let Some(native) = entry else {
         return false;
     };
-    if embedded {
-        crate::workspace::queue_focus(window);
-    }
+    crate::workspace::queue_focus(window);
     crate::mac_window::dispatch_on_main(move || {
         crate::mac_window::move_to_active_space_raw(native);
         crate::mac_window::show_activated_raw(native);
@@ -185,17 +137,11 @@ pub(crate) fn close_window_id(window: u64) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&window)
         .filter(|entry| entry.is_alive() && entry.native.is_valid())
-        .map(|entry| (entry.native, entry.embedded));
-    let Some((native, embedded)) = entry else {
+        .map(|entry| entry.native);
+    if entry.is_none() {
         return false;
-    };
-    if embedded {
-        crate::workspace::queue_close(window);
-        return true;
     }
-    crate::mac_window::dispatch_on_main(move || {
-        crate::mac_window::close_raw(native);
-    });
+    crate::workspace::queue_close(window);
     true
 }
 
@@ -231,25 +177,19 @@ pub(crate) fn hide_all_windows() -> usize {
     count
 }
 
-/// Close every open plugin window. Embedded tabs are closed through the
-/// workspace so the workspace window goes away with its last tab.
+/// Close every open plugin tab. They are closed through the workspace so the
+/// workspace window goes away with its last tab.
 pub(crate) fn close_all_windows() -> usize {
-    let entries: Vec<(u64, NativeWindow, bool)> = windows()
+    let entries: Vec<u64> = windows()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|(_, entry)| entry.is_alive() && entry.native.is_valid())
-        .map(|(id, entry)| (*id, entry.native, entry.embedded))
+        .map(|(id, _)| *id)
         .collect();
     let count = entries.len();
-    for (id, native, embedded) in entries {
-        if embedded {
-            crate::workspace::queue_close(id);
-        } else {
-            crate::mac_window::dispatch_on_main(move || {
-                crate::mac_window::close_raw(native);
-            });
-        }
+    for id in entries {
+        crate::workspace::queue_close(id);
     }
     count
 }
@@ -335,14 +275,4 @@ pub fn pin_service() -> flint_host::dispatch::HostService {
             other => Err(format!("unknown ui.pin operation {other:?}")),
         }
     })
-}
-
-/// Title of a live plugin window, for diagnostics.
-#[allow(dead_code)]
-pub(crate) fn title_of(plugin: &str) -> Option<String> {
-    let guard = windows().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .values()
-        .find(|entry| entry.plugin == plugin && entry.is_alive())
-        .map(|entry| entry.title.clone())
 }

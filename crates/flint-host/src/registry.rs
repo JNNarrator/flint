@@ -90,12 +90,11 @@ pub struct Entry {
     /// What the plugin will ask for, shown before anything is downloaded.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
-    /// Whether the plugin wants its own taskbar/Dock entry.
+    /// Legacy standalone hint, still accepted for old index entries.
     ///
-    /// Copied from the plugin's own manifest here for one reason: it changes
-    /// what installing the plugin does to the user's Dock or taskbar, and that
-    /// is worth saying before the download rather than after. Skipped when
-    /// false so every entry that does not care keeps the shape it had.
+    /// Every plugin window lives in the shared workspace window now, so this
+    /// field is ignored by the host. Skipped when false so existing entries
+    /// keep their shape.
     #[serde(default, skip_serializing_if = "is_false")]
     pub standalone: bool,
     /// At least one, or there is nothing to install.

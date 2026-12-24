@@ -29,7 +29,6 @@ use gpui_component::kbd::Kbd;
 use gpui_component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::tree::{Tree, TreeItem, TreeState};
 use gpui_component::{Disableable as _, IconName, Sizable};
 
 // The launcher's plugin manager keeps its row-removal key even though the
@@ -121,9 +120,8 @@ const INSTALL_PROMPT_BASE_HEIGHT: f32 = 150.0;
 const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Autostart, appearance, glass, updates, font sizes, plugin window layout,
-/// plugin shortcuts.
-const SETTINGS_ROWS: usize = 8;
+/// Autostart, appearance, glass, updates, font sizes, plugin shortcuts.
+const SETTINGS_ROWS: usize = 7;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone, Copy)]
@@ -132,19 +130,11 @@ pub struct InitialSettings {
     pub glass: crate::theme::GlassMode,
     /// Whether the launcher may ask GitHub for a newer release on its own.
     pub check_updates: bool,
-    /// Font size for the editor pane in detached plugin windows.
+    /// Font size for the editor pane in plugin tabs.
     pub editor_font_size: u32,
-    /// Font size for the tree pane in detached plugin windows.
+    /// Font size for the tree pane in plugin tabs.
     pub tree_font_size: u32,
-    /// How detached plugin windows are laid out.
-    pub window_layout: flint_config::PluginWindowLayout,
 }
-/// The input area a plugin page owns.
-pub(crate) const PAGE_INPUT_HEIGHT: f32 = 56.0;
-/// Height given to a plugin's output area.
-const PAGE_VIEW_HEIGHT: f32 = 190.0;
-/// A notice is one line, so its page stays short.
-const PAGE_NOTICE_HEIGHT: f32 = 46.0;
 /// Source id for the idle "recently opened" rows.
 const RECENTS_SOURCE: &str = "dev.flint.recents";
 
@@ -248,14 +238,11 @@ pub struct LauncherView {
     /// Where plugin windows appear: inside this window or on their own.
     /// Whether the launcher may ask GitHub for a newer release on its own.
     check_updates: bool,
-    /// Font size for the editor pane in detached plugin windows.
+    /// Font size for the editor pane in plugin tabs.
     editor_font_size: u32,
-    /// Font size for the tree pane in detached plugin windows.
+    /// Font size for the tree pane in plugin tabs.
     tree_font_size: u32,
-    /// Whether detached plugin windows share one tabbed workspace window or
-    /// each get their own OS window.
-    window_layout: flint_config::PluginWindowLayout,
-    /// Ids for detached windows. Separate from page ids so a plugin cannot tell
+    /// Ids for plugin tabs. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
     /// Detached-window opens requested by plugins, deferred to the next
@@ -295,7 +282,7 @@ pub struct LauncherView {
     /// A font size being typed on the settings page: the row and the digits
     /// so far. Committed by Enter, dropped by anything else that moves on.
     font_edit: Option<(usize, String)>,
-    /// Plugin windows that live in their own OS window.
+    /// Plugin windows living as tabs in the shared workspace.
     ///
     /// They are not pages: their content is not rendered here, and the strip
     /// only needs enough to list and focus them.
@@ -337,28 +324,12 @@ pub struct LauncherView {
     /// delegate writes the row here; the launcher reads it for ⌘⌫ without
     /// updating its own entity from inside a list callback.
     switcher_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
-    /// Attached plugin page preview as a gpui-kit List (P3): read-only rows
-    /// for `View::List`, snapshotted in `sync_attached_preview`.
-    attached_list: Option<Entity<ListState<AttachedListDelegate>>>,
-    /// Attached plugin page preview as a gpui-kit Tree (P3).
-    attached_tree: Option<Entity<TreeState>>,
-    /// The page whose attached preview is currently snapshotted, and whether
-    /// its view changed since the last sync.
-    attached_preview_page: u64,
-    attached_preview_dirty: bool,
     /// The launcher search box, rendered with the kit Input (wave 6): the kit
     /// engine owns caret, selection, undo and IME. Created lazily on the first
     /// render of an editable search surface (`InputState::new` needs a window).
     search_input: Option<Entity<InputState>>,
     /// Keeps the `InputEvent::Change` subscription alive.
     _search_input_sub: Option<gpui::Subscription>,
-    /// The attached plugin page's own input (wave 7), rendered with the kit
-    /// Input: the page buffer stays the source of truth and the kit owns
-    /// caret, selection, undo and IME. Created lazily on the page's first
-    /// render. Shared across plugin pages and synced on page switches.
-    page_input: Option<Entity<InputState>>,
-    /// Keeps the page input's `InputEvent::Change` subscription alive.
-    _page_input_sub: Option<gpui::Subscription>,
     /// Placeholder last pushed to the kit Input, so a page switch only calls
     /// `set_placeholder` when the text actually changes.
     search_placeholder: Option<&'static str>,
@@ -377,12 +348,6 @@ pub struct LauncherView {
     /// Set when a prompt just appeared: the tick applies the window size
     /// the prompt needs (the modal panel is taller than the search row).
     focus_prompt: bool,
-    /// A keystroke that has not been sent to the plugin yet.
-    ///
-    /// Debounced because a fast typist produces a dozen of them a second and
-    /// every one is a round trip to another process. Replaced rather than
-    /// queued: only the newest text matters.
-    pending_page_event: Option<(std::time::Instant, PageEventRequest)>,
 }
 
 /// A plugin window that lives on its own.
@@ -401,12 +366,12 @@ struct DetachedWindow {
 
 /// One entry in the window strip.
 ///
-/// Pages and detached windows sit in the same row because to the user they are
-/// the same thing - "something I opened" - even though only one of them lives
-/// inside this window.
+/// Pages and plugin tabs sit in the same row because to the user they are the
+/// same thing - "something I opened" - even though only one of them lives
+/// inside the launcher's window.
 #[derive(Debug, Clone)]
 enum StripEntry {
-    Page { title: String, owns_input: bool },
+    Page { title: String },
     Detached { title: String },
 }
 
@@ -432,8 +397,6 @@ struct InstallPrompt {
 enum FocusSurface {
     /// Home / plugin manager: the kit search Input.
     Search,
-    /// Attached plugin page: its own kit Input.
-    Page,
     /// Settings, switcher: the launcher root.
     Root,
 }
@@ -531,21 +494,6 @@ struct InstallOutcome {
     is_update: bool,
     result: Result<(), String>,
 }
-
-/// One event on its way to a plugin.
-#[derive(Debug, Clone)]
-pub struct PageEventRequest {
-    pub window: u64,
-    pub source: String,
-    pub text: String,
-    pub close: bool,
-}
-
-/// How long to wait after the last keystroke before asking the plugin.
-///
-/// Short enough to feel live, long enough that a burst of typing costs one
-/// round trip instead of ten.
-const PAGE_EVENT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 
 impl LauncherView {
     pub fn new(
@@ -668,7 +616,6 @@ impl LauncherView {
             check_updates: settings.check_updates,
             editor_font_size: settings.editor_font_size,
             tree_font_size: settings.tree_font_size,
-            window_layout: settings.window_layout,
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
             registry_index: None,
@@ -698,17 +645,10 @@ impl LauncherView {
             launcher_scroll_to_top: false,
             switcher_list: None,
             switcher_selection: std::rc::Rc::new(std::cell::Cell::new(None)),
-            attached_list: None,
-            attached_tree: None,
-            attached_preview_page: 0,
-            attached_preview_dirty: false,
             search_input: None,
             _search_input_sub: None,
-            page_input: None,
-            _page_input_sub: None,
             search_placeholder: None,
             focus_surface: None,
-            pending_page_event: None,
         };
 
         // Windows: the shell extracts program icons on this thread (see
@@ -754,8 +694,7 @@ impl LauncherView {
     }
 
     /// Whether the search row is a live text field: home and the plugin
-    /// manager. Settings shows its title and attached plugin pages show the
-    /// saved home query, while typing there belongs to the page's own input.
+    /// manager. Settings shows its title instead.
     fn search_box_editable(&self) -> bool {
         // The switcher replaces the search UI: leaving focus in the hidden
         // Input swallowed ↑↓/Enter, so the switcher looked keyboard-dead.
@@ -775,11 +714,6 @@ impl LauncherView {
     fn active_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.search_box_editable()
             && let Some(input) = self.search_input.as_ref()
-        {
-            return input.read(cx).focus_handle(cx);
-        }
-        if self.state.page_owns_input()
-            && let Some(input) = self.page_input.as_ref()
         {
             return input.read(cx).focus_handle(cx);
         }
@@ -852,62 +786,6 @@ impl LauncherView {
         }
     }
 
-    /// Create and keep the attached plugin page's kit Input in step with the
-    /// active page's buffer. Like the search box, `set_value` runs only when
-    /// the two differ and never during an IME composition. A changed value
-    /// mirrors back into the page buffer and queues the debounced plugin event.
-    fn sync_page_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.page_owns_input() {
-            return;
-        }
-        if self.page_input.is_none() {
-            let initial = self.state.pages.active().state.input.clone();
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("输入内容…")
-                    .default_value(initial)
-            });
-            let sub = cx.subscribe(&input, |view: &mut Self, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.page_input_changed(&input, cx);
-                }
-            });
-            self.page_input = Some(input);
-            self._page_input_sub = Some(sub);
-            return;
-        }
-        let input = self.page_input.as_ref().expect("checked above").clone();
-        if !input.read(cx).is_composing() {
-            let value = self.state.pages.active().state.input.clone();
-            if input.read(cx).value().as_ref() != value {
-                input.update(cx, |state, cx| state.set_value(value, window, cx));
-            }
-        }
-    }
-
-    /// Mirror the page input's kit value back into the active page buffer and
-    /// schedule the debounced event the plugin answers with a fresh view.
-    fn page_input_changed(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
-        if !self.state.page_owns_input() {
-            return;
-        }
-        let text = input.read(cx).value().to_string();
-        if self.state.pages.active().state.input == text {
-            return;
-        }
-        self.state.set_page_input(text);
-        self.queue_page_event();
-        cx.notify();
-    }
-
-    /// Put focus back in the attached plugin page's input after a click on
-    /// list chrome or empty space.
-    fn refocus_page_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.page_input.clone() {
-            input.update(cx, |state, cx| state.focus(window, cx));
-        }
-    }
-
     /// Keep keyboard focus on the live surface: the search box on home and
     /// the plugin manager, the launcher root everywhere else. Only a change
     /// moves focus, so a re-render never steals it back from a dialog.
@@ -917,8 +795,6 @@ impl LauncherView {
     fn take_focus_change(&mut self, cx: &App) -> Option<FocusHandle> {
         let desired = if self.search_box_editable() && self.search_input.is_some() {
             FocusSurface::Search
-        } else if self.state.page_owns_input() && self.page_input.is_some() {
-            FocusSurface::Page
         } else {
             FocusSurface::Root
         };
@@ -931,12 +807,6 @@ impl LauncherView {
                 .search_input
                 .as_ref()
                 .expect("search surface needs an input")
-                .read(cx)
-                .focus_handle(cx),
-            FocusSurface::Page => self
-                .page_input
-                .as_ref()
-                .expect("page surface needs an input")
                 .read(cx)
                 .focus_handle(cx),
             FocusSurface::Root => self.focus_handle.clone(),
@@ -1242,17 +1112,6 @@ impl LauncherView {
         rows as f32 * ROW_HEIGHT + headers as f32 * SECTION_HEADER_HEIGHT
     }
 
-    /// Height of a plugin page's output area.
-    fn page_view_height(&self) -> f32 {
-        match self.state.pages.active().view {
-            Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
-            Some(_) => PAGE_VIEW_HEIGHT,
-            // Nothing yet: keep the window from jumping when the first reply
-            // arrives by reserving the normal height.
-            None => PAGE_VIEW_HEIGHT,
-        }
-    }
-
     /// Plugins page height: input, strip, the visible rows (group headers
     /// included), footer. When the install confirmation is open, its own
     /// content replaces the list.
@@ -1349,19 +1208,6 @@ impl LauncherView {
         if self.state.active_body() == &crate::page::PageBody::Plugins {
             return self.plugins_height();
         }
-        if self.state.page_owns_input() {
-            let strip = if self.state.strip_pages().is_empty() {
-                0.0
-            } else {
-                PAGE_STRIP_HEIGHT
-            };
-            return INPUT_HEIGHT
-                + 1.0
-                + strip
-                + PAGE_INPUT_HEIGHT
-                + self.page_view_height()
-                + FOOTER_HEIGHT;
-        }
         let body = self.list_body_height();
         let notice = if self.state.notice.is_some() {
             NOTICE_HEIGHT
@@ -1408,9 +1254,6 @@ impl Render for LauncherView {
         if self.search_box_editable() {
             self.sync_search_input(window, cx);
         }
-        if self.state.page_owns_input() {
-            self.sync_page_input(window, cx);
-        }
         self.sync_window_size(window);
 
         // The search row is now the topmost element of the panel - there is no
@@ -1421,9 +1264,8 @@ impl Render for LauncherView {
         //
         // On home and the plugin manager it is a real gpui-kit Input (wave 6):
         // the kit owns the editing surface - caret, selection, undo, IME - and
-        // the view mirrors its value into `state.input`. Settings and attached
-        // plugin pages keep the static header row, since typing there is not
-        // for the search box.
+        // the view mirrors its value into `state.input`. Settings keeps the
+        // static header row, since typing there is not for the search box.
         let input = if self.search_box_editable() {
             let search_input = self
                 .search_input
@@ -1505,8 +1347,7 @@ impl Render for LauncherView {
                     .flex_shrink_0(),
                 )
                 .child({
-                    // The search box's static label: the saved home query, not
-                    // the attached plugin page's own input buffer below it.
+                    // The search box's static label: the saved home query.
                     let search = self.state.search_text().to_string();
                     let empty = search.is_empty();
                     // The caret always occupies its 2px of layout and only its
@@ -1982,76 +1823,6 @@ impl Render for LauncherView {
                 .into_any_element();
         }
 
-        // A plugin page draws its own input area. The launcher's search box is
-        // still there above it, still holding the search query - it just is not
-        // where typing goes while this page is focused.
-        if self.state.page_owns_input() {
-            let page = self.state.pages.active();
-            let input_label = page.input_label.clone();
-            let view = page.view.clone();
-            let attached_list = self.attached_list.clone();
-            let attached_tree = self.attached_tree.clone();
-            let page_input = self
-                .page_input
-                .as_ref()
-                .expect("page input synced above")
-                .clone();
-
-            return div()
-                .id("plugin-page")
-                .key_context("Launcher")
-                .on_action(cx.listener(Self::on_toggle_theme))
-                .track_focus(&self.focus_handle)
-                .on_key_down(
-                    cx.listener(|view: &mut Self, event: &KeyDownEvent, window, cx| {
-                        view.on_key(&event.keystroke, window, cx);
-                    }),
-                )
-                // Clicks on the page body should not take focus away from its
-                // own input; the next keystroke belongs there.
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|view: &mut Self, _event, window, cx| {
-                        view.refocus_page_input(window, cx);
-                    }),
-                )
-                .flex()
-                .flex_col()
-                .w(px(PANEL_WIDTH))
-                .h(px(self.panel_height()))
-                .bg(color(theme.panel))
-                .rounded(px(PANEL_RADIUS))
-                .panel_edge(theme)
-                .border_color(color(theme.panel_border))
-                .shadow_2xl()
-                .overflow_hidden()
-                .child(input)
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(page_strip(
-                    &self.strip_entries(),
-                    self.state.active_strip_slot(),
-                    theme,
-                    cx,
-                ))
-                .child(page_input_row(&input_label, &page_input, theme))
-                .child(div().h(px(1.0)).bg(color(theme.separator)))
-                .child(view_pane(
-                    view.as_ref(),
-                    theme,
-                    attached_list.as_ref(),
-                    attached_tree.as_ref(),
-                ))
-                .child({
-                    let mut column = div().flex().flex_col();
-                    if let Some(notice) = &self.state.notice {
-                        column = column.child(notice_row(notice, theme));
-                    }
-                    column
-                })
-                .child(footer(theme, &self.keymap, true, false, false, false))
-                .into_any_element();
-        }
-
         // The list keeps a fixed width whether or not the detail pane is open,
         // so opening a detail never reflows the rows the user is looking at.
         // Scope hint: which plugin the keyword narrowed to. One line, only
@@ -2396,15 +2167,11 @@ fn page_strip(
     for (slot, entry) in entries.iter().enumerate() {
         let active = active_slot == Some(slot);
         let title = match entry {
-            StripEntry::Page { title, .. } | StripEntry::Detached { title, .. } => title.clone(),
+            StripEntry::Page { title } | StripEntry::Detached { title } => title.clone(),
         };
-        // Home is the search surface; everything else is a page a plugin or the
-        // host opened, so the window glyph fits both cases.
-        let glyph = match entry {
-            StripEntry::Detached { .. } => "window",
-            StripEntry::Page { .. } if slot == 0 => "search",
-            StripEntry::Page { .. } => "window",
-        };
+        // Everything in the strip is a page or plugin window the host opened,
+        // so the window glyph fits both cases.
+        let glyph = "window";
         let ink = if active {
             theme.item_text
         } else {
@@ -2810,323 +2577,6 @@ fn notice_row(message: &str, theme: Theme) -> impl IntoElement {
         .child(message.to_string().to_string())
 }
 
-/// ambiguous, and losing the query on the way back.
-pub(crate) fn page_input_row(
-    label: &str,
-    input: &Entity<InputState>,
-    theme: Theme,
-) -> impl IntoElement {
-    // The page's own input is a kit Input now: caret, selection, undo and IME
-    // come from the component. The label keeps its caption above the field.
-    div()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(4.0))
-        .h(px(PAGE_INPUT_HEIGHT))
-        .px(px(INPUT_PADDING_X))
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(color(theme.hint_text))
-                .child(if label.is_empty() {
-                    "输入".to_string()
-                } else {
-                    label.to_string()
-                }),
-        )
-        .child(
-            Input::new(input)
-                .appearance(false)
-                .focus_bordered(false)
-                .p_0()
-                .text_size(px(15.0)),
-        )
-}
-
-/// One read-only list row on an attached plugin page.
-struct AttachedListRow {
-    title: String,
-    subtitle: String,
-}
-
-/// The attached plugin page's `View::List` preview as a kit List (P3). The
-/// preview is read-only (`selectable(false)`): hover and virtual scrolling
-/// come from the component, rows are snapshotted in `sync_attached_preview`.
-struct AttachedListDelegate {
-    rows: Vec<AttachedListRow>,
-    theme: Theme,
-}
-
-impl AttachedListDelegate {
-    fn new(items: &[flint_protocol::LauncherItem], theme: Theme) -> Self {
-        let mut delegate = Self {
-            rows: Vec::new(),
-            theme,
-        };
-        delegate.refresh(items, theme);
-        delegate
-    }
-
-    fn refresh(&mut self, items: &[flint_protocol::LauncherItem], theme: Theme) {
-        self.rows = items
-            .iter()
-            .map(|item| AttachedListRow {
-                title: item.title.clone(),
-                subtitle: item.subtitle.clone().unwrap_or_default(),
-            })
-            .collect();
-        self.theme = theme;
-    }
-}
-
-impl ListDelegate for AttachedListDelegate {
-    type Item = ListItem;
-
-    fn items_count(&self, _section: usize, _cx: &App) -> usize {
-        self.rows.len()
-    }
-
-    fn render_item(
-        &mut self,
-        ix: gpui_component::IndexPath,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
-    ) -> Option<ListItem> {
-        let row = self.rows.get(ix.row)?;
-        let theme = self.theme;
-        let content = div()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(1.0))
-            .w_full()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(color(theme.item_text))
-                    .text_ellipsis()
-                    .child(row.title.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(color(theme.item_subtitle))
-                    .text_ellipsis()
-                    .child(row.subtitle.clone()),
-            );
-        Some(
-            ListItem::new(format!("attached-list-{}", ix.row))
-                .min_w(px(0.0))
-                .h(px(40.0))
-                .px(px(0.0))
-                .py(px(0.0))
-                .child(content),
-        )
-    }
-
-    fn render_empty(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.0))
-            .text_color(color(self.theme.hint_text))
-            .child("没有内容".to_string())
-    }
-
-    fn set_selected_index(
-        &mut self,
-        _ix: Option<gpui_component::IndexPath>,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
-    ) {
-    }
-}
-
-/// Build the attached page's read-only tree preview as kit TreeItems, all
-/// expanded so the whole document is visible in the fixed-height pane.
-fn attached_tree_items(root: &flint_protocol::TreeNode) -> Vec<TreeItem> {
-    fn item(node: &flint_protocol::TreeNode, parent_path: &str) -> TreeItem {
-        let path = if parent_path.is_empty() {
-            node.key.clone()
-        } else {
-            format!("{parent_path}.{}", node.key)
-        };
-        let label = if node.value.is_empty() {
-            node.key.clone()
-        } else {
-            format!("{}: {}", node.key, node.value)
-        };
-        let children = node
-            .children
-            .iter()
-            .map(|child| item(child, &path))
-            .collect::<Vec<_>>();
-        TreeItem::new(path, label)
-            .expanded(true)
-            .folder(!node.children.is_empty())
-            .children(children)
-    }
-
-    if root.key.is_empty() && !root.children.is_empty() {
-        root.children.iter().map(|child| item(child, "")).collect()
-    } else {
-        vec![item(root, "")]
-    }
-}
-
-/// What the plugin asked the host to draw.
-fn view_pane(
-    view: Option<&flint_protocol::View>,
-    theme: Theme,
-    attached_list: Option<&Entity<ListState<AttachedListDelegate>>>,
-    attached_tree: Option<&Entity<TreeState>>,
-) -> impl IntoElement {
-    let height = match view {
-        Some(flint_protocol::View::Notice { .. }) => PAGE_NOTICE_HEIGHT,
-        _ => PAGE_VIEW_HEIGHT,
-    };
-    let mut pane = div()
-        .flex()
-        .flex_col()
-        .h(px(height))
-        .w_full()
-        .px(px(INPUT_PADDING_X))
-        .py(px(10.0))
-        .overflow_hidden();
-
-    match view {
-        Some(flint_protocol::View::Text { content, mono }) => {
-            let mut block = div()
-                .text_size(px(12.5))
-                .text_color(color(theme.item_text))
-                .child(content.clone().to_string());
-            if *mono {
-                block = block.font_family("Menlo".to_string());
-            }
-            pane = pane.child(block);
-        }
-        Some(flint_protocol::View::Notice { level, message }) => {
-            // The set has a glyph for each level; a coloured dot said "something
-            // happened" but not what kind.
-            let glyph = match level {
-                flint_protocol::NoticeLevel::Info => "info",
-                flint_protocol::NoticeLevel::Success => "check",
-                flint_protocol::NoticeLevel::Warning => "warning",
-                flint_protocol::NoticeLevel::Error => "error",
-            };
-            pane = pane
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .when_some(
-                    crate::ui_icons::icon(glyph, color(theme.item_text)),
-                    |el, icon| el.child(icon.with_size(px(14.0))),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(color(theme.item_text))
-                        .child(message.clone().to_string()),
-                );
-        }
-        Some(flint_protocol::View::List { .. }) => {
-            if let Some(state) = attached_list {
-                pane = pane.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(List::new(state).scrollbar_visible(false)),
-                );
-            }
-        }
-        Some(flint_protocol::View::Tree { .. }) => {
-            if let Some(state) = attached_tree {
-                pane = pane.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(Tree::new(
-                            state,
-                            move |_ix, entry, selected, _window, _cx| {
-                                let theme = theme;
-                                let text = if selected {
-                                    theme.item_selected_text
-                                } else {
-                                    theme.item_text
-                                };
-                                let arrow = if entry.is_folder() {
-                                    div()
-                                        .flex_none()
-                                        .w(px(14.0))
-                                        .text_size(px(10.0))
-                                        .text_color(color(theme.hint_text))
-                                        .child(SharedString::from(if entry.is_expanded() {
-                                            "\u{25BE}"
-                                        } else {
-                                            "\u{25B8}"
-                                        }))
-                                } else {
-                                    div().flex_none().w(px(14.0))
-                                };
-                                let content = div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .pl(px(entry.depth() as f32 * 14.0))
-                                    .child(arrow)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .text_size(px(12.0))
-                                            .text_color(color(text))
-                                            .text_ellipsis()
-                                            .child(entry.item().label.clone()),
-                                    );
-                                ListItem::new(format!("attached-tree-{}", entry.item().id))
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .h(px(24.0))
-                                    .px(px(0.0))
-                                    .py(px(0.0))
-                                    .child(content)
-                            },
-                        )),
-                );
-            }
-        }
-        None => {
-            pane = pane.child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(color(theme.hint_text))
-                    .child("等待插件…".to_string()),
-            );
-        }
-    }
-    pane
-}
-
 /// A font row's value with a step button on each side. The buttons stop their
 /// own click: the row's click is "one step up", and a click on minus must not
 /// count as one.
@@ -3462,12 +2912,12 @@ impl SwitcherDelegate {
                 .into_iter()
                 .enumerate()
                 .map(|(slot, entry)| match entry {
-                    StripEntry::Page { title, owns_input } => SwitcherRow {
+                    StripEntry::Page { title } => SwitcherRow {
                         title,
-                        plugin: owns_input,
+                        plugin: false,
                         slot: Some(slot),
                     },
-                    StripEntry::Detached { title, .. } => SwitcherRow {
+                    StripEntry::Detached { title } => SwitcherRow {
                         title,
                         plugin: true,
                         slot: Some(slot),
@@ -4222,8 +3672,8 @@ impl LauncherView {
         self.save_pages();
     }
 
-    /// Every strip entry, in display order: attached pages, then detached
-    /// windows.
+    /// Every strip entry, in display order: host pages, then plugin windows
+    /// living in the shared workspace tabs.
     fn strip_entries(&self) -> Vec<StripEntry> {
         let mut entries: Vec<StripEntry> = self
             .state
@@ -4231,7 +3681,6 @@ impl LauncherView {
             .iter()
             .map(|page| StripEntry::Page {
                 title: page.title.clone(),
-                owns_input: page.owns_input(),
             })
             .collect();
         entries.extend(self.detached.iter().map(|window| StripEntry::Detached {
@@ -4259,12 +3708,12 @@ impl LauncherView {
                 .into_iter()
                 .enumerate()
                 .map(|(slot, entry)| match entry {
-                    StripEntry::Page { title, owns_input } => SwitcherRow {
+                    StripEntry::Page { title } => SwitcherRow {
                         title,
-                        plugin: owns_input,
+                        plugin: false,
                         slot: Some(slot),
                     },
-                    StripEntry::Detached { title, .. } => SwitcherRow {
+                    StripEntry::Detached { title } => SwitcherRow {
                         title,
                         plugin: true,
                         slot: Some(slot),
@@ -4283,62 +3732,6 @@ impl LauncherView {
         }
     }
 
-    /// Refresh the attached plugin page's list/tree preview when its view or
-    /// active page changes. Runs in the controller tick, not in render:
-    /// `TreeState::set_items` notifies the tree entity.
-    fn sync_attached_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (page_id, owns_input) = {
-            let active = self.state.pages.active();
-            (active.id, active.owns_input())
-        };
-        if !owns_input {
-            if self.attached_preview_page != page_id || self.attached_preview_dirty {
-                self.attached_preview_page = page_id;
-                self.attached_preview_dirty = false;
-            }
-            return false;
-        }
-        if self.attached_preview_page == page_id && !self.attached_preview_dirty {
-            return false;
-        }
-        let theme = self.state.theme();
-        let view = self.state.pages.active().view.clone();
-        match view.as_ref() {
-            Some(flint_protocol::View::List { items, .. }) => {
-                if let Some(list) = self.attached_list.clone() {
-                    list.update(cx, |list, _cx| {
-                        list.delegate_mut().refresh(items, theme);
-                    });
-                    list.update(cx, |list, cx| {
-                        list.scroll_to_item(
-                            gpui_component::IndexPath::default(),
-                            gpui::ScrollStrategy::Top,
-                            window,
-                            cx,
-                        );
-                    });
-                } else {
-                    let delegate = AttachedListDelegate::new(items, theme);
-                    let state = cx.new(|cx| ListState::new(delegate, window, cx).selectable(false));
-                    self.attached_list = Some(state);
-                }
-            }
-            Some(flint_protocol::View::Tree { root }) => {
-                let items = attached_tree_items(root);
-                if let Some(tree) = self.attached_tree.clone() {
-                    tree.update(cx, |state, cx| state.set_items(items, cx));
-                } else {
-                    let state = cx.new(|cx| TreeState::new(cx).items(items));
-                    self.attached_tree = Some(state);
-                }
-            }
-            _ => {}
-        }
-        self.attached_preview_page = page_id;
-        self.attached_preview_dirty = false;
-        true
-    }
-
     /// Switch to a strip slot, whichever kind of window it holds.
     fn activate_strip_slot(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
         let pages = self.state.strip_pages().len();
@@ -4353,9 +3746,9 @@ impl LauncherView {
         let Some(window) = self.detached.get(slot - pages) else {
             return false;
         };
-        // Focusing a window is a window operation, not a page one: the launcher
-        // does not own its content. The registry knows whether it is an
-        // independent OS window or a tab inside the shared workspace.
+        // Focusing a plugin tab is a window operation, not a page one: the
+        // launcher does not own its content. The registry routes the request to
+        // the shared workspace.
         crate::plugin_windows::focus_window_id(window.window);
         cx.notify();
         true
@@ -4387,7 +3780,7 @@ impl LauncherView {
     }
 
     /// Close every strip entry except `keep` (a switcher row; 0 means keep all
-    /// detached windows and close every attached page).
+    /// plugin windows and close every host page).
     fn close_other_switcher_rows(&mut self, keep: usize) {
         let pages = self.state.strip_pages().len();
         // Detached first, from the end, so their row math stays simple.
@@ -4414,7 +3807,7 @@ impl LauncherView {
         self.save_pages();
     }
 
-    /// Forget detached windows that have closed.
+    /// Forget plugin tabs that have closed.
     fn prune_detached(&mut self) -> bool {
         let before = self.detached.len();
         self.detached
@@ -4422,12 +3815,13 @@ impl LauncherView {
         self.detached.len() != before
     }
 
-    /// Queue a detached plugin window, or focus the one already open.
+    /// Queue a plugin window tab in the shared workspace, or focus the tab
+    /// already open.
     ///
     /// Shared by the launcher's item list and by hotkey presses, so "open"
-    /// means the same thing however it was asked for. The actual window is
-    /// opened on the next controller tick: opening from an event callback
-    /// spawns a task that never runs in this gpui build.
+    /// means the same thing however it was asked for. The tab is opened on the
+    /// next controller tick: opening from an event callback spawns a task that
+    /// never runs in this gpui build.
     fn open_detached_request(
         &mut self,
         owner: String,
@@ -4447,23 +3841,12 @@ impl LauncherView {
             return;
         }
 
-        let plugin_info = self
+        let icon = self
             .host
             .plugins()
             .into_iter()
-            .find(|info| info.id == owner);
-        let standalone = plugin_info.as_ref().is_some_and(|info| info.standalone);
-        let icon = plugin_info.as_ref().and_then(|info| info.icon.clone());
-        // A plugin that pins its window needs a real OS window to stay on top
-        // (the workspace tab bar can only pin the shared window); standalone
-        // plugins own a Dock/taskbar entry and stay independent too.
-        let pins = plugin_info.as_ref().is_some_and(|info| {
-            info.capabilities
-                .iter()
-                .any(|capability| matches!(capability, flint_protocol::Capability::UiPin))
-        });
-        let in_workspace =
-            self.window_layout == flint_config::PluginWindowLayout::Tabs && !standalone && !pins;
+            .find(|info| info.id == owner)
+            .and_then(|info| info.icon);
 
         let window_id = self.next_detached_id;
         self.next_detached_id += 1;
@@ -4482,12 +3865,9 @@ impl LauncherView {
                 editor_font_size: self.editor_font_size,
                 tree_font_size: self.tree_font_size,
                 alive: alive.clone(),
-                standalone,
                 icon,
                 editor: request.editor,
-                in_workspace,
             });
-        // Fire-and-forget: `open` consumes the async open task itself.
         // Listed in the same strip as pages: to the user it is one more thing
         // they opened. The handle, when it lands, is never dereferenced before
         // that, so a placeholder is safe.
@@ -4504,10 +3884,10 @@ impl LauncherView {
         // the controller hides it then.
     }
 
-    /// Ask the item's plugin for a window and open it as a page.
+    /// Ask the item's plugin for a window and open it as a workspace tab.
     ///
     /// A plugin that does not answer gets a log line, not an empty window:
-    /// a page that never fills in is worse than one that never appears.
+    /// a tab that never fills in is worse than one that never appears.
     fn open_plugin_page(&mut self, item: &flint_protocol::LauncherItem, cx: &mut Context<Self>) {
         // Through the host, not the engine: the host is where the capability
         // gate and the audit log live.
@@ -4519,55 +3899,16 @@ impl LauncherView {
             );
             return;
         };
-
         let owner = item.source.clone().unwrap_or_default();
-
-        // Where the window lives is the plugin's declaration, not a host-wide
-        // setting: a window whose UI does not fit the launcher's page cannot be
-        // forced into it, and only the plugin knows which those are.
-        let plugins = self.host.plugins();
-        let plugin_info = plugins.iter().find(|info| info.id == owner);
-        let detached =
-            plugin_info.is_some_and(|info| info.window == flint_protocol::WindowMode::Detached);
-
-        // Detached mode hands the content to its own OS window. The launcher
-        // keeps its search box and its page stack untouched.
-        if detached {
-            self.open_detached_request(owner, request, cx);
-            return;
-        }
-
-        let mut page = crate::page::Page::host(crate::page::PageBody::Plugin { id: owner });
-        page.title = request.title;
-        page.input_label = request.input_label;
-        page.retention = request.retention.into();
-        page.state.input = request.input;
-        page.view = Some(request.view);
-
-        if !self.state.open_plugin_page(page) {
-            // Silence here would be the worst outcome: the user pressed Enter
-            // and nothing happened.
-            self.notify(format!(
-                "最多 {} 个窗口，先关掉一个",
-                crate::page::MAX_PAGES
-            ));
-            return;
-        }
-        self.save_pages();
+        self.open_detached_request(owner, request, cx);
     }
 
-    /// Close one page, telling its plugin first.
+    /// Close one host page.
     fn close_page_at(&mut self, index: usize) {
         if index == 0 {
             // Home is not closable; say so rather than doing nothing.
             self.notify("首页不能关闭");
             return;
-        }
-        if let Some(page) = self.state.pages.pages().get(index)
-            && let crate::page::PageBody::Plugin { id } = &page.body
-        {
-            let (window, source) = (page.id, id.clone());
-            self.queue_page_close(window, source);
         }
         self.state.pages.close(index);
     }
@@ -4622,64 +3963,6 @@ impl LauncherView {
         self.notice_until = Some(std::time::Instant::now() + NOTICE_TTL);
     }
 
-    /// Note that the active page's input changed.
-    ///
-    /// The text is already in the page buffer - this only schedules telling the
-    /// plugin, so typing never waits for a round trip.
-    fn queue_page_event(&mut self) {
-        let page = self.state.pages.active();
-        let crate::page::PageBody::Plugin { id } = &page.body else {
-            return;
-        };
-        let request = PageEventRequest {
-            window: page.id,
-            source: id.clone(),
-            text: page.state.input.clone(),
-            close: false,
-        };
-        self.pending_page_event = Some((std::time::Instant::now(), request));
-    }
-
-    /// Hand back the pending event if the debounce window has passed.
-    fn take_due_page_event(&mut self) -> Option<PageEventRequest> {
-        let (queued_at, _) = self.pending_page_event.as_ref()?;
-        if queued_at.elapsed() < PAGE_EVENT_DEBOUNCE {
-            return None;
-        }
-        self.pending_page_event.take().map(|(_, request)| request)
-    }
-
-    /// Show a view the plugin just returned.
-    fn apply_page_view(&mut self, window: u64, view: flint_protocol::View) -> bool {
-        let Some(index) = self
-            .state
-            .pages
-            .pages()
-            .iter()
-            .position(|page| page.id == window)
-        else {
-            // The page was closed while the reply was in flight. Dropping it is
-            // correct: nothing is waiting for it any more.
-            return false;
-        };
-        self.state.pages.pages_mut()[index].view = Some(view);
-        self.attached_preview_dirty = true;
-        true
-    }
-
-    /// Tell the plugin a page is going away.
-    fn queue_page_close(&mut self, window: u64, source: String) {
-        self.pending_page_event = Some((
-            std::time::Instant::now(),
-            PageEventRequest {
-                window,
-                source,
-                text: String::new(),
-                close: true,
-            },
-        ));
-    }
-
     /// Write the persistent pages.
     ///
     /// Called on every structural change and on hide, so the file is never more
@@ -4714,11 +3997,6 @@ impl LauncherView {
                     },
                     crate::page::PageBody::Plugins => flint_protocol::Icon::Symbol {
                         name: "plugin".into(),
-                    },
-                    // A plugin's own page: it is a window the launcher opened,
-                    // so the window glyph says what reopening it means.
-                    crate::page::PageBody::Plugin { .. } => flint_protocol::Icon::Symbol {
-                        name: "window".into(),
                     },
                     _ => flint_protocol::Icon::None,
                 };
@@ -4928,11 +4206,6 @@ impl LauncherView {
             row("编辑器字号", self.font_row_value(4), "font"),
             row("树形字号", self.font_row_value(5), "font"),
             row(
-                "插件窗口样式",
-                self.window_layout.label().to_string(),
-                "layers",
-            ),
-            row(
                 "插件快捷键",
                 match self.plugin_hotkeys.records().len() {
                     0 => "无".to_string(),
@@ -4998,13 +4271,6 @@ impl LauncherView {
                 }
             }
             6 => {
-                self.window_layout = self.window_layout.next();
-                self.persist(flint_config::persist::Setting::PluginWindowLayout(
-                    self.window_layout,
-                ));
-                self.notify(format!("插件窗口样式：{}", self.window_layout.label()));
-            }
-            7 => {
                 self.hotkey_panel = Some(HotkeyPanel {
                     selected: 0,
                     capturing: false,
@@ -5522,12 +4788,6 @@ impl LauncherView {
                 self.sync_window_size(window);
             }
             Some(Action::ClosePage) => {
-                // Tell the plugin before the page disappears, while its id and
-                // owner are still readable.
-                let closing = self.state.pages.active();
-                if let crate::page::PageBody::Plugin { id } = &closing.body {
-                    self.queue_page_close(closing.id, id.clone());
-                }
                 if self.state.close_active_page() {
                     self.forget_page_feedback();
                     self.save_pages();
@@ -5572,7 +4832,7 @@ impl LauncherView {
             Some(Action::CopyPath) => self.activate_selected(ActionKind::CopyPath, cx),
             None => {
                 // Text, clipboard and backspace are edited by the focused kit
-                // Input (search box or attached plugin page); a keystroke that
+                // Input (search box or settings/switcher); a keystroke that
                 // is neither bound nor input is simply ignored.
                 tracing::debug!(
                     target: "flint",
@@ -5964,7 +5224,6 @@ pub fn run(
         check_updates: config.check_updates,
         editor_font_size: config.editor_font_size,
         tree_font_size: config.tree_font_size,
-        window_layout: config.plugin_window_layout,
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
@@ -6158,17 +5417,6 @@ pub fn run(
         }
         let show_rx = std::sync::Arc::new(std::sync::Mutex::new(show_rx));
 
-        // Plugin calls happen on their own thread.
-        //
-        // `window_event` can take up to the 400 ms timeout, and doing that on
-        // the UI thread would make typing stutter every time a plugin is slow.
-        // The controller only hands work over and picks results up.
-        // The engine lives inside the view, so the worker is started on the
-        // first tick rather than here. Until then the sender is absent and
-        // events simply queue in the view.
-        let (page_result_tx, page_result_rx) =
-            std::sync::mpsc::channel::<(u64, flint_protocol::View)>();
-
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -6251,9 +5499,6 @@ pub fn run(
                         hotkeys,
                         native_slot: native_slot.clone(),
                         view: view.clone(),
-                        page_result_tx,
-                        page_result_rx,
-                        page_tx: std::sync::Mutex::new(None),
                         ticks: std::sync::atomic::AtomicU64::new(0),
                         blink_at: std::cell::Cell::new(std::time::Instant::now()),
                         summon: summon.clone(),
@@ -6433,10 +5678,6 @@ struct ControllerState {
     hotkeys: Option<crate::hotkey::HotkeyManager>,
     native_slot: std::rc::Rc<std::cell::Cell<crate::mac_window::NativeWindow>>,
     view: gpui::Entity<LauncherView>,
-    page_result_tx: std::sync::mpsc::Sender<(u64, flint_protocol::View)>,
-    page_result_rx: std::sync::mpsc::Receiver<(u64, flint_protocol::View)>,
-    /// The plugin worker channel, started on the first tick.
-    page_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PageEventRequest>>>,
     ticks: std::sync::atomic::AtomicU64,
     /// When the caret last changed colour. Wall-clock, not a frame count:
     /// frames are demand-driven, so a count is not a duration.
@@ -6571,7 +5812,7 @@ fn controller_tick(
         });
     }
 
-    // Open detached plugin windows requested since the last tick. This
+    // Open plugin tabs requested since the last tick. This
     // must happen here, not in the event callback that received the
     // request: only tasks spawned from the frame tick run (this gpui
     // build's scheduling), and open_window is spawn-driven.
@@ -6592,11 +5833,7 @@ fn controller_tick(
             std::mem::take(&mut view.pending_plugin_open)
         });
         for spec in specs {
-            if spec.in_workspace {
-                crate::workspace::open_tab(cx, engine.clone(), spec);
-            } else {
-                crate::plugin_window::open(cx, engine.clone(), spec);
-            }
+            crate::workspace::open_tab(cx, engine.clone(), spec);
         }
     }
 
@@ -6646,68 +5883,6 @@ fn controller_tick(
         });
     }
 
-    // Start the plugin worker once the view (and its engine) exists.
-    if state.page_tx.lock().expect("page_tx poisoned").is_none() {
-        let results = state.page_result_tx.clone();
-        let started = state.view.update(cx, |view, _cx| {
-            let (tx, rx) = std::sync::mpsc::channel::<PageEventRequest>();
-            let engine = view.engine.clone();
-            std::thread::Builder::new()
-                .name("flint-plugin-window".to_string())
-                .spawn(move || {
-                    while let Ok(request) = rx.recv() {
-                        if request.close {
-                            engine.close_window(&request.source, request.window);
-                            continue;
-                        }
-                        let event = flint_protocol::WindowEvent {
-                            window: request.window,
-                            kind: flint_protocol::WindowEventKind::Input,
-                            text: request.text,
-                            item: None,
-                            action: None,
-                        };
-                        if let Some(response) =
-                            engine.window_event(&request.source, request.window, &event)
-                            && results.send((request.window, response.view)).is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .ok();
-            tx
-        });
-        *state.page_tx.lock().expect("page_tx poisoned") = Some(started);
-    }
-
-    // The attached-page pipeline, both halves: the debounced keystroke goes
-    // to the worker, and the views the worker returns land in their pages.
-    // Both halves were lost when the controller moved to the frame tick -
-    // without them a plugin page accepted typing and never answered.
-    if let Some(request) = state
-        .view
-        .update(cx, |view, _cx| view.take_due_page_event())
-        && let Some(tx) = state.page_tx.lock().expect("page_tx poisoned").as_ref()
-    {
-        let _ = tx.send(request);
-    }
-    while let Ok((page_id, page_view)) = state.page_result_rx.try_recv() {
-        state.view.update(cx, |view, cx| {
-            if view.apply_page_view(page_id, page_view) {
-                cx.notify();
-            }
-        });
-    }
-    // Keep the attached page's kit List/Tree preview in step with its view.
-    // Off-render so rebuilding TreeState items cannot notify mid-draw.
-    if state
-        .view
-        .update(cx, |view, cx| view.sync_attached_preview(window, cx))
-    {
-        state.view.update(cx, |_, cx| cx.notify());
-    }
-
     // Program icons (Windows): the extraction worker answered since the
     // last frame. One wake-up per frame is enough - the refresh re-reads
     // every visible row, so the rest of the queue resolves with it.
@@ -6724,7 +5899,7 @@ fn controller_tick(
         });
     }
 
-    // Forget detached windows that closed themselves; the strip would keep
+    // Forget plugin tabs that closed themselves; the strip would keep
     // offering dead tabs forever otherwise.
     if state.view.update(cx, |view, _cx| view.prune_detached()) {
         state.view.update(cx, |view, _cx| {
@@ -7374,8 +6549,6 @@ mod tests {
             capabilities: vec![],
             state: flint_host::PluginState::Enabled,
             dir: std::path::PathBuf::from("/tmp"),
-            window: flint_protocol::WindowMode::Attached,
-            standalone: false,
             icon: None,
         }
     }
@@ -7565,38 +6738,6 @@ mod tests {
         .expect("cmd+alt is capturable");
         assert_eq!(chord.key, "v");
         assert_eq!(chord.to_string(), "cmd+alt+v");
-    }
-
-    #[test]
-    fn attached_tree_items_expand_the_document_and_skip_empty_root() {
-        let root = flint_protocol::TreeNode {
-            key: String::new(),
-            value: String::new(),
-            children: vec![
-                flint_protocol::TreeNode {
-                    key: "a".to_string(),
-                    value: String::new(),
-                    children: vec![flint_protocol::TreeNode {
-                        key: "b".to_string(),
-                        value: "1".to_string(),
-                        children: Vec::new(),
-                    }],
-                },
-                flint_protocol::TreeNode {
-                    key: "c".to_string(),
-                    value: "2".to_string(),
-                    children: Vec::new(),
-                },
-            ],
-        };
-        let items = attached_tree_items(&root);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].label.as_str(), "a");
-        assert!(items[0].is_expanded());
-        assert_eq!(items[0].children.len(), 1);
-        assert_eq!(items[0].children[0].label.as_str(), "b: 1");
-        assert_eq!(items[1].label.as_str(), "c: 2");
-        assert!(!items[1].is_folder());
     }
 
     #[test]

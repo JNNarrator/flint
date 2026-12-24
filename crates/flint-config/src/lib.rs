@@ -46,15 +46,19 @@ pub struct Config {
     pub exclude: Vec<String>,
     /// The raw `[keys]` table, exactly as written in the file.
     pub keys: keymap::RawKeymap,
-    /// Legacy plugin window placement setting, kept so existing files parse.
+    /// Deprecated: kept only so existing config files still parse.
     ///
-    /// Plugin windows are declared detached or attached by the plugin itself;
-    /// the user-facing choice is now [`Config::plugin_window_layout`]. This
-    /// field is accepted for backwards compatibility and no longer read.
+    /// Every plugin window opens as a tab in the shared workspace window.
+    /// Legacy `plugin_windows` values are accepted and ignored.
+    #[deprecated(note = "plugin windows always open in the shared tabbed workspace")]
+    #[serde(skip_serializing)]
     pub plugin_windows: PluginWindowMode,
-    /// How detached plugin windows are presented: tabs in one workspace
-    /// window, or separate OS windows.
-    #[serde(default)]
+    /// Deprecated: kept only so existing config files still parse.
+    ///
+    /// Every plugin window opens as a tab in the shared workspace window.
+    /// Legacy `plugin_window_layout` values are accepted and ignored.
+    #[deprecated(note = "plugin windows always open in the shared tabbed workspace")]
+    #[serde(skip_serializing)]
     pub plugin_window_layout: PluginWindowLayout,
     /// Whether to ask GitHub once a day whether a newer release exists.
     ///
@@ -88,14 +92,16 @@ fn default_tree_font_size() -> u32 {
     12
 }
 
-/// How detached plugin windows are laid out.
+/// Legacy plugin window layout preference; ignored by the host.
+///
+/// Kept only so old `config.toml` files still parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginWindowLayout {
     /// One workspace window with a tab per plugin. Shortcuts switch tabs.
     #[default]
     Tabs,
-    /// Every plugin gets its own OS window.
+    /// Legacy separate OS windows; no longer honoured.
     Windows,
 }
 
@@ -115,14 +121,16 @@ impl PluginWindowLayout {
     }
 }
 
-/// Where a plugin's window appears.
+/// Legacy plugin window placement; ignored by the host.
+///
+/// Kept only so old `config.toml` files still parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginWindowMode {
-    /// Inside the launcher, below the search box. One window on screen.
+    /// Legacy attached panel; no longer honoured.
     #[default]
     Attached,
-    /// Its own OS window: movable, and independent of the launcher.
+    /// Legacy independent OS window; no longer honoured.
     Detached,
 }
 
@@ -142,6 +150,7 @@ impl PluginWindowMode {
     }
 }
 
+#[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -209,6 +218,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn defaults_round_trip_through_toml() {
         let config = Config::default();
         let text = config.to_toml();

@@ -6,14 +6,10 @@
 //! single code path instead of a special case for "the main thing" plus a
 //! separate one for "the page you opened".
 //!
-//! # Two kinds of page
-//!
-//! A **host page** (home, settings) uses the launcher's search box as its input.
-//! A **plugin page** has an input area of its own: the search box stays a search
-//! box, because turning it into a JSON editor would make "what am I typing
-//! into" ambiguous and losing the query on the way back.
+//! Plugin windows live in the shared tabbed workspace rather than the launcher
+//! page stack, so the only pages here are the host's own surfaces.
 
-use flint_protocol::{Retention, View};
+use flint_protocol::Retention;
 
 /// Hard cap on open pages, matching the `⌘1`..`⌘9` switch keys.
 pub const MAX_PAGES: usize = 9;
@@ -29,8 +25,6 @@ pub enum PageBody {
     Settings,
     /// Installed plugins, their state and their permissions.
     Plugins,
-    /// A window opened by a plugin. The id is the owning provider.
-    Plugin { id: String },
 }
 
 impl PageBody {
@@ -39,7 +33,6 @@ impl PageBody {
             PageBody::Home => Some("首页"),
             PageBody::Settings => Some("设置"),
             PageBody::Plugins => Some("插件"),
-            PageBody::Plugin { .. } => None,
         }
     }
 
@@ -49,12 +42,10 @@ impl PageBody {
             PageBody::Home => "home".to_string(),
             PageBody::Settings => "settings".to_string(),
             PageBody::Plugins => "plugins".to_string(),
-            PageBody::Plugin { id } => format!("plugin:{id}"),
         }
     }
 
-    /// The host pages that can appear in recents. Plugin pages are not listed:
-    /// reopening one needs the item that opened it, not just an id.
+    /// The host pages that can appear in recents.
     pub fn host_pages() -> &'static [PageBody] {
         &[PageBody::Settings, PageBody::Plugins]
     }
@@ -62,9 +53,6 @@ impl PageBody {
     pub fn from_key(key: &str) -> Option<PageBody> {
         if key == "home" {
             return Some(PageBody::Home);
-        }
-        if let Some(id) = key.strip_prefix("plugin:") {
-            return Some(PageBody::Plugin { id: id.to_string() });
         }
         Self::host_pages()
             .iter()
@@ -118,15 +106,11 @@ pub struct Page {
     /// Shown in the window strip.
     pub title: String,
     pub retention: PageRetention,
-    /// What a plugin asked the host to draw. `None` for host pages.
-    pub view: Option<View>,
-    /// Caption for the page's own input area, e.g. "JSON".
-    pub input_label: String,
     pub state: PageState,
 }
 
 impl Page {
-    /// A host page: home or settings.
+    /// A host page: home, settings or the plugin manager.
     pub fn host(body: PageBody) -> Self {
         let title = body.static_title().unwrap_or_default().to_string();
         let retention = match body {
@@ -138,26 +122,21 @@ impl Page {
             body,
             title,
             retention,
-            view: None,
-            input_label: String::new(),
             state: PageState::default(),
         }
-    }
-
-    /// True when the page draws its own input area.
-    pub fn owns_input(&self) -> bool {
-        matches!(self.body, PageBody::Plugin { .. })
     }
 }
 
 /// One page as written to `pages.json`.
+///
+/// Legacy files may still contain plugin pages from before plugin windows
+/// moved to the shared workspace; [`crate::page_store::load`] filters those out
+/// rather than failing the whole file.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedPage {
     pub body: PageBody,
     #[serde(default)]
     pub title: String,
-    #[serde(default)]
-    pub input_label: String,
     #[serde(default)]
     pub input: String,
     #[serde(default)]
@@ -192,8 +171,7 @@ impl PageStack {
         &self.pages
     }
 
-    /// Mutable access to every page, for updating a view that arrived from a
-    /// plugin while the user may already have switched away.
+    /// Mutable access to every page.
     pub fn pages_mut(&mut self) -> &mut [Page] {
         &mut self.pages
     }
@@ -240,8 +218,6 @@ impl PageStack {
     /// Enter" idempotent instead of piling up identical tabs.
     pub fn open(&mut self, mut page: Page) -> Result<usize, OpenError> {
         if let Some(index) = self.pages.iter().position(|open| open.body == page.body) {
-            // Refresh the content: the plugin may have new state to show.
-            self.pages[index].view = page.view.take();
             self.active = index;
             return Ok(index);
         }
@@ -301,7 +277,6 @@ impl PageStack {
             .map(|page| SavedPage {
                 body: page.body.clone(),
                 title: page.title.clone(),
-                input_label: page.input_label.clone(),
                 input: truncate(&page.state.input, MAX_SAVED_INPUT),
                 selection: page.state.selection,
                 scroll: page.state.scroll,
@@ -315,10 +290,6 @@ impl PageStack {
     /// search box, with yesterday's work waiting in the strip. Opening straight
     /// into whatever was on screen when the app quit would be surprising every
     /// single launch.
-    ///
-    /// A restored plugin page has no view: the plugin is asked for one when the
-    /// page is next focused. Replaying a stale view would show yesterday's
-    /// output as if it were today's.
     pub fn restore(&mut self, saved: Vec<SavedPage>) {
         for entry in saved {
             if entry.body == PageBody::Home {
@@ -342,8 +313,6 @@ impl PageStack {
                 body: entry.body,
                 title,
                 retention: PageRetention::Persistent,
-                view: None,
-                input_label: entry.input_label,
                 state: PageState {
                     input: entry.input,
                     selection: entry.selection,
@@ -383,12 +352,8 @@ fn truncate(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
-    fn plugin_page(plugin: &str) -> Page {
-        let mut page = Page::host(PageBody::Plugin {
-            id: plugin.to_string(),
-        });
-        page.title = plugin.rsplit('.').next().unwrap_or(plugin).to_uppercase();
-        page
+    fn host_page(body: PageBody) -> Page {
+        Page::host(body)
     }
 
     #[test]
@@ -431,15 +396,12 @@ mod tests {
     #[test]
     fn closing_a_page_before_the_active_one_shifts_the_index() {
         let mut stack = PageStack::default();
-        // Two distinct plugin pages: opening a body that is already open
-        // switches to it instead of adding a second copy, so a duplicate Home
-        // would not give the stack a third slot to test with.
-        stack.open(plugin_page("dev.a")).unwrap();
-        stack.open(plugin_page("dev.b")).unwrap();
+        stack.open(host_page(PageBody::Settings)).unwrap();
+        stack.open(host_page(PageBody::Plugins)).unwrap();
         stack.activate(2);
         assert!(stack.close(1));
         assert_eq!(stack.active_index(), 1, "the active page must stay active");
-        assert_eq!(stack.active().title, "B");
+        assert_eq!(stack.active().body, PageBody::Plugins);
     }
 
     #[test]
@@ -460,43 +422,11 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_page_owns_its_input() {
-        let mut stack = PageStack::default();
-        let mut page = Page::host(PageBody::Plugin {
-            id: "dev.demo".into(),
-        });
-        page.title = "JSON".into();
-        page.input_label = "JSON".into();
-        stack.open(page).unwrap();
-
-        assert!(stack.active().owns_input());
-        assert!(!stack.pages()[0].owns_input());
-    }
-
-    #[test]
-    fn plugin_bodies_round_trip_through_their_key() {
-        let body = PageBody::Plugin {
-            id: "dev.demo".into(),
-        };
-        assert_eq!(PageBody::from_key(&body.key()), Some(body));
-    }
-
-    #[test]
-    fn a_restored_plugin_page_has_no_view() {
-        // Showing yesterday's output as today's would be a lie.
-        let mut stack = PageStack::default();
-        stack.restore(vec![SavedPage {
-            body: PageBody::Plugin {
-                id: "dev.demo".into(),
-            },
-            title: "JSON".into(),
-            input_label: "JSON".into(),
-            input: "{}".into(),
-            selection: 0,
-            scroll: 0,
-        }]);
-        assert_eq!(stack.len(), 2);
-        assert!(stack.pages()[1].view.is_none());
-        assert_eq!(stack.pages()[1].state.input, "{}");
+    fn page_bodies_round_trip_through_their_key() {
+        for body in PageBody::host_pages() {
+            assert_eq!(PageBody::from_key(&body.key()), Some(body.clone()));
+        }
+        assert_eq!(PageBody::from_key("plugin:dev.demo"), None);
+        assert_eq!(PageBody::from_key("nope"), None);
     }
 }

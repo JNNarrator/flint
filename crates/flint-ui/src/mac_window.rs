@@ -224,11 +224,11 @@ pub fn hide_traffic_lights(window: &Window) -> bool {
 
 /// Make a window resizable by the user.
 ///
-/// GPUI 0.3.0 drops `NSWindowStyleMask::Resizable` when `titlebar` is `None`
-/// (the detached plugin window path draws its own title bar), even though
-/// `WindowOptions::is_resizable` is true. The window still resizes
-/// programmatically, but AppKit gives no edge/corner resize handles, so the
-/// user cannot drag it larger or smaller. Add the missing style bit back.
+/// GPUI 0.3.0 can drop `NSWindowStyleMask::Resizable` when it creates a
+/// titlebar-less window, even though `WindowOptions::is_resizable` is true.
+/// The window still resizes programmatically, but AppKit gives no edge/corner
+/// resize handles, so the user cannot drag it larger or smaller. Add the
+/// missing style bit back.
 pub fn ensure_resizable(window: &Window) -> bool {
     let native = ns_window(window);
     if native.is_null() {
@@ -253,8 +253,7 @@ pub fn set_accessory_policy() -> bool {
     set_activation_policy(ACCESSORY)
 }
 
-/// The only two policies this app ever runs under.
-const REGULAR: isize = 0;
+/// `NSApplicationActivationPolicyAccessory`.
 const ACCESSORY: isize = 1;
 
 /// `setActivationPolicy:` with a name for the value.
@@ -270,152 +269,6 @@ fn set_activation_policy(policy: isize) -> bool {
         let ok: bool = msg_send![app, setActivationPolicy: policy];
         ok
     }
-}
-
-/// How many standalone plugin windows are currently asking for a Dock entry.
-///
-/// AppKit's activation policy belongs to the process, not to a window, so the
-/// count - not the window - decides when the launcher goes back to being an
-/// accessory. Both ways of getting this wrong are user-visible: switching too
-/// early leaves a plugin window in the Dock with nothing pointing at it,
-/// switching too late leaves the launcher in the Dock for good.
-static STANDALONE_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Give the process a Dock entry for a standalone plugin window that is
-/// opening.
-///
-/// macOS has no per-window Dock item: the Dock lists applications, and a
-/// window is only reachable there through its application. So "this plugin
-/// window gets its own Dock entry" means the process runs as `Regular` for as
-/// long as such a window lives, and drops back to `Accessory` when the last
-/// one closes. The launcher is in the Dock during that time too - that is the
-/// cost of the feature, and the reason the policy is not Regular all along.
-pub fn acquire_standalone_entry(_window: &Window) -> bool {
-    // Counted synchronously, applied asynchronously. The count is ours and has
-    // to be exact the moment a window is created or destroyed; the policy call
-    // re-enters AppKit, and both call sites (the window-creation closure and
-    // `Drop`) run inside a GPUI borrow, where that re-entry panics with
-    // "RefCell already borrowed". `dispatch_on_main` is the documented way out.
-    let already = STANDALONE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
-    if already {
-        // Another standalone window already holds the entry; re-applying the
-        // policy would only make the Dock icon flicker.
-        return true;
-    }
-    tracing::info!(target: "flint", "a standalone plugin window wants a Dock entry");
-    dispatch_on_main(|| {
-        // The policy switch churns the responder chain; keep AppKit's touch
-        // bar finder out of it (macOS 27 bug).
-        disable_touch_bar();
-        set_activation_policy(REGULAR);
-    });
-    true
-}
-
-/// The standalone window is gone. Drop the Dock entry when it was the last
-/// one.
-pub fn release_standalone_entry() -> bool {
-    // Decrement with a compare-exchange loop: `fetch_update` is deprecated on
-    // newer Rust and `try_update` is newer than the workspace's 1.90 MSRV.
-    // The loop observes the replaced value, so a window that never took an
-    // entry cannot take one away from another window.
-    let mut previous = STANDALONE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed);
-    loop {
-        if previous == 0 {
-            return false;
-        }
-        match STANDALONE_WINDOWS.compare_exchange_weak(
-            previous,
-            previous - 1,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => break,
-            Err(actual) => previous = actual,
-        }
-    }
-    if previous != 1 {
-        return false;
-    }
-    dispatch_on_main(|| {
-        // The icon goes back to the bundle's own before the Dock entry does,
-        // so the launcher never flashes a plugin icon in the Dock as it leaves.
-        // The `_now` form: this block is already on the main queue, and
-        // dispatching again would put the icon back one turn after the policy
-        // that hides it.
-        disable_touch_bar();
-        set_app_icon_now(None);
-        set_activation_policy(ACCESSORY);
-    });
-    true
-}
-
-/// Replace the icon macOS shows for this application in the Dock, the app
-/// switcher and the Force Quit list.
-///
-/// `None` clears it, which brings the bundle icon back - the state the
-/// launcher is supposed to be in when no plugin window is open.
-///
-/// The image is loaded by AppKit from the file, not decoded here: NSImage
-/// reads PNG and `.icns` both, and `+imageWithContentsOfFile:` hands back an
-/// object this code does not own. Building one by hand would mean an
-/// `alloc`/`init`/`release` dance across the FFI boundary to draw the same
-/// picture. A file AppKit cannot read leaves the Dock icon as it was -
-/// a wrong-coloured or blank Dock icon is worse than no change.
-pub fn set_app_icon(path: Option<&std::path::Path>) -> bool {
-    // Copied onto the main queue: the path is owned, so nothing dangles, and
-    // the caller - a window-creation closure or `Drop` - never has to care
-    // whether it was inside a borrow.
-    let path = path.map(std::path::Path::to_path_buf);
-    // Braces on purpose: `dispatch_on_main` takes `FnOnce()` and a closure
-    // that returns `bool` is not one.
-    dispatch_on_main(move || {
-        set_app_icon_now(path.as_deref());
-    });
-    true
-}
-
-/// Install or clear the Dock icon. Main queue only; call through
-/// [`set_app_icon`], which hops there.
-fn set_app_icon_now(path: Option<&std::path::Path>) -> bool {
-    unsafe {
-        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
-        if app.is_null() {
-            return false;
-        }
-
-        let Some(path) = path else {
-            // Passing nil is the documented way to ask for the bundle icon
-            // back; there is no separate "restore" call.
-            let _: () = msg_send![app, setApplicationIconImage: std::ptr::null_mut::<AnyObject>()];
-            return true;
-        };
-
-        // A path that is not valid UTF-8 cannot be named to AppKit at all.
-        let Some(path) = path.to_str() else {
-            return false;
-        };
-
-        // `class!` resolves the class through the Objective-C runtime, which
-        // is linked into every process that can call `msg_send!` - no
-        // `objc2-foundation` / `objc2-app-kit` feature needed for two messages.
-        // The NSString is autoreleased, so it lives long enough for the call;
-        // the image the same, retained by the application.
-        let name: *mut AnyObject = msg_send![
-            objc2::class!(NSString),
-            stringWithUTF8String: path.as_ptr().cast::<std::ffi::c_char>()
-        ];
-        if name.is_null() {
-            return false;
-        }
-        let image: *mut AnyObject =
-            msg_send![objc2::class!(NSImage), imageWithContentsOfFile: name];
-        if image.is_null() {
-            return false;
-        }
-        let _: () = msg_send![app, setApplicationIconImage: image];
-    }
-    true
 }
 
 /// Keep AppKit's NSTouchBarFinder out of the way.

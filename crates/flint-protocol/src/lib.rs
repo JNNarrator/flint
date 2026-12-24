@@ -14,7 +14,9 @@ pub use capability::{Capability, Risk};
 pub use detail::{Detail, Field};
 pub use item::{Action, ActionKind, Icon, ItemId, LauncherItem};
 pub use query::{Query, QueryResult};
+#[allow(deprecated)]
+pub use window::WindowMode;
 pub use window::{
-    ListFilter, NoticeLevel, Retention, TreeNode, View, WindowEvent, WindowEventKind, WindowMode,
+    ListFilter, NoticeLevel, Retention, TreeNode, View, WindowEvent, WindowEventKind,
     WindowRequest, WindowResponse,
 };

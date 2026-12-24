@@ -3,8 +3,8 @@
 //! A plugin cannot draw. It answers one question - "given this text, what
 //! should the user see?" - and the host renders the answer. That keeps the
 //! launcher's visual language intact no matter what a third party does, and it
-//! means a plugin never has to know whether its window is attached to the
-//! launcher or floating on its own.
+//! means a plugin never has to know anything about window chrome: every
+//! plugin window is a tab in the host's shared tabbed workspace.
 //!
 //! # Input belongs to the window
 //!
@@ -27,19 +27,20 @@ pub enum Retention {
     Persistent,
 }
 
-/// Where a plugin's window lives: inside the launcher, or its own OS window.
+/// Legacy placement hint from a plugin manifest.
 ///
-/// Declared by the plugin in its manifest, not chosen by the host: a window whose
-/// UI does not fit the launcher's page cannot be forced into it, and the host
-/// has no way to know which windows those are. The plugin that owns the UI
-/// owns that decision.
+/// Every plugin window now opens as a tab in the shared tabbed workspace.
+/// This enum is kept only so manifests declaring `window = "attached"` or
+/// `window = "detached"` still parse; the host ignores it.
+#[deprecated(note = "plugin windows always open in the shared tabbed workspace")]
+#[allow(deprecated)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowMode {
-    /// Inside the launcher, below the search box. One window on screen.
+    /// Legacy attached placement; no longer honoured.
     #[default]
     Attached,
-    /// Its own OS window: movable, resizable, independent of the launcher.
+    /// Legacy detached placement; no longer honoured.
     Detached,
 }
 

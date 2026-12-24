@@ -19,11 +19,17 @@ use crate::page::{PageStack, SavedPage};
 /// ignored rather than migrated: losing a tab is cheap, a bad migration is not.
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct Snapshot {
     pub version: u32,
-    #[serde(default)]
     pub pages: Vec<SavedPage>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawSnapshot {
+    version: u32,
+    #[serde(default)]
+    pages: Vec<serde_json::Value>,
 }
 
 impl Default for Snapshot {
@@ -41,21 +47,30 @@ pub fn load(path: &Path) -> Snapshot {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Snapshot::default();
     };
-    match serde_json::from_str::<Snapshot>(&text) {
-        Ok(snapshot) if snapshot.version == VERSION => snapshot,
-        Ok(snapshot) => {
-            tracing::warn!(
-                target: "flint",
-                found = snapshot.version,
-                expected = VERSION,
-                "pages.json has an unknown version; ignoring it"
-            );
-            Snapshot::default()
-        }
+    let raw = match serde_json::from_str::<RawSnapshot>(&text) {
+        Ok(raw) => raw,
         Err(error) => {
             tracing::warn!(target: "flint", %error, "pages.json is unreadable; starting empty");
-            Snapshot::default()
+            return Snapshot::default();
         }
+    };
+    if raw.version != VERSION {
+        tracing::warn!(
+            target: "flint",
+            found = raw.version,
+            expected = VERSION,
+            "pages.json has an unknown version; ignoring it"
+        );
+        return Snapshot::default();
+    }
+    let pages = raw
+        .pages
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<SavedPage>(value).ok())
+        .collect();
+    Snapshot {
+        version: VERSION,
+        pages,
     }
 }
 
@@ -126,6 +141,24 @@ mod tests {
             restored.is_home(),
             "the launcher must open on its search box"
         );
+    }
+
+    #[test]
+    fn legacy_plugin_pages_are_skipped_not_fatal() {
+        let path = temp("legacy-plugin");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"pages":[
+                {"body":"Settings","title":"设置"},
+                {"body":{"Plugin":{"id":"dev.flint.jsonfmt"}},"title":"JSON"},
+                {"body":"Plugins","title":"插件"}
+            ]}"#,
+        )
+        .unwrap();
+        let snapshot = load(&path);
+        assert_eq!(snapshot.pages.len(), 2);
+        assert_eq!(snapshot.pages[0].body, PageBody::Settings);
+        assert_eq!(snapshot.pages[1].body, PageBody::Plugins);
     }
 
     #[test]

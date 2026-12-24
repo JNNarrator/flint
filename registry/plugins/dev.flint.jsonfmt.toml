@@ -1,7 +1,7 @@
 schema = "flint-plugin/1"
 id = "dev.flint.jsonfmt"
 name = "JSON 格式化器"
-summary = "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。独立窗口运行，左右分栏编辑 + 树。"
+summary = "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。在共享工作台标签页里左右分栏编辑 + 树。"
 repo = "https://github.com/JNNarrator/flint-plugin-jsonfmt"
 version = "0.3.0"
 # 插件版本和发版 tag 是两件事：这个产物挂在插件自己的 release 上。
@@ -12,8 +12,6 @@ license = "MIT"
 maintainer = "JNNarrator"
 # 这是真实清单里声明的全部能力。少报比多报危险，所以照抄。
 capabilities = ["ui.window", "fs.read"]
-# 在 Windows 任务栏 / macOS 程序坞单独占一项，可独立关闭。
-standalone = true
 
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]

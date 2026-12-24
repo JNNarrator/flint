@@ -1,12 +1,8 @@
-//! A plugin's window when it lives on its own.
+//! A plugin's surface inside the shared tabbed workspace.
 //!
-//! The attached mode reuses the launcher's page stack: the plugin's content sits
-//! below the search box and the window strip switches between them. Detached
-//! mode has none of that - it is a real OS window with its own title bar, its
-//! own focus and its own lifetime.
-//!
-//! Both modes render the same `View` from the same plugin, which is the point:
-//! where a window lives is a user preference, not a plugin concern.
+//! Every plugin window is a tab in the workspace window: the host owns the
+//! window chrome, tab bar and focus, and renders the plugin's `View` inside the
+//! tab. Plugins never draw chrome of their own.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -20,7 +16,7 @@ use flint_protocol::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
-    Render, SharedString, Styled, Window, div, img, point, prelude::*, px,
+    Render, SharedString, Styled, Window, div, point, prelude::*, px,
 };
 use gpui_base::input::language_config::{BracketPair, IndentationRules, LanguageConfig};
 use gpui_component::button::{Button, ButtonVariants};
@@ -31,20 +27,21 @@ use gpui_component::input::{
 use gpui_component::list::{List, ListItem, ListState};
 use gpui_component::tag::Tag;
 use gpui_component::tree::{Tree, TreeEvent, TreeItem, TreeState};
-use gpui_component::{Disableable as _, IconName, Sizable};
+use gpui_component::{Disableable as _, Sizable};
 use regex::Regex;
 
-use crate::gpui_window::{color, platform_panel_radius};
+use crate::gpui_window::color;
 use crate::theme::Theme;
 
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
-const WINDOW_WIDTH: f32 = 960.0;
+/// Height of the plugin window's own input row (label + kit Input).
+const PAGE_INPUT_HEIGHT: f32 = 56.0;
 
 /// The `group` value a plugin puts on a `ListFilter` to have it drawn on the
 /// mode row instead of the filter row.
 const MODE_GROUP: &str = "mode";
 
-/// Everything a detached window needs to exist.
+/// Everything a plugin tab needs to exist.
 ///
 /// Bundled rather than passed as six arguments: the call sites read better and
 /// clippy stops counting.
@@ -66,22 +63,17 @@ pub struct WindowSpec {
     pub tree_font_size: u32,
     /// Set to false when the window goes away.
     pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether this plugin wants its own taskbar/Dock entry.
-    pub standalone: bool,
     /// The plugin's icon path, if declared.
     pub icon: Option<std::path::PathBuf>,
     /// The plugin declared its input a code editor (wave 4): the window stays
     /// on the split-editor path even when the plugin answers with a notice,
     /// and the notice renders beside the editor instead of replacing it.
     pub editor: bool,
-    /// Render this surface as a tab in the shared workspace window instead of
-    /// its own OS window.
-    pub in_workspace: bool,
 }
 
 pub struct PluginWindowView {
-    /// Which palette to draw with. A detached window is still Flint's window:
-    /// an OS title bar would be the one piece of chrome we do not control.
+    /// Which palette to draw with. The tab still belongs to Flint's shared
+    /// workspace window, so its chrome follows the same theme.
     appearance: crate::theme::Appearance,
     /// Font size for the editor pane, from the user's settings.
     editor_font_size: u32,
@@ -90,7 +82,6 @@ pub struct PluginWindowView {
     engine: Arc<Engine>,
     source: String,
     window: u64,
-    title: String,
     input_label: String,
     /// The document plus its keyboard grammar, in the host's shared
     /// `EditorModel`: every text surface the host draws gets the same
@@ -171,9 +162,8 @@ pub struct PluginWindowView {
     /// The gpui window handle, captured each frame so edit-fixup code (the
     /// closer-outdent) can reach a `Window` outside of render.
     gpui_handle: Option<gpui::AnyWindowHandle>,
-    /// When this view is a tab inside the shared workspace window, the
-    /// workspace that owns it. `None` means a standalone OS window.
-    embed: Option<gpui::WeakEntity<crate::workspace::WorkspaceView>>,
+    /// The shared workspace that owns this tab.
+    embed: gpui::WeakEntity<crate::workspace::WorkspaceView>,
     /// A user action is in flight: the next plugin answer's notice (e.g.
     /// 已复制到剪贴板) becomes a toast even when its text is unchanged.
     awaiting_action: bool,
@@ -191,43 +181,23 @@ pub struct PluginWindowView {
     /// Guards the closer-outdent fixup against its own edit event: the
     /// fixup sheds one level per typed `}`, never two.
     outdenting: bool,
-    /// Set when the window should close: the controller below owns the window
-    /// handle, the key handler only owns the intent.
-    close_requested: bool,
     /// Flipped off in `Drop`, which is what tells the launcher to forget it.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Whether this plugin wants its own taskbar/Dock entry. Read when the
-    /// window goes away: on macOS that entry belongs to the process, so the
-    /// window has to hand it back.
-    standalone: bool,
     /// The plugin's icon, decoded once when the window is built.
     ///
-    /// Decoded here rather than per frame: the title bar is redrawn on every
-    /// caret blink, and a PNG decode on that clock would be pure waste. `None`
-    /// means the plugin declared no icon, or declared one that is not a usable
-    /// image - the title bar simply shows the name.
+    /// Decoded here rather than per frame: the workspace tab bar redraws on
+    /// every caret blink, and a PNG decode on that clock would be pure waste.
+    /// `None` means the plugin declared no icon, or declared one that is not a
+    /// usable image - the tab simply has no icon.
     icon: Option<ImageSource>,
 }
 
 impl PluginWindowView {
-    pub fn new(engine: Arc<Engine>, spec: WindowSpec, cx: &mut Context<Self>) -> Self {
-        Self::new_with(engine, spec, None, cx)
-    }
-
     /// Create a view that lives as a tab in the shared workspace window.
     pub(crate) fn new_embedded(
         engine: Arc<Engine>,
         spec: WindowSpec,
-        workspace: gpui::WeakEntity<crate::workspace::WorkspaceView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with(engine, spec, Some(workspace), cx)
-    }
-
-    fn new_with(
-        engine: Arc<Engine>,
-        spec: WindowSpec,
-        embed: Option<gpui::WeakEntity<crate::workspace::WorkspaceView>>,
+        embed: gpui::WeakEntity<crate::workspace::WorkspaceView>,
         cx: &mut Context<Self>,
     ) -> Self {
         // Kept before the destructuring moves `spec`: the persisted input is
@@ -236,7 +206,7 @@ impl PluginWindowView {
         let WindowSpec {
             source,
             window,
-            title,
+            title: _,
             input_label,
             input: _,
             view,
@@ -245,21 +215,19 @@ impl PluginWindowView {
             editor_font_size,
             tree_font_size,
             alive,
-            standalone,
             icon,
             editor: spec_editor,
-            in_workspace: _,
         } = spec;
         let _ = appearance;
         // Read and decode once. A malformed icon is not worth refusing the
-        // window over: the plugin still works, its title bar is just plainer.
+        // tab over: the plugin still works, its tab is just plainer.
         let icon_png = icon.as_deref().and_then(crate::icons::png_bytes_from_path);
         let icon = icon_png.as_deref().and_then(crate::icons::image_from_png);
         let (tx, request_rx) = std::sync::mpsc::channel::<WindowEvent>();
         let (result_tx, rx) = std::sync::mpsc::channel::<View>();
 
-        // Same shape as the attached mode's worker: the plugin call must never
-        // run on the UI thread, or a slow plugin freezes the window mid-word.
+        // The plugin call must never run on the UI thread, or a slow plugin
+        // freezes the window mid-word.
         //
         // The worker also carries the host's push signal: when something
         // outside the window changed the plugin's state (a clipboard change
@@ -272,7 +240,7 @@ impl PluginWindowView {
             let engine = engine.clone();
             let source = source.clone();
             std::thread::Builder::new()
-                .name("flint-plugin-window-detached".to_string())
+                .name("flint-plugin-window".to_string())
                 .spawn(move || {
                     loop {
                         if engine.take_window_refresh(&source) {
@@ -353,7 +321,6 @@ impl PluginWindowView {
             engine,
             source,
             window,
-            title,
             input_label,
             editor: flint_core::EditorModel::new(loaded),
             view: Some(view),
@@ -394,19 +361,13 @@ impl PluginWindowView {
             list_state: None,
             search_input: None,
             _search_input_sub: None,
-            close_requested: false,
             alive,
-            standalone,
             icon,
         };
 
         view.refresh_tree_state(cx);
         view.start_timers(cx);
         view
-    }
-
-    pub(crate) fn is_embedded(&self) -> bool {
-        self.embed.is_some()
     }
 
     pub(crate) fn icon_source(&self) -> Option<ImageSource> {
@@ -451,20 +412,19 @@ impl PluginWindowView {
         cx.notify();
     }
 
-    /// Close this surface: a standalone window closes itself, a workspace tab
-    /// asks the workspace to drop the tab (and its window when it was last).
+    /// Close this surface: ask the workspace to drop the tab (and its window
+    /// when it was the last one).
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::mac_window::disable_touch_bar();
-        if let Some(workspace) = self.embed.clone() {
-            if let Some(workspace) = workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.close_plugin(self.window, cx);
-                });
-            }
-            return;
+        if let Some(workspace) = self.embed.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.close_plugin(self.window, cx);
+            });
+        } else {
+            // The workspace vanished before this tab did: there is nowhere to
+            // remove the tab from, so close the orphaned window directly.
+            window.remove_window();
         }
-        self.close_requested = true;
-        window.remove_window();
     }
 
     /// Debounce and result draining, on the window's own clock.
@@ -886,7 +846,7 @@ impl PluginWindowView {
             }
             for action in actions {
                 if action.id == "pin" || action.id == "unpin" || action.id == "notice" {
-                    // The title-bar pin button owns pin/unpin; notices render
+                    // The workspace tab bar owns pin/unpin; notices render
                     // as kit notifications (toasts) instead of a toolbar chip.
                     continue;
                 }
@@ -1136,8 +1096,7 @@ impl PluginWindowView {
         //
         // The handle update is only used to get a `&mut Window` and app
         // context; the view is reached through its weak entity, so this works
-        // whether the root view is the plugin view (standalone) or the
-        // workspace that embeds it (tabs).
+        // through the workspace that owns the tab.
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_root, window, cx| {
                 if let Some(view) = weak.upgrade() {
@@ -1562,7 +1521,7 @@ fn kit_input_row(label: &str, input: &Entity<InputState>, theme: Theme) -> gpui:
         .flex_col()
         .justify_center()
         .gap(px(4.0))
-        .h(px(crate::gpui_window::PAGE_INPUT_HEIGHT))
+        .h(px(PAGE_INPUT_HEIGHT))
         .px(px(crate::gpui_window::INPUT_PADDING_X))
         .child(
             div()
@@ -1704,12 +1663,6 @@ impl Drop for PluginWindowView {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // The window is going away: let the plugin release its per-window state.
         self.engine.close_window(&self.source, self.window);
-        // A standalone window held the process Dock entry (macOS) for as long
-        // as it lived. Releasing here rather than in the close button covers
-        // every way out - the button, Escape, and the OS closing the window.
-        if self.standalone {
-            crate::mac_window::release_standalone_entry();
-        }
     }
 }
 
@@ -1773,151 +1726,10 @@ impl Render for PluginWindowView {
             });
         }
 
-        // Solid, not frosted: a detached window has no blur behind it to tint -
-        // the launcher's vibrancy comes from a GPUI window background this one
-        // does not use. A translucent panel here just shows the desktop through
-        // the text.
+        // Solid, not frosted: plugin surfaces sit on the workspace's own
+        // background, with no blur behind the content.
         let theme = Theme::build(self.appearance, crate::theme::GlassMode::Solid);
         crate::theme_bridge::sync_if_changed(cx, &theme);
-
-        // Our own title bar. The OS one would be the single piece of chrome we
-        // cannot theme, and it would sit above a panel that is otherwise ours.
-        // Pin button for the title bar: only when the view declared pin/unpin
-        // actions. Constructed before the div chain because Button has a
-        // lifetime that ties to &mut self.
-        let has_pin_action = match &self.view {
-            Some(View::List { actions, .. }) => {
-                actions.iter().any(|a| a.id == "pin" || a.id == "unpin")
-            }
-            _ => false,
-        };
-        let pin_button = if has_pin_action {
-            let has_unpin = match &self.view {
-                Some(View::List { actions, .. }) => actions.iter().any(|a| a.id == "unpin"),
-                _ => false,
-            };
-            let action_id = if has_unpin { "unpin" } else { "pin" };
-            let tx = self.tx.clone();
-            let window_id = self.window;
-            Some(
-                Button::new(format!("plugin-window-pin-{}", self.window))
-                    .ghost()
-                    .with_size(px(20.0))
-                    .icon(if has_unpin {
-                        gpui_kit_assets::IconName::Pin
-                    } else {
-                        gpui_kit_assets::IconName::PinOff
-                    })
-                    .accessibility_label(if has_unpin { "取消置顶" } else { "置顶" })
-                    .tooltip(if has_unpin { "取消置顶" } else { "置顶" })
-                    // Only colors change on state, never the box: a pin toggles
-                    // without shifting its neighbors. The background tint makes
-                    // the active state readable; the icon switches between
-                    // Lucide pin and pin-off.
-                    .when(has_unpin, |el| {
-                        el.rounded(px(5.0)).bg(color(theme.accent_soft))
-                    })
-                    .text_color(color(if has_unpin {
-                        theme.accent
-                    } else {
-                        theme.hint_text
-                    }))
-                    .on_click(move |_event, _window, app| {
-                        // The title bar below is a window-drag surface; a pin
-                        // click must not also start a window move.
-                        app.stop_propagation();
-                        let _ = tx.send(WindowEvent {
-                            window: window_id,
-                            kind: WindowEventKind::Action,
-                            text: String::new(),
-                            item: None,
-                            action: Some(action_id.to_string()),
-                        });
-                    }),
-            )
-        } else {
-            None
-        };
-        let title_bar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(38.0))
-            .px(px(14.0))
-            .child(
-                div()
-                    .id("plugin-title-drag")
-                    // Windows moves a window only through a registered drag
-                    // area; `start_window_move` below is the macOS half.
-                    .window_control_area(gpui::WindowControlArea::Drag)
-                    .flex()
-                    .flex_1()
-                    .h_full()
-                    .items_center()
-                    .gap_2()
-                    // Dragging the title area moves the window, exactly like a
-                    // native one. Only this area is a drag surface: the window
-                    // controls beside it must take their own clicks without a
-                    // window move starting under the pointer.
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_view: &mut Self, _event, window, _cx| {
-                            window.start_window_move();
-                        }),
-                    )
-                    // The plugin's own icon, when it declared one. A plugin
-                    // window without it is one of several identical panels to
-                    // the user; with it, the title bar says whose window this
-                    // is before the title is read.
-                    .when_some(self.icon.clone(), |el, icon| {
-                        el.child(img(icon).w(px(16.0)).h(px(16.0)).flex_shrink_0())
-                    })
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(color(theme.item_text))
-                            .child(SharedString::from(self.title.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(color(theme.hint_text))
-                            .child(SharedString::from("独立窗口")),
-                    ),
-            )
-            .child(
-                // Pin, then minimize, then close: the pin button sits with the
-                // window controls in the top-right corner, not in the actions
-                // bar beside the list rows.
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when_some(pin_button, |el, btn| el.child(btn))
-                    .child(
-                        // The id is per window: two plugin windows live in the
-                        // same process, and a shared element id would collide.
-                        Button::new(format!("plugin-window-{}", self.window))
-                            .ghost()
-                            .with_size(px(20.0))
-                            .icon(IconName::Minus)
-                            .accessibility_label("最小化")
-                            .tooltip("最小化")
-                            .on_click(|_event, window, _cx| window.minimize_window()),
-                    )
-                    .child(
-                        Button::new(format!("plugin-window-close-{}", self.window))
-                            .ghost()
-                            .with_size(px(20.0))
-                            .icon(IconName::Close)
-                            .accessibility_label("关闭")
-                            .tooltip("关闭")
-                            .on_click(|_event, window, _cx| {
-                                crate::mac_window::disable_touch_bar();
-                                window.remove_window();
-                            }),
-                    ),
-            );
 
         if self.is_generic_view() {
             self.ensure_blob_icons();
@@ -2004,14 +1816,7 @@ impl Render for PluginWindowView {
                 .flex()
                 .flex_col()
                 .size_full()
-                .when(!self.is_embedded(), |el| {
-                    el.rounded(px(platform_panel_radius(12.0)))
-                        .border_1()
-                        .border_color(color(theme.panel_border))
-                        .bg(color(theme.panel))
-                })
                 .overflow_hidden()
-                .when(!self.is_embedded(), |el| el.child(title_bar))
                 .child(input_row)
                 .child(div().h(px(1.0)).bg(color(theme.separator)))
                 .child(body)
@@ -2045,17 +1850,8 @@ impl Render for PluginWindowView {
             .flex()
             .flex_col()
             .size_full()
-            // Rounded corners need a transparent window behind them; without
-            // this the square OS background shows through the radius. A tab
-            // inside the workspace leaves that chrome to the workspace.
-            .when(!self.is_embedded(), |el| {
-                el.rounded(px(platform_panel_radius(12.0)))
-                    .border_1()
-                    .border_color(color(theme.panel_border))
-                    .bg(color(theme.panel))
-            })
+            // The workspace tab owns the frame and background.
             .overflow_hidden()
-            .when(!self.is_embedded(), |el| el.child(title_bar))
             .child(toolbar(theme, self, cx))
             .child(div().h(px(1.0)).bg(color(theme.separator)))
             // The editor and the tree are always side by side: the tree is
@@ -2073,7 +1869,7 @@ impl Render for PluginWindowView {
 /// back into the editor; copy writes the raw input to the clipboard. All three
 /// are host operations - the plugin only ever sees text.
 fn toolbar(theme: Theme, view: &PluginWindowView, cx: &mut Context<PluginWindowView>) -> gpui::Div {
-    // The title lives in the window's own title bar; repeating it here would be
+    // The title lives on the workspace tab; repeating it here would be
     // noise. The badge is the one thing this bar adds: what the input parses to.
     let empty = view.editor.text().is_empty();
     let (badge, badge_color) = if empty {
@@ -2313,116 +2109,6 @@ fn subtree_matches(node: &TreeNode, query: &str) -> bool {
             .children
             .iter()
             .any(|child| subtree_matches(child, query))
-}
-
-/// Open a detached plugin window.
-///
-/// Fire-and-forget: callers run inside gpui event callbacks, where blocking
-/// on the async open freezes the event loop the window needs to finish
-/// opening — a deadlock, not a slow window. The window reports its own
-/// failures through the log; the caller lists a placeholder in the strip.
-pub fn open(cx: &mut App, engine: Arc<Engine>, spec: WindowSpec) {
-    // The plugin's size hint wins over the default: a split editor and tree
-    // needs room, and the host's default should not fight the plugin about it.
-    let (w, h) = spec
-        .size_hint
-        .unwrap_or((WINDOW_WIDTH as u32, 620.0 as u32));
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(w as f32), px(h as f32)), cx);
-    let spec_for_view = spec.clone();
-    // Read before `spec` moves into the window closure: the failure path has to
-    // give the Dock entry back, and by then the closure may never have run.
-    let standalone = spec.standalone;
-    let open_result = cx.open_window::<gpui_component::Root>(
-        gpui::WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-            // No OS title bar: this window draws its own, so it can follow the
-            // light/dark setting like every other surface Flint owns.
-            titlebar: None,
-            kind: gpui::WindowKind::Normal,
-            focus: true,
-            show: true,
-            is_movable: true,
-            is_resizable: true,
-            // Transparent, so the rounded corners we draw are not clipped by a
-            // square OS background behind them.
-            window_background: gpui::WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        },
-        move |window, cx| {
-            window.activate_window();
-            // Bring the window to the Space the user is looking at, even if
-            // it was left behind on another one.
-            crate::mac_window::move_to_active_space(window);
-            // GPUI 0.3.0 leaves the Resizable style off titlebar-less windows;
-            // without it the custom-chrome plugin window has no resize handles.
-            crate::mac_window::ensure_resizable(window);
-            // This window draws its own title bar with minimize/close; AppKit's
-            // traffic lights would sit on top of the title text (the green
-            // zoom button lands on the first characters).
-            crate::mac_window::hide_traffic_lights(window);
-            // A new window wakes AppKit's touch bar finder again (macOS 27
-            // bug: it crashes on the next window-activation churn). An
-            // accessory launcher has no touch bar, so say so once more on
-            // both the app and this window.
-            crate::mac_window::disable_touch_bar();
-            crate::mac_window::disable_touch_bar_for_window(window);
-            // A standalone plugin gets its own taskbar entry (Windows) or
-            // Dock entry (macOS). On macOS the entry belongs to the process,
-            // so it takes the plugin's icon at the same time - otherwise the
-            // Dock would show a second flame and no way to tell the windows
-            // apart.
-            if spec.standalone {
-                crate::mac_window::acquire_standalone_entry(window);
-                crate::mac_window::set_app_icon(spec.icon.as_deref());
-            }
-            let source = spec_for_view.source.clone();
-            let window_id = spec_for_view.window;
-            let title = spec_for_view.title.clone();
-            let alive = spec_for_view.alive.clone();
-            let native = crate::mac_window::native_handle(window);
-            let view = cx.new(|cx| PluginWindowView::new(engine, spec_for_view, cx));
-            crate::plugin_windows::register(&source, window_id, &title, native, alive);
-            // A window you have to click into before typing is a window that
-            // feels broken. Focus the input the moment it appears.
-            let handle = view.read(cx).focus_handle.clone();
-            window.focus(&handle, cx);
-            // Mount the kit Root around the plugin view: it owns the overlay
-            // layers (notifications, dialogs) for this window. The view paints
-            // its own surface and rounded corners, so Root stays transparent.
-            cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black()))
-        },
-    );
-    // Consume the async open task on the event loop: nothing here may
-    // wait for it. Failures are logged; the window simply never appears.
-    // The awaiter must be detached: a dropped task handle cancels the open,
-    // and this gpui build only runs tasks that nothing drops prematurely.
-    // Detached, the open completes - and the awaiter then activates the app:
-    // the launcher hides itself for this window, and without activation a
-    // Normal window of a background app sits behind every other window.
-    cx.spawn(async move |cx| match open_result.await {
-        Ok(handle) => {
-            let _ = handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                // The activation churn wakes AppKit's touch bar finder again
-                // (macOS 27 bug): an accessory launcher has no touch bar, so
-                // say so once more, right at the churn moment.
-                crate::mac_window::disable_touch_bar();
-                crate::mac_window::disable_touch_bar_for_window(window);
-                cx.activate(true);
-            });
-        }
-        Err(error) => {
-            tracing::warn!(target: "flint", %error, "could not open a plugin window");
-            // The window never existed, so no `PluginWindowView` was built and
-            // nothing will `Drop`. Without this the counter stays at one and the
-            // app never goes back to being an accessory - the launcher would sit
-            // in the Dock for the rest of the process's life.
-            if standalone {
-                crate::mac_window::release_standalone_entry();
-            }
-        }
-    })
-    .detach();
 }
 
 #[cfg(test)]

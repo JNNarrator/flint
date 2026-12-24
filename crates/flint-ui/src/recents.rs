@@ -59,7 +59,13 @@ impl Recents {
         let path = path.into();
         let entries = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| serde_json::from_str::<Vec<RecentEntry>>(&text).ok())
+            .and_then(|text| serde_json::from_str::<Vec<serde_json::Value>>(&text).ok())
+            .map(|values| {
+                values
+                    .into_iter()
+                    .filter_map(|value| serde_json::from_value::<RecentEntry>(value).ok())
+                    .collect()
+            })
             .unwrap_or_default();
         let mut recents = Self {
             entries,
@@ -197,6 +203,27 @@ mod tests {
         std::fs::write(&path, "[]").unwrap();
         let _ = path_in(&dir);
         assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plugin_entries_are_skipped() {
+        let dir = std::env::temp_dir().join(format!(
+            "flint-recents-legacy-plugin-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recents.json");
+        std::fs::write(
+            &path,
+            r#"[{"body":{"Plugin":{"id":"dev.flint.jsonfmt"}},"opened_ms":9,"count":1},
+                {"body":"Settings","opened_ms":5,"count":1}]"#,
+        )
+        .unwrap();
+        let recents = Recents::load(&path);
+        assert_eq!(recents.len(), 1);
+        assert_eq!(recents.list()[0].body, PageBody::Settings);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

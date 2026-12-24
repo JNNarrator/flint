@@ -1,10 +1,9 @@
 //! The shared plugin workspace: one OS window with a tab per plugin.
 //!
-//! Detached plugins (ports, dependency check, …) still get their own state,
-//! worker thread and plugin window id, but by default they are rendered as
-//! tabs in this single window instead of a scatter of OS windows. Plugins
-//! that need to sit beside another app (a standalone Dock window, or one that
-//! pins itself on top) keep their own window.
+//! Every plugin window - JSON formatter, clipboard, ports, dependency check,
+//! … - gets its own state, worker thread and plugin window id, and renders as
+//! a tab in this single window instead of opening separate OS windows. The
+//! tab bar owns pinning (`ui.pin`), which applies to the shared window.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -229,7 +228,7 @@ impl WorkspaceView {
         let workspace = cx.weak_entity();
         let view = cx.new(|cx| PluginWindowView::new_embedded(engine, spec, workspace, cx));
         let icon = view.read(cx).icon_source();
-        crate::plugin_windows::register_embedded(&plugin, window_id, &title, self.native, alive);
+        crate::plugin_windows::register(&plugin, window_id, &title, self.native, alive);
         self.tabs.push(WorkspaceTab {
             window: window_id,
             title,

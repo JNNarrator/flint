@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 /// `schema` version this host understands.
 pub const SCHEMA: &str = "spark/1";
 
+#[allow(deprecated)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -34,19 +35,23 @@ pub struct Manifest {
     /// Everything the plugin may ask the host to do. Empty means "display only".
     #[serde(default)]
     pub capabilities: Vec<Capability>,
-    /// Where this plugin's window lives. The plugin declares it because a
-    /// window whose UI does not fit the launcher's page cannot be forced into
-    /// it; the host does not override the choice.
+    /// Deprecated: kept only so old manifests still load.
+    ///
+    /// Every plugin window opens as a tab in the shared workspace; legacy
+    /// `window = "attached" | "detached"` values are accepted and ignored.
+    #[deprecated(note = "plugin windows always open in the shared tabbed workspace")]
     #[serde(default)]
+    #[allow(deprecated)]
     pub window: flint_protocol::WindowMode,
-    /// Whether this plugin wants its own taskbar (Windows) or Dock (macOS)
-    /// entry, independent of the launcher. A standalone plugin window can be
-    /// closed from the taskbar without hiding the launcher.
+    /// Deprecated: kept only so old manifests still load.
+    ///
+    /// Plugin windows never get their own taskbar/Dock entry; the shared
+    /// workspace window belongs to Flint itself.
+    #[deprecated(note = "plugin windows always open in the shared tabbed workspace")]
     #[serde(default)]
     pub standalone: bool,
-    /// Path to the plugin's icon, relative to the plugin directory. Used for
-    /// the taskbar/Dock entry when `standalone` is true. If absent, the
-    /// launcher's icon is used.
+    /// Path to the plugin's icon, relative to the plugin directory. Shown on
+    /// the tab in the shared workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
 }
@@ -273,10 +278,19 @@ capabilities = ["fs.read"]
     }
 
     #[test]
-    fn standalone_defaults_to_false() {
-        // Most plugins do not want a taskbar entry of their own; the default
-        // has to be the quiet answer.
-        let (path, _dir) = write(VALID);
-        assert!(!Manifest::load(&path).unwrap().standalone);
+    #[allow(deprecated)]
+    fn legacy_window_and_standalone_still_parse() {
+        // Old manifests declared their own placement and Dock/taskbar entry.
+        // Both fields are ignored now, but a file that contains them must
+        // keep loading: refusing it would strand every installed plugin.
+        let text = format!("{VALID}\nwindow = \"detached\"\nstandalone = true\n");
+        let (path, _dir) = write(&text);
+        let manifest = Manifest::load(&path).unwrap();
+        assert_eq!(
+            manifest.window,
+            flint_protocol::WindowMode::Detached,
+            "old key remains parseable"
+        );
+        assert!(manifest.standalone, "old key remains parseable");
     }
 }

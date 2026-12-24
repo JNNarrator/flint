@@ -55,11 +55,7 @@ pub struct PluginInfo {
     pub capabilities: Vec<Capability>,
     pub state: PluginState,
     pub dir: PathBuf,
-    /// Where this plugin's window lives, declared by its manifest.
-    pub window: flint_protocol::WindowMode,
-    /// Whether this plugin wants its own taskbar/Dock entry.
-    pub standalone: bool,
-    /// The plugin's icon path, if declared.
+    /// The plugin's icon path, if declared. Shown on its workspace tab.
     pub icon: Option<PathBuf>,
 }
 
@@ -182,8 +178,6 @@ impl PluginManager {
             capabilities: manifest.capabilities.clone(),
             state: PluginState::Enabled,
             dir: dir.to_path_buf(),
-            window: manifest.window,
-            standalone: manifest.standalone,
             icon: manifest.icon.as_ref().map(|p| dir.join(p)),
         };
         self.plugins
@@ -211,8 +205,6 @@ impl PluginManager {
             capabilities: manifest.capabilities.clone(),
             state: PluginState::Failed(error.to_string()),
             dir: dir.to_path_buf(),
-            window: manifest.window,
-            standalone: manifest.standalone,
             icon: manifest.icon.as_ref().map(|p| dir.join(p)),
         };
         self.plugins

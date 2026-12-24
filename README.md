@@ -35,7 +35,7 @@
 - **搜索框**：gpui-kit `Input` 接管选区、撤销/重做、剪贴板与 IME 候选定位；首页 / 插件管理页自动聚焦，点结果行或空白处回焦，`Tab` 明暗、`↑↓`、`Enter`、`Esc` 在输入框内继续生效。
 - **输入光标**：搜索框与插件页输入统一由 kit 绘制并闪烁。
 - **窗口条**：搜索框下方一行，列出所有打开的窗口，可点击切换、`⌘1..9` 切换、`⌘W` 关闭。已打开的插件会在搜索结果里标「已打开」，回车直接切过去。
-- **窗口切换器** `⌘⇧P`：一个列表看全所有窗口（宿主页面、工作台标签、独立插件窗口），`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
+- **窗口切换器** `⌘⇧P`：一个列表看全所有窗口（宿主页面与插件工作台标签），`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
 - **跨桌面**：插件窗口和工作台在被创建或聚焦时会跟随到当前桌面，不会被留在别的 Space 里找不到。
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
 - 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。macOS 上后两档使用系统 `NSVisualEffectView` 模糊（GPUI 0.3.0 已适配 macOS 27，图层树确认有 `CABackdropLayer`），叠加层只负责液态玻璃的光影线索。
@@ -48,7 +48,7 @@
 - **双击 `Shift` 呼出**（Windows）：不占任何快捷键。
 - **单实例**：重复启动不会开第二个窗口，而是把已有窗口叫出来。
 - **托盘图标**：菜单栏常驻火焰标志，右键菜单可显示窗口、打开插件管理、从「打开的窗口」里前置任意插件窗口、全部收起 / 全部关闭或退出。热键被别的软件抢走时，至少还有地方能点。唤起启动器不会自动收起已打开的插件窗口。
-- 启动器主窗口在两个平台都用原生显示/隐藏，不最小化，也不占 Dock / 任务栏（声明 `standalone` 的独立插件窗口例外）。
+- 启动器主窗口和插件工作台都用原生显示/隐藏，不最小化，也不占 Dock / 任务栏。
 
 ### <img src="packaging/icons/ui-light/plugin-96.png" width="20" align="center"> 插件
 
@@ -65,7 +65,7 @@
 
 | 插件 | 版本 | 做什么 |
 | --- | --- | --- |
-| **剪贴板** `dev.flint.clipboard` | 0.3.2 | 文字 / 图片历史，按来源筛选，可置顶窗口与独立全局快捷键 |
+| **剪贴板** `dev.flint.clipboard` | 0.3.2 | 文字 / 图片历史，按来源筛选，可置顶工作台与独立全局快捷键 |
 | **JSON 格式化器** `dev.flint.jsonfmt` | 0.3.0 | 输入或打开 JSON，实时格式化成可折叠的树 |
 | **端口与进程** `dev.flint.ports` | 0.2.2 | 谁占用了端口；按 CPU 看进程；停止 / 重启 launchd 与 `brew services` 服务 |
 | **依赖体检** `dev.flint.deps` | 0.3.2 | 检查可升级包与缓存占用，复制命令；二次确认后卸载单个包或清理缓存 |
@@ -81,11 +81,10 @@ flint plugin install dev.flint.deps
 
 插件不能画像素，只能返回结构化内容（文本 / 列表 / 树 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
 
-- **两种呈现**：附着在启动器里，或开自己的 OS 窗口，由插件清单的 `window` 字段决定（`attached` / `detached`）。
-- **工作台（默认）**：`detached` 插件默认在同一个共享窗口里以标签页打开——标签条显示图标与标题，`⌘1..9` 切换、`⌘W` 关闭当前标签；关掉最后一个标签，窗口才关闭。设置页的「插件窗口样式」可改为「独立窗口」，让每个插件各占一个 OS 窗口。
-- **哪些插件仍开独立窗口**：声明 `standalone = true`（需要自己的 Dock / 任务栏条目）或 `ui.pin`（需要把原生窗口置顶）的插件，例如 JSON 格式化器和剪贴板。它们和宿主页面、工作台标签一起出现在窗口条与 `⌘⇧P` 切换器里。
+- **统一工作台**：所有插件窗口都在同一个共享窗口里以标签页打开——标签条显示图标与标题，`⌘1..9` 切换、`⌘W` 关闭当前标签；关掉最后一个标签，窗口才关闭。不再有附着页或独立 OS 窗口，旧清单里的 `window` / `standalone` 仍能解析，但会被忽略。
 - **窗口有自己的输入区**（gpui-kit `Input`：IME、选区、撤销、粘贴），和搜索框互不影响；点列表行/筛选/空白处后焦点自动回到输入框。
-- **自绘边框**：独立窗口不用系统标题栏，跟着明暗主题走；右上角图钉（Lucide `pin` / `pin-off`）可把窗口置顶；窗口边缘可拖动缩放。工作台标签不重复画标题栏，由工作台统一提供最小化 / 关闭。
+- **置顶**：插件声明 `ui.pin` 时，标签条右侧出现图钉（Lucide `pin` / `pin-off`）；置顶的是整个共享工作台窗口，所有标签一起置顶。
+- **自绘窗口**：工作台不用系统标题栏，跟着明暗主题走；窗口边缘可拖动缩放，标签条统一提供最小化与关闭。
 - 输入事件 80 ms 防抖后发给插件，传**全量文本**；插件慢或超时不闪屏，保留上一次结果。
 - 列表行统一 48px 高、图片条目 40px 块状缩略图；行内动作（如「删除」）可点击且不触发整行确认。
 - 插件状态提示（如「已复制到剪贴板」）以 gpui-kit `Notification` toast 浮在窗口右下角，不再占用工具栏。
@@ -132,7 +131,7 @@ flint undo undo-1796348705       # 撤销
 
 ### <img src="packaging/icons/ui-light/config-96.png" width="20" align="center"> 配置
 
-- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、插件窗口样式（多标签 / 独立窗口）、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
+- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
 - **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
 - 所有按键可改，界面里没有硬编码的键。
 - 缺项自动补默认值，升级后新功能不会因为老配置失效。
@@ -179,7 +178,6 @@ cargo build --release --features flint-app/gui
 ```toml
 appearance = "auto"          # auto | light | dark（auto 目前等同 dark）
 glass      = "frosted"       # solid | frosted | glass
-plugin_window_layout = "tabs"  # tabs | windows（detached 插件的呈现方式）
 hotkey     = "cmd+shift+space"   # Windows 默认 "ctrl+shift+space"
 roots      = []              # 空 = 平台默认
 exclude    = []
@@ -377,11 +375,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.3.17 target/release dist  # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.3.17     # zip + NSIS 安装器
+./scripts/package-macos.sh 1.3.18 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.3.18     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.3.17 && git push --tags
+git tag v1.3.18 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。
