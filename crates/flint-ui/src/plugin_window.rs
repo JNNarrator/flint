@@ -40,6 +40,10 @@ use crate::theme::Theme;
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 const WINDOW_WIDTH: f32 = 960.0;
 
+/// The `group` value a plugin puts on a `ListFilter` to have it drawn on the
+/// mode row instead of the filter row.
+const MODE_GROUP: &str = "mode";
+
 /// Everything a detached window needs to exist.
 ///
 /// Bundled rather than passed as six arguments: the call sites read better and
@@ -727,6 +731,73 @@ impl PluginWindowView {
         }
     }
 
+    /// The window's modes on their own line, as a segmented control.
+    ///
+    /// A row of chips would read as "filters", and these are not filters:
+    /// choosing one replaces the rows. Keeping them apart also keeps the chip
+    /// row the same shape in every mode.
+    fn mode_bar(&self, modes: &[&ListFilter], theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let mut segments = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .bg(color(theme.item_selected_bg));
+        for mode in modes {
+            let id = mode.id.clone();
+            let label = match mode.count {
+                Some(count) => format!("{} {}", mode.label, count),
+                None => mode.label.clone(),
+            };
+            let selected = mode.selected;
+            let weak = cx.weak_entity();
+            let hover_bg = if selected {
+                color(theme.accent)
+            } else {
+                color(theme.accent_soft)
+            };
+            segments = segments.child(
+                div()
+                    .id(SharedString::from(format!("plugin-mode-{}", mode.id)))
+                    .flex()
+                    .items_center()
+                    .h(px(22.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .bg(if selected {
+                        color(theme.accent)
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .text_color(if selected {
+                        color(theme.panel)
+                    } else {
+                        color(theme.item_text)
+                    })
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_click(move |_event, window, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.send_action(Some(id.clone()), None, cx);
+                                view.refocus_search_input(window, cx);
+                            });
+                        }
+                    })
+                    .child(label),
+            );
+        }
+        div()
+            .flex()
+            .items_center()
+            .px(px(14.0))
+            .pt(px(10.0))
+            .pb(px(2.0))
+            .child(segments)
+    }
+
     /// The generic list view: filter chips, toolbar actions, and rows that
     /// send their primary action on click and render secondary actions as
     /// buttons (e.g. 删除). Thumbnails come from `Icon::Blob`. Rows are
@@ -742,15 +813,27 @@ impl PluginWindowView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut body = div().flex().flex_col().flex_1().min_h(px(0.0));
-        if !filters.is_empty() || !actions.is_empty() {
+        // Modes (可升级 / 缓存) are not filters over the rows: switching one
+        // replaces them. Keeping them on the chip row made that row change
+        // length with the mode, so they get their own line as a segmented
+        // control. `group` is additive: a host without it draws every chip in
+        // one row, exactly as before.
+        let (modes, chips): (Vec<&ListFilter>, Vec<&ListFilter>) = filters
+            .iter()
+            .partition(|filter| filter.group.as_deref() == Some(MODE_GROUP));
+        if !modes.is_empty() {
+            body = body.child(self.mode_bar(&modes, theme, cx));
+        }
+        if !chips.is_empty() || !actions.is_empty() {
             let mut bar = div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .flex_wrap()
                 .px(px(14.0))
-                .py(px(8.0));
-            for filter in filters {
+                .pt(px(if modes.is_empty() { 8.0 } else { 4.0 }))
+                .pb(px(8.0));
+            for filter in chips {
                 let id = filter.id.clone();
                 let label = match filter.count {
                     Some(count) => format!("{} {}", filter.label, count),

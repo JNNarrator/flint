@@ -61,6 +61,17 @@ pub struct ListFilter {
     pub selected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    /// Which row this chip belongs to.
+    ///
+    /// A window's *modes* (依赖体检's 可升级 / 缓存) are not filters over the
+    /// rows: switching one replaces the rows entirely, and the filter chips
+    /// then appear and disappear with the mode. Sharing one row made that bar
+    /// change length from view to view, which reads as a glitch. `Some("mode")`
+    /// puts the chip on its own row, drawn as a segmented control; `None` is
+    /// the ordinary filter row. The field is additive, so a host that predates
+    /// it simply draws every chip in the one row, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// What a plugin asks the host to draw.
@@ -263,6 +274,33 @@ mod tests {
         let request: WindowRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.input_label, "");
         assert_eq!(request.retention, Retention::Session);
+    }
+
+    #[test]
+    fn a_filter_group_is_optional_and_round_trips() {
+        // No group: the ordinary filter row, and nothing extra on the wire.
+        let plain = ListFilter {
+            id: "filter:brew".into(),
+            label: "brew".into(),
+            selected: false,
+            count: Some(3),
+            group: None,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("group"), "{json}");
+        assert_eq!(serde_json::from_str::<ListFilter>(&json).unwrap(), plain);
+
+        // A mode chip keeps its group, so the host can draw it on its own row.
+        let mode = ListFilter {
+            id: "filter:caches".into(),
+            label: "缓存".into(),
+            selected: true,
+            count: None,
+            group: Some("mode".into()),
+        };
+        let json = serde_json::to_string(&mode).unwrap();
+        assert!(json.contains("\"group\":\"mode\""), "{json}");
+        assert_eq!(serde_json::from_str::<ListFilter>(&json).unwrap(), mode);
     }
 
     #[test]
