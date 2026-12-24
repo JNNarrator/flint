@@ -11,3 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
 memchr.workspace = true
+
+[[bench]]
+name = "index_bench"
+harness = false

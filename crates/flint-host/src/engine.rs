@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -159,13 +160,50 @@ impl Engine {
             text: needle,
             generation: query.generation,
         };
+        let per_provider = self.per_provider;
 
-        for provider in providers {
-            let mut produced = provider.query(&scoped_query, self.per_provider);
-            if produced.len() >= self.per_provider {
+        // Every provider runs at the same time. Sidecars answer over a pipe
+        // with a 400ms timeout each; querying them one after another made the
+        // worst case the *sum* of those timeouts, which is long enough to be
+        // felt on every keystroke. Results are reassembled in provider order,
+        // so this is invisible in the output: a stable sort with the same
+        // tie-break as the sequential version.
+        //
+        // A provider that panics contributes nothing. Panicking the whole
+        // query would take the launcher down, and a broken plugin is already
+        // treated as "returned no items" everywhere else.
+        let ask_one = |provider: &dyn Provider| ask(provider, &scoped_query, per_provider);
+        let mut produced: Vec<(usize, Vec<LauncherItem>)> = if providers.len() <= 1 {
+            // The scoped case (`f text`) has exactly one provider; spawning a
+            // thread to ask it would cost more than the query itself.
+            providers
+                .iter()
+                .enumerate()
+                .map(|(index, provider)| (index, ask_one(&**provider)))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = providers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, provider)| {
+                        let provider = Arc::clone(provider);
+                        scope.spawn(move || (index, ask_one(&*provider)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect()
+            })
+        };
+        produced.sort_by_key(|(index, _)| *index);
+
+        for (_, mut batch) in produced {
+            if batch.len() >= per_provider {
                 truncated = true;
             }
-            items.append(&mut produced);
+            items.append(&mut batch);
         }
 
         items.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -180,6 +218,22 @@ impl Engine {
             truncated,
         }
     }
+}
+
+/// Ask one provider, turning a panic into an empty answer.
+///
+/// A broken plugin must not take the launcher down. "No items" is the same
+/// degradation every other provider failure already gets (a timeout, a dead
+/// process, a malformed reply).
+fn ask(provider: &dyn Provider, query: &Query, limit: usize) -> Vec<LauncherItem> {
+    catch_unwind(AssertUnwindSafe(|| provider.query(query, limit))).unwrap_or_else(|_| {
+        tracing::warn!(
+            target: "flint",
+            provider = %provider.id(),
+            "provider panicked; it contributes nothing to this query"
+        );
+        Vec::new()
+    })
 }
 
 #[cfg(test)]
@@ -460,5 +514,98 @@ mod tests {
         ]);
         assert!(engine.scope_for("nothing here").is_none());
         assert_eq!(engine.search(&Query::new("nothing here")).items.len(), 2);
+    }
+
+    /// A provider that takes its time, like a sidecar over a pipe.
+    struct Slow(&'static str, std::time::Duration);
+
+    impl Provider for Slow {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            std::thread::sleep(self.1);
+            vec![LauncherItem::new(1, self.0).source(self.0)]
+        }
+    }
+
+    #[test]
+    fn providers_answer_concurrently() {
+        let delay = std::time::Duration::from_millis(120);
+        let engine = engine_with(vec![
+            Arc::new(Slow("a", delay)),
+            Arc::new(Slow("b", delay)),
+            Arc::new(Slow("c", delay)),
+        ]);
+
+        let started = std::time::Instant::now();
+        let result = engine.search(&Query::new("x"));
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.items.len(), 3);
+        assert!(
+            elapsed < delay * 2,
+            "three providers must overlap, not queue: took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn equal_scores_keep_provider_order() {
+        // `sort_by` is stable and results are merged in registration order, so
+        // the list does not depend on which provider happened to finish first.
+        let engine = engine_with(vec![
+            Arc::new(Fixed("first", 1.0)),
+            Arc::new(Fixed("second", 1.0)),
+        ]);
+        let result = engine.search(&Query::new("x"));
+        let sources: Vec<_> = result
+            .items
+            .iter()
+            .map(|item| item.source.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(sources, vec!["first", "second"]);
+    }
+
+    struct Exploding;
+
+    impl Provider for Exploding {
+        fn id(&self) -> &str {
+            "dev.test.exploding"
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            panic!("plugin bug");
+        }
+    }
+
+    #[test]
+    fn a_panicking_provider_contributes_nothing() {
+        let engine = engine_with(vec![Arc::new(Exploding), Arc::new(Fixed("ok", 1.0))]);
+        let result = engine.search(&Query::new("x"));
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].source.as_deref(), Some("ok"));
+    }
+
+    struct Recording(std::sync::Arc<std::sync::Mutex<Option<u64>>>);
+
+    impl Provider for Recording {
+        fn id(&self) -> &str {
+            "dev.test.recording"
+        }
+        fn query(&self, query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            *self.0.lock().unwrap() = Some(query.generation);
+            vec![LauncherItem::new(1, "x").source("dev.test.recording")]
+        }
+    }
+
+    #[test]
+    fn the_query_generation_reaches_providers() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let engine = engine_with(vec![Arc::new(Recording(seen.clone()))]);
+        let query = Query {
+            text: "x".into(),
+            generation: 7,
+        };
+        engine.search(&query);
+        assert_eq!(*seen.lock().unwrap(), Some(7));
     }
 }

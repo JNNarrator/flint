@@ -195,6 +195,9 @@ fn ime_needs_settle(composing: bool, page_changed: bool, editable: bool) -> bool
 pub struct LauncherView {
     state: LauncherState,
     engine: Arc<Engine>,
+    /// Queries run on their own thread. The frame thread only submits and
+    /// drains; a slow plugin no longer freezes typing.
+    query_worker: flint_host::QueryWorker,
     /// Held only to keep the plugin watcher alive: the watcher keeps a weak
     /// reference and exits when the host is dropped, which would silently
     /// disable hot-plug. Never read directly, hence the allow.
@@ -616,6 +619,7 @@ impl LauncherView {
 
         let mut view = Self {
             state,
+            query_worker: flint_host::QueryWorker::spawn(engine.clone()),
             engine,
             host,
             focus_handle: cx.focus_handle(),
@@ -690,18 +694,36 @@ impl LauncherView {
     }
 
     fn run_query(&mut self, cx: &mut Context<Self>) {
-        let Some(query) = self.state.query() else {
-            self.refresh_idle();
-            cx.notify();
-            return;
-        };
-        let result = self.engine.search(&query);
+        // The scope hint follows the text box immediately; only the list waits
+        // for the plugins to answer.
         self.scope = self.engine.scope_for(&self.state.input);
-        self.source_count = self.engine.source_count(&result.items);
-        self.state.apply(result);
+        match self.state.begin_query() {
+            Some(query) => self.query_worker.submit(query),
+            None => self.refresh_idle(),
+        }
+        cx.notify();
+    }
+
+    /// Put the newest answer on screen, if one has arrived.
+    ///
+    /// Answers for an older generation are dropped: the user typed again while
+    /// the plugins were thinking, and the list must follow the text box rather
+    /// than the slowest provider.
+    fn drain_query(&mut self) -> bool {
+        let mut latest = None;
+        while let Some(outcome) = self.query_worker.try_recv() {
+            latest = Some(outcome);
+        }
+        let Some(outcome) = latest else {
+            return false;
+        };
+        if !self.state.apply_for(outcome.generation, outcome.result) {
+            return false;
+        }
+        self.source_count = self.engine.source_count(&self.state.results);
         self.launcher_scroll_to_top = true;
         self.refresh_icons();
-        cx.notify();
+        true
     }
 
     /// The plugin manager uses the search box as a filter for its own list.
@@ -3734,6 +3756,9 @@ impl LauncherView {
     /// Only on home: a page with an empty input shows its own content, not the
     /// launcher's recents.
     fn refresh_idle(&mut self) {
+        // The list is about to be rebuilt from recents, not from a query: an
+        // answer still in flight belongs to text that is no longer here.
+        self.state.invalidate();
         if self.state.is_home() && self.state.input.trim().is_empty() {
             self.state.results = self.recent_items();
             // One synthetic source, so no section header is drawn. Leaving the
@@ -4171,6 +4196,17 @@ impl LauncherView {
     }
 
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
+        // The visible row may belong to the previous keystroke. Opening it
+        // would open something the user is no longer looking at, so Enter
+        // waits for the answer it would act on. The query is coalesced, so
+        // this is one frame, not one plugin timeout.
+        if !self.state.can_activate() {
+            tracing::debug!(
+                target: "flint",
+                "ignoring activation while the current query is still in flight"
+            );
+            return;
+        }
         // Cloned because opening a window mutates the page stack while the
         // item is still in use.
         let Some(item) = self.state.selected_item().cloned() else {
@@ -6172,6 +6208,15 @@ fn controller_tick(
             cx.notify();
         });
     }
+
+    // Query answers arrive on their own thread; the frame thread is where they
+    // are allowed to touch the view. Nothing here blocks: an empty channel is
+    // the common case.
+    state.view.update(cx, |view, cx| {
+        if view.drain_query() {
+            cx.notify();
+        }
+    });
 
     // Forget plugin tabs that closed themselves; the strip would keep
     // offering dead tabs forever otherwise.

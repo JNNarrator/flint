@@ -23,6 +23,21 @@ pub struct LauncherState {
     /// glass is forced to solid regardless of `glass`.
     pub reduce_transparency: bool,
     pub took_us: u64,
+    /// Which keystroke the current input represents.
+    ///
+    /// Queries run off the UI thread, so an answer can arrive after the user
+    /// has typed again. Each submission carries the generation it was asked
+    /// for; a result tagged with an older one is dropped instead of replacing
+    /// the list under the user's fingers.
+    pub generation: u64,
+    /// The generation the results on screen came from.
+    pub results_generation: u64,
+    /// A query for the current generation is still being answered.
+    ///
+    /// Enter is ignored while this is set: the visible row may already belong
+    /// to the previous keystroke, and opening the wrong thing is worse than
+    /// asking the user to press Enter again.
+    pub query_in_flight: bool,
     /// True while the input method is composing (pinyin). Search must not run
     /// on composing text, or every keystroke reorders the list under the user.
     pub composing: bool,
@@ -64,6 +79,9 @@ impl Default for LauncherState {
             glass: GlassMode::Frosted,
             reduce_transparency: false,
             took_us: 0,
+            generation: 0,
+            results_generation: 0,
+            query_in_flight: false,
             composing: false,
             detail: None,
             actions_open: false,
@@ -89,16 +107,41 @@ impl LauncherState {
         self.glass = self.glass.next();
     }
 
-    /// The query to run, or `None` when the engine must not be bothered.
-    pub fn query(&self) -> Option<Query> {
+    /// Start a new generation and return the query it stands for.
+    ///
+    /// Returns `None` when the engine must not be bothered (empty input, or an
+    /// IME composition in progress). The generation is bumped either way: an
+    /// answer still in flight belongs to text that is no longer on screen.
+    pub fn begin_query(&mut self) -> Option<Query> {
+        self.generation = self.generation.wrapping_add(1);
         if self.composing || self.input.trim().is_empty() {
-            None
-        } else {
-            Some(Query::new(self.input.clone()))
+            self.query_in_flight = false;
+            return None;
         }
+        self.query_in_flight = true;
+        Some(Query {
+            text: self.input.clone(),
+            generation: self.generation,
+        })
     }
 
-    pub fn apply(&mut self, result: QueryResult) {
+    /// Throw away whatever is in flight and mark the current list as current.
+    ///
+    /// Called when the list is rebuilt from something other than a query
+    /// (recents on an empty box, a page switch, a reset).
+    pub fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.query_in_flight = false;
+        self.results_generation = self.generation;
+    }
+
+    /// Take an answer. Stale generations are dropped, not shown.
+    pub fn apply_for(&mut self, generation: u64, result: QueryResult) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.results_generation = generation;
+        self.query_in_flight = false;
         self.took_us = result.took_us;
         self.results = result.items;
         self.selected = 0;
@@ -107,11 +150,25 @@ impl LauncherState {
         self.detail = None;
         self.actions_open = false;
         self.action_selected = 0;
+        true
+    }
+
+    /// Apply an answer that is known to belong to the current generation.
+    pub fn apply(&mut self, result: QueryResult) {
+        let generation = self.generation;
+        self.apply_for(generation, result);
+    }
+
+    /// Whether Enter may act on the row that is on screen.
+    pub fn can_activate(&self) -> bool {
+        !self.query_in_flight
     }
 
     /// Clear everything. Called when the window hides, so the next invocation
     /// starts from a blank query instead of whatever was typed last time.
     pub fn reset(&mut self) {
+        // Anything still in flight belongs to a session that is over.
+        self.invalidate();
         self.input.clear();
         self.results.clear();
         self.selected = 0;
@@ -298,6 +355,7 @@ impl LauncherState {
         if self.input.is_empty() {
             return true;
         }
+        self.invalidate();
         self.input.clear();
         self.results.clear();
         self.selected = 0;
@@ -476,9 +534,63 @@ mod tests {
         let mut s = LauncherState::default();
         s.push_char('n');
         s.composing = true;
-        assert!(s.query().is_none());
+        assert!(s.begin_query().is_none());
         s.composing = false;
-        assert!(s.query().is_some());
+        assert!(s.begin_query().is_some());
+    }
+
+    #[test]
+    fn an_answer_from_an_older_generation_is_dropped() {
+        let mut s = LauncherState::default();
+        s.push_char('c');
+        let first = s.begin_query().expect("a query");
+        s.push_char('h');
+        let second = s.begin_query().expect("a query");
+
+        let mut stale = QueryResult {
+            items: items(1),
+            took_us: 1,
+            truncated: false,
+        };
+        stale.items[0].title = "stale".into();
+        assert!(!s.apply_for(first.generation, stale), "older text");
+        assert!(s.results.is_empty());
+        assert!(s.query_in_flight, "the newer query is still owed an answer");
+
+        let fresh = QueryResult {
+            items: items(2),
+            took_us: 2,
+            truncated: false,
+        };
+        assert!(s.apply_for(second.generation, fresh));
+        assert_eq!(s.results.len(), 2);
+        assert!(!s.query_in_flight);
+        assert_eq!(s.results_generation, second.generation);
+    }
+
+    #[test]
+    fn enter_waits_for_the_query_it_would_act_on() {
+        let mut s = LauncherState::default();
+        s.push_char('c');
+        s.begin_query();
+        assert!(
+            !s.can_activate(),
+            "the list still shows the previous keystroke"
+        );
+
+        s.apply_for(s.generation, QueryResult::default());
+        assert!(s.can_activate());
+    }
+
+    #[test]
+    fn invalidating_clears_what_is_in_flight() {
+        let mut s = LauncherState::default();
+        s.push_char('c');
+        s.begin_query();
+        assert!(s.query_in_flight);
+        s.invalidate();
+        assert!(!s.query_in_flight);
+        assert_eq!(s.results_generation, s.generation);
     }
 
     #[test]
