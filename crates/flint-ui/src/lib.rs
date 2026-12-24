@@ -7,6 +7,7 @@ pub mod brand;
 pub mod file_icons;
 pub mod page;
 pub mod page_store;
+pub mod panel_store;
 #[cfg(feature = "gui")]
 pub mod plugin_hotkeys;
 #[cfg(feature = "gui")]

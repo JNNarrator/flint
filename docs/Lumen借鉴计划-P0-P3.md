@@ -98,7 +98,9 @@ Lumen 的性能来自机制组合，不是单点优化：**名称 SoA 热索引 
 
 ## 3. P1：体验与隐私
 
-### P1-1 frecency 哈希化 + 上限 + 数据目录权限
+### P1-1 frecency 哈希化 + 上限 + 数据目录权限（已完成）
+
+> 落地：`flint_core::Frecency`（双半衰、512 条、原子写、0600）+ `flint_host::FrecencyStore`（SHA-256 键、旧文件一次性迁移）+ 文件 provider 加 bonus、打开时记录。
 
 **现状**
 
@@ -118,7 +120,9 @@ Lumen 的性能来自机制组合，不是单点优化：**名称 SoA 热索引 
 
 **风险**：`item.id` 的稳定性。只对 `source` 属于内置 provider 的项启用，插件不参与，避免排序随插件升级漂移。
 
-### P1-2 文件查询语法
+### P1-2 文件查询语法（部分完成）
+
+> 落地：`flint_core::query_syntax` + 文件 provider 过滤。`kind:` / `path:` / `ext:` / `.ext` / 引号短语可用；**`modified:` / `size:` 未做**——索引不存 mtime/size，需要格式升级 + 扫描加一次 stat，单独评估。
 
 **现状**：只有 `f ` 这类 keyword scope（`Engine::scope_for`），没有文件属性过滤。
 
@@ -133,7 +137,9 @@ Lumen 的性能来自机制组合，不是单点优化：**名称 SoA 热索引 
 
 **风险**：与 keyword scope 叠加顺序要固定为「先 scope，再过滤」；行为写进 `docs/插件开发.md`，避免插件各自解释。
 
-### P1-3 按屏幕记忆窗口几何
+### P1-3 按屏幕记忆窗口几何（已完成）
+
+> 落地：`flint_ui::panel_store`（`launcher.json`，按 display id 记左上角 + clamp）。没有做「跟随鼠标所在屏幕」：GPUI 0.3 没有全局鼠标位置 API。
 
 **现状**：启动器 `Bounds::centered(None, ...)`，固定主屏居中；工作台只有一份 `workspace.json` bounds。
 
@@ -148,7 +154,9 @@ Lumen 的性能来自机制组合，不是单点优化：**名称 SoA 热索引 
 
 **风险**：GPUI 0.3 的 display 标识稳定性；拿不到 display 时退回主屏，不能写坏旧 bounds。
 
-### P1-4 监听游标身份绑定
+### P1-4 监听游标身份绑定（已完成）
+
+> 落地：fsevents 的 `boot_id` + roots 指纹（dev/ino），不匹配按无游标处理并全盘重扫；usn 增加 `volume_serial`。
 
 **现状**
 

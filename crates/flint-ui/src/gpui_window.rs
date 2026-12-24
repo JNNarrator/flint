@@ -4,7 +4,7 @@
 //! live in `state`, the palette lives in `theme`. This file only turns those
 //! into elements and forwards keystrokes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use flint_config::{Action, Keymap};
 use flint_core::SlabIndex;
@@ -47,6 +47,8 @@ enum RowIcon {
 }
 
 const PANEL_WIDTH: f32 = 720.0;
+/// The panel's resting height, before the result list settles it.
+const PANEL_HEIGHT: f32 = 227.0;
 const ROW_HEIGHT: f32 = 48.0;
 /// One action row in the panel opened with ⌘K.
 const ACTION_PANEL_ROW_HEIGHT: f32 = 30.0;
@@ -153,6 +155,23 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The screens' usable areas, in the coordinate space windows use.
+fn display_frames(cx: &App) -> Vec<crate::panel_store::DisplayFrame> {
+    cx.displays()
+        .iter()
+        .map(|display| {
+            let bounds = display.visible_bounds();
+            crate::panel_store::DisplayFrame {
+                id: u64::from(display.id()),
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            }
+        })
+        .collect()
+}
+
 /// The font sizes the settings page steps through: the common readable sizes.
 /// Left/Right (or `-`/`=`) walk them one step at a time; a typed number lands
 /// anywhere in their range.
@@ -198,6 +217,17 @@ pub struct LauncherView {
     /// Queries run on their own thread. The frame thread only submits and
     /// drains; a slow plugin no longer freezes typing.
     query_worker: flint_host::QueryWorker,
+    /// What the user has opened, shared with the files provider: the ranking
+    /// table and the record of an open are the same table, so a row can be
+    /// nudged up the moment it is chosen.
+    frecency: Arc<Mutex<flint_host::FrecencyStore>>,
+    /// Where the panel sits on each screen. The panel is a floating bar; a
+    /// single position for the whole machine would forget the second monitor.
+    panel_positions: crate::panel_store::PanelPositions,
+    panel_positions_path: std::path::PathBuf,
+    /// The corner last written (or, before the first move, the one the panel
+    /// opened at). Only a change is worth a write.
+    last_panel_corner: Option<(f32, f32)>,
     /// Held only to keep the plugin watcher alive: the watcher keeps a weak
     /// reference and exits when the host is dropped, which would silently
     /// disable hot-plug. Never read directly, hence the allow.
@@ -594,7 +624,11 @@ impl LauncherView {
         host.set_pin_service(crate::plugin_windows::pin_service());
         host.set_hotkey_service(plugin_hotkeys.service());
 
-        host.registry().register(Arc::new(FilesPlugin::new(index)));
+        let frecency = Arc::new(Mutex::new(flint_host::FrecencyStore::load(
+            flint_platform::frecency_path(),
+        )));
+        host.registry()
+            .register(Arc::new(FilesPlugin::new(index, frecency.clone())));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()
@@ -617,9 +651,14 @@ impl LauncherView {
             ..LauncherState::default()
         };
 
+        let panel_positions_path = crate::panel_store::path_in(&flint_platform::data_dir());
         let mut view = Self {
             state,
             query_worker: flint_host::QueryWorker::spawn(engine.clone()),
+            frecency,
+            panel_positions: crate::panel_store::load(&panel_positions_path),
+            panel_positions_path,
+            last_panel_corner: None,
             engine,
             host,
             focus_handle: cx.focus_handle(),
@@ -4195,6 +4234,52 @@ impl LauncherView {
         self.activate_selected(action.kind, cx);
     }
 
+    /// Remember the panel's corner once the user has moved it.
+    ///
+    /// Called from the controller loop rather than from render: `bounds()` is
+    /// a native read, and a drag produces frames anyway.
+    fn observe_panel_corner(&mut self, window: &Window, cx: &App) {
+        let bounds = window.bounds();
+        let corner = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+        match self.last_panel_corner {
+            // The first frame is where the panel opened, not a move.
+            None => {
+                self.last_panel_corner = Some(corner);
+                return;
+            }
+            Some(known) if known == corner => return,
+            Some(_) => {}
+        }
+        // Written on every change rather than throttled: a drag ends with a
+        // mouse-up, which does not necessarily produce another frame, so a
+        // throttled write can miss the position the user actually stopped at.
+        // The file is a hundred bytes.
+        self.last_panel_corner = Some(corner);
+        self.panel_positions.remember(
+            &display_frames(cx),
+            crate::panel_store::Point {
+                x: corner.0,
+                y: corner.1,
+            },
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        );
+        if let Err(error) =
+            crate::panel_store::save(&self.panel_positions_path, &self.panel_positions)
+        {
+            tracing::warn!(target: "flint", %error, "could not remember the launcher position");
+        }
+    }
+
+    /// Record an open for ranking. The path is hashed before it is stored.
+    fn remember_open(&mut self, path: &std::path::Path) {
+        let now = now_ms() / 1000;
+        self.frecency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(path, now);
+    }
+
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
         // The visible row may belong to the previous keystroke. Opening it
         // would open something the user is no longer looking at, so Enter
@@ -4270,6 +4355,9 @@ impl LauncherView {
         };
         match kind {
             ActionKind::Open => {
+                // Remember the choice before the open can fail: the user did
+                // intend this file, and the next query should show it higher.
+                self.remember_open(&path);
                 off_ui_thread("open", move || {
                     if let Err(error) = flint_platform::open_path(&path) {
                         tracing::error!(target: "flint", %error, "open failed");
@@ -5584,7 +5672,23 @@ pub fn run(
             ),
             KeyBinding::new("tab", ToggleLauncherTheme, Some("Launcher")),
         ]);
-        let bounds = Bounds::centered(None, size(px(PANEL_WIDTH), px(227.0)), cx);
+        // The panel remembers a corner per screen; with no history it opens
+        // centred on the screen it was last used on, or the first one.
+        let panel_positions = crate::panel_store::load(&crate::panel_store::path_in(
+            &flint_platform::data_dir(),
+        ));
+        let displays = display_frames(cx);
+        let panel_size = size(px(PANEL_WIDTH), px(PANEL_HEIGHT));
+        let bounds = match panel_positions.corner(&displays, PANEL_WIDTH, PANEL_HEIGHT) {
+            Some(corner) => Bounds::new(point(px(corner.x), px(corner.y)), panel_size),
+            None => Bounds::centered(
+                panel_positions
+                    .preferred_display(&displays)
+                    .map(gpui::DisplayId::from),
+                panel_size,
+                cx,
+            ),
+        };
 
         // The menu bar icon. Created on the main thread, before the window, so a
         // failure is reported at startup rather than appearing as "no icon".
@@ -6218,6 +6322,12 @@ fn controller_tick(
         }
     });
 
+    // A moved panel remembers where it is, per screen.
+    let panel_window: &gpui::Window = window;
+    state
+        .view
+        .update(cx, |view, cx| view.observe_panel_corner(panel_window, cx));
+
     // Forget plugin tabs that closed themselves; the strip would keep
     // offering dead tabs forever otherwise.
     if state.view.update(cx, |view, _cx| view.prune_detached()) {
@@ -6437,6 +6547,9 @@ fn controller_tick(
             // comes back on the next summon. Commit the typed text and drop
             // the preedit before the window is ordered out.
             view.settle_ime(window, cx);
+            // The window is still where the user left it. Dismissal is the
+            // last guaranteed moment to remember that.
+            view.observe_panel_corner(window, cx);
         });
         crate::mac_window::discard_marked_text(state.native_slot.get());
         native_hide(state.native_slot.get(), cx);

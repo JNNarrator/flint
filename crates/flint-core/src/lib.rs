@@ -6,10 +6,12 @@
 
 pub mod editor;
 pub mod frecency;
+pub mod query_syntax;
 pub mod ranking;
 pub mod slab;
 
 pub use editor::EditorModel;
 pub use frecency::Frecency;
+pub use query_syntax::Filters;
 pub use ranking::{RankInput, fuzzy_score, fuzzy_score_ci};
 pub use slab::{Hit, Kind, SlabIndex, SlabStats};

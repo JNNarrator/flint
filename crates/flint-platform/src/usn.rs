@@ -26,12 +26,68 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Where a volume's replay stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The journal id already changes when a journal is recreated, but a reformat
+/// can produce a journal with the same id; the volume serial closes that hole.
+/// It is optional so an older state file still loads, and `None` means
+/// "unknown" rather than "different".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalState {
     /// Identifies the journal. A different id means the journal was recreated.
     pub journal_id: u64,
     /// The next USN to read. Everything below this has been applied.
     pub next_usn: i64,
+    /// Serial number of the volume, when the platform can report one.
+    #[serde(default)]
+    pub volume_serial: Option<u32>,
+}
+
+impl JournalState {
+    pub fn fresh(journal_id: u64, next_usn: i64, volume_root: &Path) -> Self {
+        Self {
+            journal_id,
+            next_usn,
+            volume_serial: volume_serial(volume_root),
+        }
+    }
+
+    /// Whether this cursor still describes the same volume.
+    pub fn is_current(&self, volume_root: &Path) -> bool {
+        match (self.volume_serial, volume_serial(volume_root)) {
+            (Some(recorded), Some(current)) => recorded == current,
+            _ => true,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn volume_serial(volume_root: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(volume_root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut serial = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok != 0).then_some(serial)
+}
+
+#[cfg(not(windows))]
+fn volume_serial(_volume_root: &Path) -> Option<u32> {
+    None
 }
 
 /// Size of one `USN_RECORD_V2` header before the file name.
@@ -182,7 +238,11 @@ pub fn read_changes(
         // A different journal, or a USN older than the journal keeps, means the
         // gap cannot be replayed: start over from the current position.
         let start = match state {
-            Some(known) if known.journal_id == journal_id && known.next_usn >= first_usn => {
+            Some(known)
+                if known.journal_id == journal_id
+                    && known.next_usn >= first_usn
+                    && known.is_current(volume_root) =>
+            {
                 known.next_usn
             }
             _ => next_usn,
@@ -190,10 +250,7 @@ pub fn read_changes(
         if start >= next_usn {
             return Ok((
                 Vec::new(),
-                JournalState {
-                    journal_id,
-                    next_usn,
-                },
+                JournalState::fresh(journal_id, next_usn, volume_root),
             ));
         }
 
@@ -225,10 +282,7 @@ pub fn read_changes(
         if used < 8 {
             return Ok((
                 Vec::new(),
-                JournalState {
-                    journal_id,
-                    next_usn,
-                },
+                JournalState::fresh(journal_id, next_usn, volume_root),
             ));
         }
 
@@ -238,11 +292,12 @@ pub fn read_changes(
 
         Ok((
             paths,
-            JournalState {
+            JournalState::fresh(
                 journal_id,
                 // Never move backwards: a short read must not rewind the state.
-                next_usn: advanced.max(start),
-            },
+                advanced.max(start),
+                volume_root,
+            ),
         ))
     })();
 
@@ -307,15 +362,22 @@ mod tests {
     }
 
     #[test]
+    fn a_state_without_a_serial_is_not_invalidated() {
+        let state = JournalState {
+            journal_id: 7,
+            next_usn: 100,
+            volume_serial: None,
+        };
+        assert!(state.is_current(Path::new("C:\\")));
+    }
+
+    #[test]
     fn state_round_trips() {
         let dir = std::env::temp_dir().join(format!("flint-usn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = state_path(&dir, "C:");
 
-        let state = JournalState {
-            journal_id: 42,
-            next_usn: 9_000,
-        };
+        let state = JournalState::fresh(42, 9_000, Path::new("C:\\"));
         save_state(&path, &state).unwrap();
         assert_eq!(load_state(&path), Some(state));
 

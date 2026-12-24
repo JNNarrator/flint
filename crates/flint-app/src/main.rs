@@ -327,7 +327,12 @@ fn load_index_for_gui() -> (Arc<std::sync::RwLock<SlabIndex>>, bool) {
 /// one lookup path and no second-class plugin concept.
 fn host_for(index: Arc<std::sync::RwLock<SlabIndex>>) -> Arc<Host> {
     let host = Host::new(Some(platform::plugins_dir()), Some(platform::data_dir()));
-    host.registry().register(Arc::new(FilesPlugin::new(index)));
+    // Search reads the same history the GUI writes; it never records an open.
+    let frecency = Arc::new(std::sync::Mutex::new(flint_host::FrecencyStore::load(
+        platform::frecency_path(),
+    )));
+    host.registry()
+        .register(Arc::new(FilesPlugin::new(index, frecency)));
     host.discover();
     host
 }

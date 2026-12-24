@@ -19,10 +19,122 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Where the replay stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The event id alone is not enough. It belongs to a boot session, a set of
+/// volumes and a set of watched roots; replaying it after any of those changed
+/// would silently apply a position that means something else. The identity
+/// fields are optional so a file written by an older Flint still loads, and
+/// `None` means "unknown" rather than "different".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalState {
     /// The last FSEvents id that has been applied.
     pub event_id: u64,
+    /// `kern.bootsessionuuid`: FSEvents ids are not meaningful across a reboot
+    /// of a restored snapshot.
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// Fingerprint of the watched roots: path, device and inode.
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+impl JournalState {
+    /// A position with no history behind it.
+    pub fn fresh(event_id: u64, roots: &[PathBuf]) -> Self {
+        Self {
+            event_id,
+            boot_id: boot_id(),
+            roots: root_fingerprint(roots),
+        }
+    }
+
+    /// Whether this cursor still describes the current machine and roots.
+    pub fn is_current(&self, roots: &[PathBuf]) -> bool {
+        if self.roots != root_fingerprint(roots) {
+            return false;
+        }
+        match (self.boot_id.as_deref(), boot_id()) {
+            (Some(recorded), Some(current)) => recorded == current,
+            // Either side unknown: do not invalidate on a missing sysctl.
+            _ => true,
+        }
+    }
+}
+
+/// Fingerprint the watched roots, so a cursor is not replayed after a volume
+/// is remounted somewhere else.
+fn root_fingerprint(roots: &[PathBuf]) -> Vec<String> {
+    let mut fingerprints: Vec<String> = roots
+        .iter()
+        .map(|root| {
+            let path = root.canonicalize().unwrap_or_else(|_| root.clone());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(metadata) = std::fs::metadata(&path) {
+                    return format!("{}:{}:{}", path.display(), metadata.dev(), metadata.ino());
+                }
+            }
+            path.display().to_string()
+        })
+        .collect();
+    fingerprints.sort();
+    fingerprints
+}
+
+/// The current boot session, when the platform can name one.
+#[cfg(target_os = "macos")]
+pub fn boot_id() -> Option<String> {
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let name = c"kern.bootsessionuuid";
+    let mut size = 0usize;
+    unsafe {
+        if sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || size == 0
+        {
+            return None;
+        }
+        let mut buffer = vec![0u8; size];
+        if sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        buffer.truncate(size);
+        // sysctl counts the terminating NUL in `size`.
+        let value = String::from_utf8_lossy(&buffer)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn boot_id() -> Option<String> {
+    None
 }
 
 pub fn state_path(data_dir: &Path) -> PathBuf {
@@ -188,9 +300,14 @@ mod platform {
 
         let current = unsafe { FSEventsGetCurrentEventId() };
         let start = match since {
-            Some(state) if state.event_id > 0 && state.event_id <= current => state.event_id,
-            // No position, or one from the future: there is no gap to replay.
-            _ => return Ok((Vec::new(), JournalState { event_id: current })),
+            Some(state)
+                if state.event_id > 0 && state.event_id <= current && state.is_current(roots) =>
+            {
+                state.event_id
+            }
+            // No position, one from another boot/volume, or one from the
+            // future: there is no gap that can be replayed safely.
+            _ => return Ok((Vec::new(), JournalState::fresh(current, roots))),
         };
 
         let mut sink = Sink {
@@ -239,7 +356,7 @@ mod platform {
                 CFRelease(string);
             }
             if stream.is_null() {
-                return Ok((Vec::new(), JournalState { event_id: current }));
+                return Ok((Vec::new(), JournalState::fresh(current, roots)));
             }
 
             let run_loop = CFRunLoopGetCurrent();
@@ -267,12 +384,7 @@ mod platform {
         }
 
         let paths = std::mem::take(&mut sink.paths);
-        Ok((
-            paths,
-            JournalState {
-                event_id: sink.latest.max(start),
-            },
-        ))
+        Ok((paths, JournalState::fresh(sink.latest.max(start), roots)))
     }
 }
 
@@ -289,7 +401,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = state_path(&dir);
 
-        let state = JournalState { event_id: 12345 };
+        let state = JournalState::fresh(12345, &[]);
         save_state(&path, &state).unwrap();
         assert_eq!(load_state(&path), Some(state));
 

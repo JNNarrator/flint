@@ -5,11 +5,11 @@
 //! data. Everything it touches is `fs.read`-risk - it cannot delete, move or
 //! execute anything.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flint_core::{Kind, SlabIndex};
-use flint_host::Provider;
+use flint_host::{FrecencyStore, Provider};
 use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
 pub const PLUGIN_ID: &str = "dev.flint.files";
@@ -19,11 +19,14 @@ pub struct FilesPlugin {
     /// place. A read lock is held for the duration of one query (~0.3 ms), so a
     /// background write cannot stall typing.
     index: Arc<RwLock<SlabIndex>>,
+    /// What the user has opened before. Shared with the launcher window, which
+    /// records an open at the moment it happens.
+    frecency: Arc<Mutex<FrecencyStore>>,
 }
 
 impl FilesPlugin {
-    pub fn new(index: Arc<RwLock<SlabIndex>>) -> Self {
-        Self { index }
+    pub fn new(index: Arc<RwLock<SlabIndex>>, frecency: Arc<Mutex<FrecencyStore>>) -> Self {
+        Self { index, frecency }
     }
 
     pub fn index(&self) -> &Arc<RwLock<SlabIndex>> {
@@ -100,19 +103,52 @@ impl Provider for FilesPlugin {
     }
 
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem> {
-        let needle = query.normalized();
-        if needle.is_empty() {
+        let raw = query.normalized();
+        if raw.is_empty() {
             return Vec::new();
         }
-        let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+        let mut filters = flint_core::query_syntax::parse(&raw);
+        // A filter on its own ("kind:app") would mean walking the whole index,
+        // since there is no term to search for. The list is name-driven, so a
+        // term is required; the syntax narrows, it does not enumerate.
+        if filters.text.is_empty() {
+            return Vec::new();
+        }
+        if !filters.path_prefixes.is_empty()
+            && let Some(home) = home_dir()
+        {
+            filters.expand_home(&home);
+        }
 
-        index
-            .search(&needle, limit)
+        let index = self.index.read().unwrap_or_else(|e| e.into_inner());
+        // One clock read per query, and one lock: the table is tiny and only
+        // read, so a poisoned lock just means "no history".
+        let now = unix_now();
+        let frecency = self.frecency.lock().unwrap_or_else(|e| e.into_inner());
+        // Filters are applied after ranking, so ask for extra rows when one
+        // may discard some. Bounded: a query is still a keystroke.
+        let wanted = if filters.is_filtered() {
+            (limit * 8).min(512)
+        } else {
+            limit
+        };
+
+        let mut items: Vec<LauncherItem> = index
+            .search(&filters.text, wanted)
             .into_iter()
-            .map(|hit| {
+            .filter_map(|hit| {
                 let path = index.path(hit.node);
                 let name = index.name(hit.node);
                 let kind = index.kind(hit.node);
+                if filters.is_filtered() {
+                    let dir = path
+                        .parent()
+                        .map(|dir| dir.display().to_string())
+                        .unwrap_or_default();
+                    if !filters.matches(kind, name, &dir) {
+                        return None;
+                    }
+                }
                 let path_text = path.display().to_string();
 
                 let subtitle = match kind {
@@ -134,7 +170,8 @@ impl Provider for FilesPlugin {
                     .icon(icon)
                     .path(path_text)
                     .source(PLUGIN_ID);
-                item.score = hit.score;
+                // A small nudge, never enough to outrank a better name match.
+                item.score = hit.score + frecency.bonus(&path, now);
                 item.actions
                     .push(Action::primary("open", "打开", ActionKind::Open));
                 item.actions.push(Action::secondary(
@@ -147,9 +184,14 @@ impl Provider for FilesPlugin {
                     "复制路径",
                     ActionKind::CopyPath,
                 ));
-                item
+                Some(item)
             })
-            .collect()
+            .collect();
+        // The history bonus is added after the index ranked, so re-sort: a
+        // provider's own answer should already be in the order it wants shown.
+        items.sort_by(|a, b| b.score.total_cmp(&a.score));
+        items.truncate(limit);
+        items
     }
 
     fn detail(&self, item: &LauncherItem) -> Option<Detail> {
@@ -189,6 +231,14 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// The home directory, for expanding `path:~/...` in a query.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|home| !home.is_empty())
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -210,7 +260,79 @@ mod tests {
     use super::*;
 
     fn plugin() -> FilesPlugin {
-        FilesPlugin::new(Arc::new(RwLock::new(SlabIndex::new())))
+        plugin_with(Arc::new(RwLock::new(SlabIndex::new())))
+    }
+
+    fn plugin_with(index: Arc<RwLock<SlabIndex>>) -> FilesPlugin {
+        let store = FrecencyStore::load(
+            std::env::temp_dir().join(format!("flint-files-plugin-{}.json", std::process::id())),
+        );
+        FilesPlugin::new(index, Arc::new(Mutex::new(store)))
+    }
+
+    fn small_index() -> Arc<RwLock<SlabIndex>> {
+        let index = Arc::new(RwLock::new(SlabIndex::new()));
+        {
+            let mut index = index.write().unwrap();
+            let docs = index.intern_dir(std::path::Path::new("/Users/me/docs"));
+            let apps = index.intern_dir(std::path::Path::new("/Applications"));
+            index.push(docs, Kind::File, "notes.txt");
+            index.push(docs, Kind::File, "report.pdf");
+            index.push(docs, Kind::Dir, "notes-archive");
+            index.push(apps, Kind::App, "Notes.app");
+            index.finalize();
+        }
+        index
+    }
+
+    #[test]
+    fn kind_narrows_a_query_to_applications() {
+        let plugin = plugin_with(small_index());
+        let items = plugin.query(&Query::new("notes kind:app"), 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Notes.app");
+    }
+
+    #[test]
+    fn extension_and_path_narrow_together() {
+        let plugin = plugin_with(small_index());
+        let items = plugin.query(&Query::new("report .pdf path:/users/me/docs"), 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "report.pdf");
+
+        let elsewhere = plugin.query(&Query::new("report .pdf path:/users/other"), 10);
+        assert!(elsewhere.is_empty());
+    }
+
+    #[test]
+    fn a_filter_without_a_term_lists_nothing() {
+        // Enumerating "all apps" would need a full index walk; the syntax
+        // narrows a search, it does not replace one.
+        let plugin = plugin_with(small_index());
+        assert!(plugin.query(&Query::new("kind:app"), 10).is_empty());
+    }
+
+    #[test]
+    fn a_file_opened_before_wins_a_tie() {
+        let index = Arc::new(RwLock::new(SlabIndex::new()));
+        {
+            let mut index = index.write().unwrap();
+            let dir = index.intern_dir(std::path::Path::new("/Users/me/docs"));
+            index.push(dir, Kind::File, "alpha-1.txt");
+            index.push(dir, Kind::File, "alpha-2.txt");
+            index.finalize();
+        }
+        let plugin = plugin_with(index);
+        let target = std::path::Path::new("/Users/me/docs/alpha-2.txt");
+        plugin.frecency.lock().unwrap().touch(target, unix_now());
+
+        let items = plugin.query(&Query::new("alpha"), 10);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].path.as_deref(),
+            Some("/Users/me/docs/alpha-2.txt"),
+            "the opened file breaks the tie"
+        );
     }
 
     #[test]

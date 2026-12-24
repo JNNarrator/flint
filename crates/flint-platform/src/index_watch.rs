@@ -68,7 +68,10 @@ impl IndexWatcher {
         // changed instead of walking the disk again.
         #[cfg(target_os = "macos")]
         if let Some(data_dir) = save_path.parent() {
-            let known = crate::fsevents::load_state(&crate::fsevents::state_path(data_dir));
+            // A cursor from another boot session or a different set of roots
+            // means the gap is unknown, exactly like a missing one.
+            let known = crate::fsevents::load_state(&crate::fsevents::state_path(data_dir))
+                .filter(|state| state.is_current(&self.roots));
             replay_events(&self.index, &self.roots, data_dir);
 
             // No position before this start means the gap between building the

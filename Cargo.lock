@@ -1535,6 +1535,7 @@ version = "1.3.18"
 dependencies = [
  "base64 0.23.1",
  "dirs",
+ "flint-core",
  "flint-platform",
  "flint-protocol",
  "serde",
