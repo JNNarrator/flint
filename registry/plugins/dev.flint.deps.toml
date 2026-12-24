@@ -1,11 +1,11 @@
 schema = "flint-plugin/1"
 id = "dev.flint.deps"
 name = "依赖体检"
-summary = "检查 brew / npm -g / pip 的可升级包，显示当前 → 最新版本，复制升级命令；二次确认后卸载单个包。"
+summary = "检查 brew / npm -g / pip 的可升级包与缓存占用，显示当前 → 最新版本，复制命令；二次确认后卸载单个包或清理缓存。"
 repo = "https://github.com/JNNarrator/flint-plugin-deps"
-version = "0.2.0"
-release = "v0.2.0"
-commit = "c34f279"
+version = "0.3.0"
+release = "v0.3.0"
+commit = "a4f30e5"
 protocol = 1
 license = "MIT"
 maintainer = "JNNarrator"
@@ -14,15 +14,15 @@ capabilities = ["ui.window", "shell.exec", "clipboard.write", "storage.kv"]
 # 一个 universal 二进制同时服务两种 Mac，所以两条 asset 指向同一个文件。
 [[assets]]
 platform = "macos-aarch64"
-file = "dev.flint.deps-0.2.0-macos-universal.flintplugin"
-sha256 = "6589f4f31308980712d059551533d03a72e2d332a8b9bcf3f66bb1b6222a687f"
+file = "dev.flint.deps-0.3.0-macos-universal.flintplugin"
+sha256 = "f62dba77083c10adb7fee741d02a133b5139be89c7ac5fdfb0285442280bca60"
 
 [[assets]]
 platform = "macos-x86_64"
-file = "dev.flint.deps-0.2.0-macos-universal.flintplugin"
-sha256 = "6589f4f31308980712d059551533d03a72e2d332a8b9bcf3f66bb1b6222a687f"
+file = "dev.flint.deps-0.3.0-macos-universal.flintplugin"
+sha256 = "f62dba77083c10adb7fee741d02a133b5139be89c7ac5fdfb0285442280bca60"
 
 [[assets]]
 platform = "windows-x86_64"
-file = "dev.flint.deps-0.2.0-windows-x86_64.flintplugin"
-sha256 = "edd187519994a9287f182a6e4396bb104497d35b348e422d79ebe48b9b0e1d65"
+file = "dev.flint.deps-0.3.0-windows-x86_64.flintplugin"
+sha256 = "a8b4d6eb43e803c8e6cef5be6e5e82dcf01d17b724ce7f303efbacd480b7f905"
