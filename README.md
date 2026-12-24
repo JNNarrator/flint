@@ -68,7 +68,7 @@
 | **剪贴板** `dev.flint.clipboard` | 0.3.2 | 文字 / 图片历史，按来源筛选，可置顶窗口与独立全局快捷键 |
 | **JSON 格式化器** `dev.flint.jsonfmt` | 0.3.0 | 输入或打开 JSON，实时格式化成可折叠的树 |
 | **端口与进程** `dev.flint.ports` | 0.2.2 | 谁占用了端口；按 CPU 看进程；停止 / 重启 launchd 与 `brew services` 服务 |
-| **依赖体检** `dev.flint.deps` | 0.3.1 | 检查可升级包与缓存占用，复制命令；二次确认后卸载单个包或清理缓存 |
+| **依赖体检** `dev.flint.deps` | 0.3.2 | 检查可升级包与缓存占用，复制命令；二次确认后卸载单个包或清理缓存 |
 
 ```bash
 flint plugin install dev.flint.ports
