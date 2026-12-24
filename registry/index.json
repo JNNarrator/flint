@@ -79,7 +79,7 @@
       "schema": "flint-plugin/1",
       "id": "dev.flint.jsonfmt",
       "name": "JSON 格式化器",
-      "summary": "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。独立窗口运行，左右分栏编辑 + 树。",
+      "summary": "输入 JSON 实时格式化成树视图；可 open 文件路径 从磁盘载入文档。在共享工作台标签页里左右分栏编辑 + 树。",
       "repo": "https://github.com/JNNarrator/flint-plugin-jsonfmt",
       "version": "0.3.0",
       "release": "v0.3.0",
@@ -91,7 +91,6 @@
         "ui.window",
         "fs.read"
       ],
-      "standalone": true,
       "assets": [
         {
           "platform": "macos-aarch64",
