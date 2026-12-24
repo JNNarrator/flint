@@ -1,8 +1,8 @@
 # gpui-kit 迁移进度
 
-> 最后更新：2026-12-21（波次 7 已落地；UI 优先使用 gpui-kit 已记为持续约定；macOS 27 毛玻璃确认由 GPUI 0.3.0 修复）
+> 最后更新：2026-12-24（跟到 gpui-kit / gpui-component 1.1.0，GPUI 仍为 0.3.0；上游 main 的未发布 0.4 改动见文末「上游版本跟踪」）
 >
-> 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.0.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
+> 动机：自绘 UI 的平台交互细节（全局热键管理器冲突、TouchBar churn 崩溃、页签对齐）bug 多且难排查；以后要写的界面多，全面引入 gpui-kit（longbridge/gpui-component 1.1.0，Apache-2.0，GPUI 钉死 `=0.3.0` 与 Flint 对齐）替换自绘层。
 
 ## 架构决策（已拍板）
 
@@ -31,6 +31,7 @@
   3. `TreeState::set_items` 会 `notify`，只能在 render 之外调用；`ListState::scroll_to_item` 也放进 `window.defer`。
   4. `InputState::set_value` 不发 `Change`，且绝不在 `is_composing()` 时写值。
   5. 不主动升级 gpui / gpui-component；升级跟随 gpui-kit，GPUI 固定 `=0.3.0`。构建/测试用 `RUSTUP_TOOLCHAIN=1.100.0`。
+  6. **不要重复造轮子**：新增组件或通用能力前，先查 [docs/gpui生态库选型.md](gpui生态库选型.md)（awesome-gpui Libraries 全量评估）和 awesome-gpui；有兼容实现就优先引入，或按许可移植单个组件源码并接 Flint 主题。不引入第二套完整组件库，也不引入 `gpui-pre` / 自建 gpui fork / 旧 gpui 0.2.x 依赖。
 - **2026-12-19 现状盘点**：启动器首页 / 设置 / 插件管理 / 附着插件页 / 页签条 / footer，插件管理里的插件快捷键子页与窗口切换器，以及插件窗口的工具栏、chip、徽章、列表、编辑器、JSON 树、通知、对话框和图标都已使用 gpui-kit。仍保留自绘的是有意为之的宿主 / 定制层：透明窗口 chrome 与玻璃遮罩、系统图标与托盘；插件窗自绘标题栏与双栏分隔条（窗口级拖动 + 双栏滚动联动）；详情面板与通用文本 / 提示内容是布局而非控件（详情字段现已用 `DescriptionList`；附着页列表/树预览已用 kit `List`/`Tree`）。新功能按上面的默认规则走；这些例外在改动时按需补迁，不为了“清零自绘”而强行替换。
 
 ### P1 补迁：快捷键子页 + 窗口切换器（2026-12-19）
@@ -151,7 +152,21 @@ spike 代码收进 `spikes/editor-kit/`（workspace 排除，独立依赖图；�
 - kit 测试 harness：`add_window_view` 返回 `(Entity, &mut VisualTestContext)`；`VisualTestContext::update(&self, |app|)` 是 App 级（2 参数闭包），`update(&mut self, |window, app|)` 是 Window 级（3 参数闭包）。
 - 排查崩溃时临时把 `Cargo.toml` `strip = false` 重建（`strip = "symbols"` 丢崩溃栈符号），查完恢复。
 
+## 上游版本跟踪（2026-12-24）
+
+- **当前版本**：crates.io 上 GPUI 最新已发布仍是 **0.3.0**（2026-12-09），Flint 已在用；`gpui` / `gpui_platform` 依赖显式钉死 `=0.3.0`，与 gpui-kit 精确依赖保持一致。构建/测试统一 `RUSTUP_TOOLCHAIN=1.100.0`。
+- **gpui-kit 1.1.0**（2026-12-21 发布）：`gpui-component` / `gpui-base` / `gpui-kit-assets` 从 1.0.0 升到 1.1.0，对 1.0 代码无破坏性变更；仍钉 `gpui = =0.3.0`。与 Flint 相关的修复：Input 失焦时提交 IME 组合（见 `docs/进度与问题.md` 已登记问题 #5 的候选改善）、Dialog 回车先给焦点控件、Input 换行/缩进/光标弹层修复、List/Tree/Table 多选、`EditorState::begin_undo_group`。
+- **GPUI 下一版（main，尚未发布）**：`main` 的版本号仍写 0.3.0，但 2026-12-14 之后积累了下一版的 breaking changes（迁移目录按 0.4 准备）。**现在不切 main**：gpui-kit 1.1.0 精确依赖 `gpui = =0.3.0`，且上游新增 `links = "gpui"`，Cargo 会拒绝两份 gpui 共存。继续按「升级节奏听 gpui-kit」执行，等 kit 发布支持新版的版本后一起升。
+- **升级到 GPUI 下一版时必须处理的 Flint 落点**（先记下，届时一次迁完）：
+  1. `ImageFormat` 不再是 `Copy` 枚举，`ImageFormat::Png` → `ImageFormat::PNG`（`crates/flint-ui/src/icons.rs` 两处 `Image::from_bytes`）。
+  2. `gpui` 默认 feature 新增 `image`；`flint-ui` 用 `default-features = false`，届时必须补 `features = ["font-kit", "image"]`（否则内置栅格解码器被裁掉，普通图片不显示）。
+  3. Windows 上 `Window::bounds` / `window_bounds` 改为可见外框（含标题栏与 1px 边框）；`plugin_window.rs` 用 `win.bounds().size.width` 算行宽，升级后在 Windows 复核列表布局。
+  4. 剪贴板 API 改 `ClipboardKind`（Flint 宿主自己读写剪贴板，不直接调 `App` 剪贴板；kit 内部由 kit 升级吸收）。
+  5. `Platform`/`PlatformWindow` 方法按 target gate、菜单移入 `App`、测试上下文重构等：Flint 没有自定义 `Platform` impl，也没有 gpui 测试 harness 依赖，主要随 gpui-kit 适配即可。
+- 可留意的上游新能力（等可用后再评估）：`Window::set_bounds`（记忆窗口位置）、`BackgroundExecutor::spawn_blocking`、Windows 自定义标题栏 `start_window_resize`、文本缩放回调、文件拖出等。
+
 ## 相关文档
 
 - 构建/实测/发版流程：见 `AGENTS.md` 记忆与 `docs/进度与问题.md`
 - 剪贴板插件与通用能力设计：`docs/剪贴板插件与通用能力设计.md`
+- GPUI 生态库选型（awesome-gpui 评估、复用优先/不造轮子规则）：`docs/gpui生态库选型.md`

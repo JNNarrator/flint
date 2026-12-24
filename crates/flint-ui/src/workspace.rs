@@ -6,8 +6,10 @@
 //! tab bar owns pinning (`ui.pin`), which applies to the shared window.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use flint_host::Engine;
 use gpui::{
@@ -23,6 +25,9 @@ use crate::theme::Theme;
 
 const DEFAULT_WIDTH: f32 = 1040.0;
 const DEFAULT_HEIGHT: f32 = 680.0;
+/// Height of the workspace tab bar. A tab dragged below it is being torn out
+/// of the window rather than reordered or dropped on another window.
+const TAB_BAR_HEIGHT: f32 = 38.0;
 
 struct WorkspaceTab {
     /// The plugin window id this tab was handed by the launcher.
@@ -30,6 +35,39 @@ struct WorkspaceTab {
     title: String,
     icon: Option<ImageSource>,
     view: Entity<PluginWindowView>,
+}
+
+/// What a dragged tab carries between windows. The window id is enough to find
+/// the tab in the source workspace; the title is for the drag ghost.
+#[derive(Clone)]
+struct DraggedTab {
+    workspace: u64,
+    window: u64,
+    title: String,
+}
+
+/// The small floating label GPUI draws under the pointer while a tab is being
+/// dragged. Deliberately plain: the tab bar itself is still visible.
+struct TabGhost {
+    title: String,
+    theme: Theme,
+}
+
+impl Render for TabGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .bg(color(self.theme.panel))
+            .border_1()
+            .border_color(color(self.theme.panel_border))
+            .text_size(px(12.0))
+            .text_color(color(self.theme.item_text))
+            .child(self.title.clone())
+    }
 }
 
 pub struct WorkspaceView {
@@ -48,6 +86,13 @@ pub struct WorkspaceView {
     /// The last tab is gone; close the OS window on the next frame, where a
     /// `&mut Window` is available without borrowing the App from a timer.
     close_window: bool,
+    /// Where the last frame is remembered.
+    bounds_path: PathBuf,
+    /// The frame observed on the last render, to notice a move or resize.
+    last_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// When the frame was last written, so dragging the window does not write
+    /// the file on every frame.
+    bounds_saved_at: Option<Instant>,
 }
 
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -56,6 +101,8 @@ thread_local! {
     /// The live workspace view, if its window exists. Only touched on the UI
     /// thread: opening tabs and windows is a UI-thread operation.
     static ACTIVE: RefCell<Option<(u64, WeakEntity<WorkspaceView>)>> = const { RefCell::new(None) };
+    /// Every live workspace window, for dragging a tab from one to another.
+    static WORKSPACES: RefCell<Vec<(u64, WeakEntity<WorkspaceView>)>> = const { RefCell::new(Vec::new()) };
     /// Tabs queued before the workspace window finished opening.
     static PENDING_SPECS: RefCell<Vec<(Arc<Engine>, WindowSpec)>> = const { RefCell::new(Vec::new()) };
     /// True while an open-window task is in flight, so concurrent tab requests
@@ -81,6 +128,50 @@ pub(crate) fn queue_close(window: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(window);
+}
+
+/// Deliver a launcher result's custom action to the plugin tab that owns it.
+///
+/// The action id means nothing to the host; only the plugin's own window can
+/// interpret it. Returns false when the plugin has no open tab, so the caller
+/// can say so instead of pretending the action ran.
+pub(crate) fn send_action_to_plugin(plugin: &str, action: &str, item: u64, cx: &mut App) -> bool {
+    let workspaces: Vec<Entity<WorkspaceView>> = WORKSPACES.with(|list| {
+        list.borrow()
+            .iter()
+            .filter_map(|(_, workspace)| workspace.upgrade())
+            .collect()
+    });
+    for workspace in workspaces {
+        let sent = workspace.update(cx, |workspace, cx| {
+            let Some(index) = workspace
+                .tabs
+                .iter()
+                .position(|tab| tab.view.read(cx).plugin_id() == plugin)
+            else {
+                return false;
+            };
+            let view = workspace.tabs[index].view.clone();
+            view.update(cx, |view, cx| {
+                view.send_action_silent(Some(action.to_string()), Some(item));
+                cx.notify();
+            });
+            workspace.activate(index, cx);
+            workspace.focus_pending = true;
+            let native = workspace.native;
+            cx.foreground_executor()
+                .spawn(async move {
+                    crate::mac_window::move_to_active_space_raw(native);
+                    crate::mac_window::show_activated_raw(native);
+                })
+                .detach();
+            true
+        });
+        if sent {
+            return true;
+        }
+    }
+    false
 }
 
 fn take_pending_focus() -> Vec<u64> {
@@ -136,7 +227,29 @@ fn open_workspace_window(cx: &mut App) {
                 DEFAULT_HEIGHT,
             ))
     });
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(width), px(height)), cx);
+    let displays: Vec<crate::workspace_store::Bounds> = cx
+        .displays()
+        .iter()
+        .map(|display| {
+            let bounds = display.visible_bounds();
+            crate::workspace_store::Bounds {
+                x: f32::from(bounds.origin.x),
+                y: f32::from(bounds.origin.y),
+                width: f32::from(bounds.size.width),
+                height: f32::from(bounds.size.height),
+            }
+        })
+        .collect();
+    let bounds_path = crate::workspace_store::path_in(&flint_platform::data_dir());
+    let bounds = crate::workspace_store::load(&bounds_path)
+        .map(|saved| crate::workspace_store::clamp_to_displays(saved, &displays))
+        .map(|saved| {
+            gpui::Bounds::new(
+                gpui::point(px(saved.x), px(saved.y)),
+                gpui::size(px(saved.width), px(saved.height)),
+            )
+        })
+        .unwrap_or_else(|| gpui::Bounds::centered(None, gpui::size(px(width), px(height)), cx));
     let open_result = cx.open_window::<gpui_component::Root>(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
@@ -158,10 +271,11 @@ fn open_workspace_window(cx: &mut App) {
             crate::mac_window::disable_touch_bar_for_window(window);
             let native = crate::mac_window::native_handle(window);
             let id = NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed);
-            let view = cx.new(|cx| WorkspaceView::new(id, appearance, native, cx));
+            let view = cx.new(|cx| WorkspaceView::new(id, appearance, native, bounds_path, cx));
             ACTIVE.with(|slot| {
                 *slot.borrow_mut() = Some((id, view.downgrade()));
             });
+            WORKSPACES.with(|list| list.borrow_mut().push((id, view.downgrade())));
             let pending: Vec<(Arc<Engine>, WindowSpec)> =
                 PENDING_SPECS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
             OPENING.with(|opening| *opening.borrow_mut() = false);
@@ -198,11 +312,81 @@ fn open_workspace_window(cx: &mut App) {
     .detach();
 }
 
+/// Open a workspace window that already owns one tab, after the tab was
+/// dragged out of another workspace. The entity is moved in, not recreated, so
+/// the plugin's state and worker survive the drag.
+fn open_workspace_window_with_tab(
+    cx: &mut App,
+    tab: WorkspaceTab,
+    appearance: crate::theme::Appearance,
+) {
+    let bounds =
+        gpui::Bounds::centered(None, gpui::size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)), cx);
+    let bounds_path = crate::workspace_store::path_in(&flint_platform::data_dir());
+    let open_result = cx.open_window::<gpui_component::Root>(
+        gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: gpui::WindowKind::Normal,
+            focus: true,
+            show: true,
+            is_movable: true,
+            is_resizable: true,
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.activate_window();
+            crate::mac_window::move_to_active_space(window);
+            crate::mac_window::ensure_resizable(window);
+            crate::mac_window::hide_traffic_lights(window);
+            crate::mac_window::disable_touch_bar();
+            crate::mac_window::disable_touch_bar_for_window(window);
+            let native = crate::mac_window::native_handle(window);
+            let id = NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed);
+            let view = cx.new(|cx| WorkspaceView::new(id, appearance, native, bounds_path, cx));
+            ACTIVE.with(|slot| {
+                *slot.borrow_mut() = Some((id, view.downgrade()));
+            });
+            WORKSPACES.with(|list| list.borrow_mut().push((id, view.downgrade())));
+            view.update(cx, |workspace, cx| {
+                workspace.add_existing_tab(tab, None, cx);
+            });
+            let handle = view.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+            cx.new(|cx| gpui_component::Root::new(view, window, cx).bg(gpui::transparent_black()))
+        },
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = open_result.await {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                crate::mac_window::move_to_active_space(window);
+                crate::mac_window::disable_touch_bar();
+                crate::mac_window::disable_touch_bar_for_window(window);
+                cx.activate(true);
+            });
+        }
+    })
+    .detach();
+}
+
+/// Insertion index after removing `from` when a tab is dropped on `to`.
+/// `None` means the drop changes nothing.
+fn reorder_position(from: usize, to: usize, len: usize) -> Option<usize> {
+    if from == to || len == 0 {
+        return None;
+    }
+    let insert = if from < to { to - 1 } else { to };
+    Some(insert.min(len - 1))
+}
+
 impl WorkspaceView {
     fn new(
         id: u64,
         appearance: crate::theme::Appearance,
         native: crate::mac_window::NativeWindow,
+        bounds_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let view = Self {
@@ -215,9 +399,48 @@ impl WorkspaceView {
             focus_pending: true,
             pending_close: Vec::new(),
             close_window: false,
+            bounds_path,
+            last_bounds: None,
+            bounds_saved_at: None,
         };
         view.start_timers(cx);
         view
+    }
+
+    /// Remember the window's frame. Called at the top of every render: a move
+    /// or resize produces frames, and comparing two `Bounds` is cheap.
+    fn observe_bounds(&mut self, window: &gpui::Window) {
+        let bounds = window.bounds();
+        if self.last_bounds == Some(bounds) {
+            return;
+        }
+        let known = self.last_bounds.is_some();
+        self.last_bounds = Some(bounds);
+        // The first frame is the one we just opened at, not a change worth
+        // writing. After that, a drag writes at most twice a second.
+        let due = self
+            .bounds_saved_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(600));
+        if !known || !due {
+            return;
+        }
+        self.bounds_saved_at = Some(Instant::now());
+        self.write_bounds();
+    }
+
+    fn write_bounds(&self) {
+        let Some(bounds) = self.last_bounds else {
+            return;
+        };
+        let saved = crate::workspace_store::Bounds {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        if let Err(error) = crate::workspace_store::save(&self.bounds_path, saved) {
+            tracing::warn!(target: "flint", %error, "could not remember the workspace frame");
+        }
     }
 
     fn add_spec(&mut self, engine: Arc<Engine>, spec: WindowSpec, cx: &mut Context<Self>) {
@@ -249,6 +472,111 @@ impl WorkspaceView {
                 crate::mac_window::show_activated_raw(native);
             })
             .detach();
+        cx.notify();
+    }
+
+    /// Put an existing tab into this workspace, after a drag between windows.
+    /// The view entity is not recreated: the plugin keeps its state, input and
+    /// worker thread.
+    fn add_existing_tab(
+        &mut self,
+        tab: WorkspaceTab,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let plugin = tab.view.read(cx).plugin_id().to_string();
+        let alive = tab.view.read(cx).alive_flag();
+        let workspace = cx.weak_entity();
+        tab.view
+            .update(cx, |view, cx| view.set_embed(workspace, cx));
+        crate::plugin_windows::register(&plugin, tab.window, &tab.title, self.native, alive);
+        let at = index.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.focus_pending = true;
+        cx.notify();
+    }
+
+    /// Remove a tab without dropping its view, for a move to another workspace.
+    fn take_tab(&mut self, window_id: u64, cx: &mut Context<Self>) -> Option<WorkspaceTab> {
+        let index = self.tabs.iter().position(|tab| tab.window == window_id)?;
+        let tab = self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active = 0;
+            self.close_window = true;
+            ACTIVE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+                    *slot = None;
+                }
+            });
+        } else {
+            if index < self.active {
+                self.active -= 1;
+            } else if self.active >= self.tabs.len() {
+                self.active = self.tabs.len() - 1;
+            }
+            self.focus_pending = true;
+        }
+        cx.notify();
+        Some(tab)
+    }
+
+    /// A tab was dropped on this workspace's tab bar.
+    fn accept_drop(&mut self, dragged: &DraggedTab, index: usize, cx: &mut Context<Self>) {
+        if dragged.workspace == self.id {
+            let Some(from) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.window == dragged.window)
+            else {
+                return;
+            };
+            let Some(insert) = reorder_position(from, index, self.tabs.len()) else {
+                return;
+            };
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(insert, tab);
+            self.active = insert;
+            self.focus_pending = true;
+            cx.notify();
+            return;
+        }
+
+        let source = WORKSPACES.with(|list| {
+            list.borrow()
+                .iter()
+                .find(|(id, _)| *id == dragged.workspace)
+                .and_then(|(_, workspace)| workspace.upgrade())
+        });
+        let Some(source) = source else {
+            return;
+        };
+        let tab = source.update(cx, |source, cx| source.take_tab(dragged.window, cx));
+        if let Some(tab) = tab {
+            self.add_existing_tab(tab, Some(index), cx);
+        }
+    }
+
+    /// Drag a tab out of the window: move it into a workspace of its own.
+    fn detach_tab(&mut self, window_id: u64, cx: &mut Context<Self>) {
+        // A single tab is the window; tearing it out would just move the
+        // window and leave an empty shell behind.
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let Some(index) = self.tabs.iter().position(|tab| tab.window == window_id) else {
+            return;
+        };
+        let tab = self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        self.focus_pending = true;
+        let appearance = self.appearance;
+        open_workspace_window_with_tab(cx, tab, appearance);
         cx.notify();
     }
 
@@ -404,6 +732,14 @@ impl WorkspaceView {
             };
             let click_weak = weak.clone();
             let close_weak = weak.clone();
+            let drop_weak = weak.clone();
+            let drag_weak = weak.clone();
+            let dragged = DraggedTab {
+                workspace: self.id,
+                window: window_id,
+                title: title.clone(),
+            };
+            let dragged_for_ghost = dragged.clone();
             let tab_el = div()
                 .id(("workspace-tab", index))
                 .flex()
@@ -419,6 +755,40 @@ impl WorkspaceView {
                     cx.stop_propagation();
                     if let Some(workspace) = click_weak.upgrade() {
                         workspace.update(cx, |workspace, cx| workspace.activate(index, cx));
+                    }
+                })
+                .on_drag(dragged.clone(), move |_dragged, _offset, _window, cx| {
+                    let title = dragged_for_ghost.title.clone();
+                    cx.new(|_| TabGhost {
+                        title,
+                        theme: Theme::dark(),
+                    })
+                })
+                .on_drop::<DraggedTab>(move |dragged, _window, cx| {
+                    if let Some(workspace) = drop_weak.upgrade() {
+                        let dragged = dragged.clone();
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.accept_drop(&dragged, index, cx)
+                        });
+                    }
+                })
+                .on_drag_move::<DraggedTab>(move |event, window, cx| {
+                    // Below the tab bar but still inside the window: the user
+                    // is tearing the tab out, not dropping it on another
+                    // window (that gesture leaves this window entirely).
+                    let viewport = window.viewport_size();
+                    let position = event.event.position;
+                    let x = f32::from(position.x);
+                    let y = f32::from(position.y);
+                    let inside = x >= 0.0
+                        && y >= 0.0
+                        && x <= f32::from(viewport.width)
+                        && y <= f32::from(viewport.height);
+                    if inside
+                        && y > TAB_BAR_HEIGHT + 60.0
+                        && let Some(workspace) = drag_weak.upgrade()
+                    {
+                        workspace.update(cx, |workspace, cx| workspace.detach_tab(window_id, cx));
                     }
                 })
                 .when_some(icon, |el, icon| {
@@ -543,7 +913,7 @@ impl WorkspaceView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .h(px(38.0))
+            .h(px(TAB_BAR_HEIGHT))
             .px(px(8.0))
             .bg(color(theme.panel))
             .child(tabs_row)
@@ -559,14 +929,27 @@ impl Drop for WorkspaceView {
                 *slot = None;
             }
         });
+        WORKSPACES.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|(id, workspace)| *id != self.id && workspace.upgrade().is_some());
+            // Another workspace may still be alive; opening a tab should go
+            // there rather than create a third window.
+            if ACTIVE.with(|slot| slot.borrow().is_none())
+                && let Some((id, workspace)) = list.last()
+            {
+                ACTIVE.with(|slot| *slot.borrow_mut() = Some((*id, workspace.clone())));
+            }
+        });
         // The workspace window may close while tabs are still alive. The
         // tabs' own Drop unregisters them and tells their plugins.
+        self.write_bounds();
         let _ = &self.tabs;
     }
 }
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_bounds(window);
         let theme = Theme::build(self.appearance, crate::theme::GlassMode::Solid);
         crate::theme_bridge::sync_if_changed(cx, &theme);
 
@@ -615,5 +998,24 @@ impl Render for WorkspaceView {
                     .child(active_view),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_tab_before_another_reorders_it() {
+        // [A, B, C]: drag A onto C -> [B, A, C].
+        assert_eq!(reorder_position(0, 2, 3), Some(1));
+        // Drag C onto A -> [C, A, B].
+        assert_eq!(reorder_position(2, 0, 3), Some(0));
+        // Dropping on itself changes nothing.
+        assert_eq!(reorder_position(1, 1, 3), None);
+        // Dropping on the next tab would be a no-op, not an invalid index.
+        assert_eq!(reorder_position(0, 1, 3), Some(0));
+        // A single tab has nowhere to go.
+        assert_eq!(reorder_position(0, 0, 1), None);
     }
 }

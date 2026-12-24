@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn second_acquire_fails_while_the_first_holds_the_lock() {
-        let dir = std::env::temp_dir().join("flint-instance-test");
+        let dir = std::env::temp_dir().join(format!("flint-instance-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -318,8 +318,22 @@ mod tests {
         );
 
         drop(first);
-        // Released on drop, so a later launch can take it.
-        let third = acquire(&dir);
+        // Released on drop, so a later launch can take it. Retry briefly: a
+        // concurrently spawned child (curl, ps, ...) can inherit the lock file
+        // descriptor for the instant between fork and exec, and the kernel
+        // keeps the flock until that descriptor closes. A real leak still
+        // fails once the deadline passes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let third = loop {
+            match acquire(&dir) {
+                Ok(guard) => break Ok(guard),
+                Err(error) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    let _ = error;
+                }
+                Err(error) => break Err(error),
+            }
+        };
         assert!(
             third.is_ok(),
             "the lock must be released when the owner goes away"

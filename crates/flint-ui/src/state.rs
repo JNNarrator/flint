@@ -4,7 +4,7 @@
 //! keyboard handling and "what is visible in the list" all live here, so the
 //! behaviour survives a change of UI toolkit and can be unit-tested headlessly.
 
-use flint_protocol::{ActionKind, Detail, LauncherItem, Query, QueryResult};
+use flint_protocol::{Action, ActionKind, Detail, LauncherItem, Query, QueryResult};
 
 use crate::theme::{Appearance, GlassMode, Theme};
 
@@ -30,6 +30,10 @@ pub struct LauncherState {
     /// enough for a launcher: the list stays visible beside it, so there is
     /// never more than one pane deep.
     pub detail: Option<Detail>,
+    /// The action panel for the selected row, when it is open.
+    pub actions_open: bool,
+    /// Selected action inside that panel.
+    pub action_selected: usize,
     /// Selected row in the window switcher, when it is open.
     pub switcher: Option<usize>,
     /// A plugin is asking permission to do something dangerous.
@@ -62,6 +66,8 @@ impl Default for LauncherState {
             took_us: 0,
             composing: false,
             detail: None,
+            actions_open: false,
+            action_selected: 0,
             switcher: None,
             notice: None,
             prompt: None,
@@ -99,6 +105,8 @@ impl LauncherState {
         // A detail belongs to the row that produced it; once the result set
         // changes, keeping it open would show stale information.
         self.detail = None;
+        self.actions_open = false;
+        self.action_selected = 0;
     }
 
     /// Clear everything. Called when the window hides, so the next invocation
@@ -110,6 +118,8 @@ impl LauncherState {
         self.took_us = 0;
         self.composing = false;
         self.detail = None;
+        self.actions_open = false;
+        self.action_selected = 0;
         self.pages = crate::page::PageStack::default();
     }
 
@@ -268,6 +278,11 @@ impl LauncherState {
     /// Order matters: the detail pane is the innermost layer, so Escape has to
     /// close it before touching the query.
     pub fn escape(&mut self) -> bool {
+        // The action panel sits over the selected row, so it is the
+        // innermost layer.
+        if self.close_actions() {
+            return false;
+        }
         // The switcher is the outermost overlay: it closes first.
         if self.close_switcher() {
             return false;
@@ -290,6 +305,8 @@ impl LauncherState {
     }
 
     pub fn move_selection(&mut self, delta: i32) {
+        self.actions_open = false;
+        self.action_selected = 0;
         if self.results.is_empty() {
             self.selected = 0;
             return;
@@ -297,6 +314,50 @@ impl LauncherState {
         let last = self.results.len() - 1;
         let next = self.selected as i32 + delta;
         self.selected = next.clamp(0, last as i32) as usize;
+    }
+
+    /// Every action the selected row offers, primary first.
+    pub fn actions(&self) -> &[Action] {
+        self.selected_item()
+            .map(|item| item.actions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Open the action panel for the selected row. Returns whether it opened:
+    /// a row with no actions has nothing to show.
+    pub fn toggle_actions(&mut self) -> bool {
+        if self.actions_open {
+            self.close_actions();
+            return false;
+        }
+        if self.actions().is_empty() {
+            return false;
+        }
+        self.actions_open = true;
+        self.action_selected = 0;
+        true
+    }
+
+    pub fn close_actions(&mut self) -> bool {
+        let was_open = self.actions_open;
+        self.actions_open = false;
+        self.action_selected = 0;
+        was_open
+    }
+
+    /// Move the panel's highlight, wrapping at both ends.
+    pub fn move_action(&mut self, delta: i32) {
+        let count = self.actions().len();
+        if count == 0 {
+            self.action_selected = 0;
+            return;
+        }
+        let next = self.action_selected as i32 + delta;
+        self.action_selected = next.rem_euclid(count as i32) as usize;
+    }
+
+    pub fn selected_action(&self) -> Option<&Action> {
+        self.actions().get(self.action_selected)
     }
 
     pub fn selected_item(&self) -> Option<&LauncherItem> {
@@ -449,5 +510,75 @@ mod tests {
             truncated: false,
         });
         assert_eq!(s.primary_action(), Some(ActionKind::Open));
+    }
+
+    fn item_with_actions() -> LauncherItem {
+        let mut item = LauncherItem::new(1, "x");
+        item.actions
+            .push(Action::primary("open", "Open", ActionKind::Open));
+        item.actions
+            .push(Action::secondary("reveal", "Reveal", ActionKind::Reveal));
+        item
+    }
+
+    #[test]
+    fn the_action_panel_opens_only_when_the_row_has_actions() {
+        let mut s = LauncherState::default();
+        assert!(!s.toggle_actions(), "no row, no panel");
+
+        s.apply(QueryResult {
+            items: vec![LauncherItem::new(1, "no actions")],
+            took_us: 0,
+            truncated: false,
+        });
+        assert!(!s.toggle_actions());
+
+        s.apply(QueryResult {
+            items: vec![item_with_actions()],
+            took_us: 0,
+            truncated: false,
+        });
+        assert!(s.toggle_actions());
+        assert!(s.actions_open);
+        assert!(!s.toggle_actions(), "the same key closes it");
+        assert!(!s.actions_open);
+    }
+
+    #[test]
+    fn action_selection_wraps_and_escape_closes_the_panel_first() {
+        let mut s = LauncherState::default();
+        s.apply(QueryResult {
+            items: vec![item_with_actions()],
+            took_us: 0,
+            truncated: false,
+        });
+        s.push_char('x');
+        s.toggle_actions();
+
+        s.move_action(-1);
+        assert_eq!(s.action_selected, 1, "moving up from the first wraps");
+        s.move_action(1);
+        assert_eq!(s.action_selected, 0);
+
+        assert!(!s.escape(), "the first escape closes the panel only");
+        assert!(!s.actions_open);
+        assert_eq!(s.input, "x", "the query survives");
+    }
+
+    #[test]
+    fn changing_the_result_set_closes_a_stale_action_panel() {
+        let mut s = LauncherState::default();
+        s.apply(QueryResult {
+            items: vec![item_with_actions()],
+            took_us: 0,
+            truncated: false,
+        });
+        s.toggle_actions();
+        s.apply(QueryResult {
+            items: items(2),
+            took_us: 0,
+            truncated: false,
+        });
+        assert!(!s.actions_open, "the panel belongs to the old row");
     }
 }

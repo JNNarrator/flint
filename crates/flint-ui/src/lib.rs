@@ -23,6 +23,8 @@ pub mod theme;
 pub mod ui_icons;
 #[cfg(feature = "gui")]
 pub mod workspace;
+#[cfg(feature = "gui")]
+pub mod workspace_store;
 
 #[cfg(feature = "gui")]
 pub mod double_shift;

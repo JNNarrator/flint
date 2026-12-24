@@ -48,6 +48,14 @@ enum RowIcon {
 
 const PANEL_WIDTH: f32 = 720.0;
 const ROW_HEIGHT: f32 = 48.0;
+/// One action row in the panel opened with ⌘K.
+const ACTION_PANEL_ROW_HEIGHT: f32 = 30.0;
+/// Vertical padding of the action panel.
+const ACTION_PANEL_PADDING: f32 = 8.0;
+/// The caption column. Fixed width, reserved on every row when any row has a
+/// caption, so the labels line up down the list instead of drifting with the
+/// title's length.
+const LAUNCHER_CAPTION_WIDTH: f32 = 112.0;
 /// Corner radius for a window's root panel. Windows 11 clips top-level
 /// windows with its own ~8pt rounded frame; a larger panel radius leaves a
 /// transparent sliver between that clip and the panel's rounded edge, through
@@ -172,6 +180,16 @@ fn stepped_font_size(current: u32, up: bool) -> u32 {
 /// A typed size, held to the ladder's range.
 fn typed_font_size(raw: u32) -> u32 {
     raw.clamp(FONT_STEPS[0], FONT_STEPS[FONT_STEPS.len() - 1])
+}
+
+/// Should an active IME composition be committed before the Input is reused?
+///
+/// Two cases: the page changed (the Input must show the new page's text), or
+/// the surface stopped being editable (the switcher replaced the search box).
+/// While the user is simply typing on the same field, the composition belongs
+/// to them and must not be touched.
+fn ime_needs_settle(composing: bool, page_changed: bool, editable: bool) -> bool {
+    composing && (page_changed || !editable)
 }
 
 pub struct LauncherView {
@@ -333,6 +351,11 @@ pub struct LauncherView {
     /// Placeholder last pushed to the kit Input, so a page switch only calls
     /// `set_placeholder` when the text actually changes.
     search_placeholder: Option<&'static str>,
+    /// The page the search Input was last synced with. A page switch replaces
+    /// `state.input`; if an IME composition is in progress the Input would
+    /// otherwise keep the old page's text (and its marked range) because
+    /// `sync_search_input` deliberately leaves a composition alone.
+    synced_page: Option<crate::page::PageBody>,
     /// Which surface owned the keyboard on the last render. Focus only moves
     /// when this changes, so ordinary re-renders never steal it from a dialog.
     focus_surface: Option<FocusSurface>,
@@ -648,6 +671,7 @@ impl LauncherView {
             search_input: None,
             _search_input_sub: None,
             search_placeholder: None,
+            synced_page: None,
             focus_surface: None,
         };
 
@@ -730,6 +754,9 @@ impl LauncherView {
     /// left alone until the kit commits it.
     fn sync_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = self.search_placeholder();
+        let page = self.state.active_body().clone();
+        let page_changed = self.synced_page.as_ref() != Some(&page);
+        self.synced_page = Some(page);
         if self.search_input.is_none() {
             let initial = self.state.input.clone();
             let input = cx.new(|cx| {
@@ -754,13 +781,38 @@ impl LauncherView {
                 state.set_placeholder(placeholder, window, cx);
             });
         }
-        if !input.read(cx).is_composing() {
+        let composing = input.read(cx).is_composing();
+        if ime_needs_settle(composing, page_changed, self.search_box_editable()) {
+            // Commit the old surface by discarding its uncommitted composition:
+            // `state.input` holds only the text that was actually typed, so the
+            // new page opens without a preedit from the previous one.
+            let value = self.state.input.clone();
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        } else if !composing {
             let stale_value = input.read(cx).value().as_ref() != self.state.input;
             if stale_value {
                 let value = self.state.input.clone();
                 input.update(cx, |state, cx| state.set_value(value, window, cx));
             }
         }
+    }
+
+    /// Drop an in-progress IME composition before the window disappears.
+    ///
+    /// The kit's `on_blur` commits a composition, but hiding an `NSPanel`
+    /// does not necessarily resign its first responder, so the marked range
+    /// survives the hide and is still there on the next summon. Committing
+    /// only the text that was actually typed (not the preedit) leaves the
+    /// query clean and the next keystroke starts a new composition.
+    fn settle_ime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.search_input.clone() else {
+            return;
+        };
+        if !input.read(cx).is_composing() {
+            return;
+        }
+        let value = self.state.input.clone();
+        input.update(cx, |state, cx| state.set_value(value, window, cx));
     }
 
     /// The kit Input is the edit surface now: mirror its whole value back into
@@ -1112,6 +1164,14 @@ impl LauncherView {
         rows as f32 * ROW_HEIGHT + headers as f32 * SECTION_HEADER_HEIGHT
     }
 
+    /// Height of the action panel under the result list, or zero when closed.
+    fn action_panel_height(&self) -> f32 {
+        if !self.state.actions_open {
+            return 0.0;
+        }
+        ACTION_PANEL_PADDING + self.state.actions().len() as f32 * ACTION_PANEL_ROW_HEIGHT
+    }
+
     /// Plugins page height: input, strip, the visible rows (group headers
     /// included), footer. When the install confirmation is open, its own
     /// content replaces the list.
@@ -1225,7 +1285,14 @@ impl LauncherView {
             // The strip and its hairline.
             PAGE_STRIP_HEIGHT
         };
-        INPUT_HEIGHT + 1.0 + strip + notice + scope + body + FOOTER_HEIGHT
+        INPUT_HEIGHT
+            + 1.0
+            + strip
+            + notice
+            + scope
+            + body
+            + self.action_panel_height()
+            + FOOTER_HEIGHT
     }
 }
 
@@ -1575,7 +1642,7 @@ impl Render for LauncherView {
                     cx,
                 ))
                 .child(body)
-                .child(footer(theme, &self.keymap, true, false, true, false))
+                .child(footer(theme, &self.keymap, true, false, true, false, false))
                 .into_any_element();
         }
 
@@ -1656,7 +1723,15 @@ impl Render for LauncherView {
                     }
                     column
                 })
-                .child(footer(theme, &self.keymap, true, false, false, false))
+                .child(footer(
+                    theme,
+                    &self.keymap,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                ))
                 .into_any_element();
         }
 
@@ -1744,7 +1819,15 @@ impl Render for LauncherView {
                         }
                         column
                     })
-                    .child(footer(theme, &self.keymap, false, false, false, true))
+                    .child(footer(
+                        theme,
+                        &self.keymap,
+                        false,
+                        false,
+                        false,
+                        true,
+                        false,
+                    ))
                     .into_any_element();
             }
             // The settings rows render through gpui-kit's List (wave 2b):
@@ -1816,6 +1899,7 @@ impl Render for LauncherView {
                     theme,
                     &self.keymap,
                     self.state.active_body() == &crate::page::PageBody::Settings,
+                    false,
                     false,
                     false,
                     false,
@@ -1912,6 +1996,9 @@ impl Render for LauncherView {
             .overflow_hidden()
             .child(glass_overlay(theme))
             .child(body_row)
+            .when(self.state.actions_open, |el| {
+                el.child(action_panel(self, theme, cx))
+            })
             .child(footer(
                 theme,
                 &self.keymap,
@@ -1921,6 +2008,7 @@ impl Render for LauncherView {
                     .is_some_and(|item| item.path.is_some()),
                 false,
                 false,
+                !self.state.actions().is_empty(),
             ))
             .into_any_element()
     }
@@ -2038,6 +2126,18 @@ fn data_dir_tmp() -> std::path::PathBuf {
     let dir = flint_platform::data_dir().join("staging");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// The caption a result row shows in its own column, if any.
+///
+/// The protocol treats `caption` as optional and plugins occasionally send an
+/// empty string to mean "no caption". Both mean the column is blank.
+fn launcher_caption(item: &flint_protocol::LauncherItem) -> Option<String> {
+    item.caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+        .map(str::to_string)
 }
 
 /// Split result rows into contiguous source groups.
@@ -3620,6 +3720,7 @@ impl LauncherView {
                             } else {
                                 subtitle
                             },
+                            caption: launcher_caption(item),
                             icon: self.row_icons.get(index).cloned().flatten(),
                         }
                     })
@@ -4042,6 +4143,31 @@ impl LauncherView {
         } else {
             self.notify("移除失败，看日志");
         }
+    }
+
+    /// Run one action from the action panel.
+    ///
+    /// Host actions reuse `activate_selected`, so the panel and the keyboard
+    /// cannot drift. A plugin's own (`custom`) action is delivered to its open
+    /// tab; without one there is no surface that knows what the id means.
+    fn run_action(&mut self, action: flint_protocol::Action, cx: &mut Context<Self>) {
+        let item = self.state.selected_item().cloned();
+        self.state.close_actions();
+        if action.kind == ActionKind::Custom {
+            let routed = item.as_ref().is_some_and(|item| {
+                item.source.as_deref().is_some_and(|source| {
+                    crate::workspace::send_action_to_plugin(source, &action.id, item.id, cx)
+                })
+            });
+            if !routed {
+                self.notify("这个动作需要先打开插件窗口");
+            } else {
+                // The action is the reason to look at the plugin window.
+                self.pending_hide = true;
+            }
+            return;
+        }
+        self.activate_selected(action.kind, cx);
     }
 
     fn activate_selected(&mut self, requested: ActionKind, cx: &mut Context<Self>) {
@@ -4626,6 +4752,59 @@ impl LauncherView {
             }
         }
 
+        // The action panel for the selected result row. ⌘K opens it; while it
+        // is open it owns the arrows, Enter and Escape. Any other key closes
+        // it and falls through, so typing still edits the query.
+        if self.state.is_home() {
+            let modifiers = flint_config::Modifiers {
+                cmd: keystroke.modifiers.platform,
+                ctrl: keystroke.modifiers.control,
+                alt: keystroke.modifiers.alt,
+                shift: keystroke.modifiers.shift,
+            };
+            if modifiers.cmd
+                && !modifiers.ctrl
+                && !modifiers.alt
+                && keystroke.key.eq_ignore_ascii_case("k")
+            {
+                self.state.toggle_actions();
+                self.sync_window_size(window);
+                cx.notify();
+                return;
+            }
+            if self.state.actions_open {
+                match keystroke.key.as_str() {
+                    "escape" => {
+                        self.state.close_actions();
+                        self.sync_window_size(window);
+                        cx.notify();
+                        return;
+                    }
+                    "up" => {
+                        self.state.move_action(-1);
+                        cx.notify();
+                        return;
+                    }
+                    "down" => {
+                        self.state.move_action(1);
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        if let Some(action) = self.state.selected_action().cloned() {
+                            self.run_action(action, cx);
+                            self.sync_window_size(window);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        self.state.close_actions();
+                    }
+                }
+            }
+        }
+
         // The plugin manager: arrows move, Enter installs/updates/toggles,
         // Delete removes, U refreshes the registry.
         if self.state.active_body() == &crate::page::PageBody::Plugins {
@@ -4854,6 +5033,8 @@ struct LauncherRow {
     index: usize,
     title: String,
     subtitle: Option<String>,
+    /// A short label with its own fixed-width column (a source app, a status).
+    caption: Option<String>,
     icon: Option<RowIcon>,
 }
 
@@ -4884,6 +5065,10 @@ struct LauncherListDelegate {
     /// Whether the search box is empty, so the empty state can say "start
     /// typing" instead of "no matches".
     input_empty: bool,
+    /// Whether any visible row has a caption. When none do, the column is not
+    /// reserved at all, so a plain result list keeps the full width for its
+    /// title.
+    show_caption: bool,
     theme: Theme,
 }
 
@@ -4903,6 +5088,7 @@ impl LauncherListDelegate {
                     sections: Vec::new(),
                     positions: Vec::new(),
                     input_empty: true,
+                    show_caption: false,
                     theme: Theme::dark(),
                 },
                 window,
@@ -4915,6 +5101,11 @@ impl LauncherListDelegate {
     /// view's current selection.
     pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
         self.sections = view.launcher_sections();
+        self.show_caption = self
+            .sections
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .any(|row| row.caption.is_some());
         self.positions.clear();
         for (section_index, section) in self.sections.iter().enumerate() {
             for (row_index, row) in section.rows.iter().enumerate() {
@@ -4971,6 +5162,7 @@ impl ListDelegate for LauncherListDelegate {
     ) -> Option<ListItem> {
         let row = self.sections.get(ix.section)?.rows.get(ix.row)?;
         let theme = self.theme;
+        let show_caption = self.show_caption;
         let selected = self.selected == Some(ix);
         let text = if selected {
             theme.item_selected_text
@@ -5026,7 +5218,22 @@ impl ListDelegate for LauncherListDelegate {
                             .text_ellipsis()
                             .child(row.subtitle.clone().unwrap_or_default()),
                     ),
-            );
+            )
+            .when(show_caption, |el| {
+                // Reserved on every row so the captions line up; an empty
+                // cell is what keeps a caption-less row from shifting the
+                // column left.
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(px(LAUNCHER_CAPTION_WIDTH))
+                        .overflow_hidden()
+                        .text_size(px(11.5))
+                        .text_color(color(theme.item_subtitle))
+                        .text_ellipsis()
+                        .child(row.caption.clone().unwrap_or_default()),
+                )
+            });
         Some(
             ListItem::new(format!("row-{}", row.index))
                 .min_w(px(0.0))
@@ -5102,6 +5309,71 @@ impl ListDelegate for LauncherListDelegate {
 
 /// The hint bar shows whatever is actually bound. A hardcoded "⌘G" here would
 /// keep lying after the user edits their config.
+/// The action panel: every action the selected row offers, with the one Enter
+/// would run highlighted. A keyboard-first launcher should not hide its
+/// secondary actions behind a mouse-only context menu.
+fn action_panel(view: &LauncherView, theme: Theme, cx: &mut Context<LauncherView>) -> gpui::Div {
+    let weak = cx.weak_entity();
+    let mut rows = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .py(px(ACTION_PANEL_PADDING / 2.0))
+        .px(px(12.0));
+    for (index, action) in view.state.actions().iter().enumerate() {
+        let selected = index == view.state.action_selected;
+        let action = action.clone();
+        let action_id = action.id.clone();
+        let action_for_click = action.clone();
+        let row_weak = weak.clone();
+        rows = rows.child(
+            div()
+                .id(("launcher-action", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(ACTION_PANEL_ROW_HEIGHT))
+                .px(px(10.0))
+                .rounded(px(4.0))
+                .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    if let Some(view) = row_weak.upgrade() {
+                        let action = action_for_click.clone();
+                        view.update(cx, |view, cx| {
+                            view.run_action(action, cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(if selected {
+                            theme.item_selected_text
+                        } else {
+                            theme.item_text
+                        }))
+                        .child(action.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(color(theme.hint_text))
+                        .child(action_id),
+                ),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .border_t_1()
+        .border_color(color(theme.separator))
+        .child(rows)
+}
+
 fn footer(
     theme: Theme,
     keymap: &Keymap,
@@ -5109,6 +5381,7 @@ fn footer(
     file_selected: bool,
     plugins: bool,
     hotkeys: bool,
+    actions: bool,
 ) -> impl IntoElement {
     let hint = |action: Action, fallback: &str| {
         keymap
@@ -5138,11 +5411,17 @@ fn footer(
         items.push((hint(Action::Open, "⏎"), "打开".into()));
         items.push((hint(Action::Reveal, "⌥⏎"), "显示".into()));
         items.push((hint(Action::CopyPath, "⌘⇧C"), "复制路径".into()));
+        if actions {
+            items.push(("⌘K".into(), "动作".into()));
+        }
         items.push((hint(Action::ToggleAppearance, "Tab"), "明暗".into()));
         items.push((hint(Action::Dismiss, "Esc"), "隐藏".into()));
     } else {
         items.push((hint(Action::MoveDown, "↓"), "选择".into()));
         items.push((hint(Action::Open, "⏎"), "打开".into()));
+        if actions {
+            items.push(("⌘K".into(), "动作".into()));
+        }
         items.push((hint(Action::ToggleAppearance, "Tab"), "明暗".into()));
         items.push((
             hint(Action::CycleGlass, "⌘G"),
@@ -5273,13 +5552,15 @@ pub fn run(
 
         // The menu bar icon. Created on the main thread, before the window, so a
         // failure is reported at startup rather than appearing as "no icon".
-        let tray = match crate::tray::Tray::new() {
-            Ok(tray) => Some(tray),
+        // It is installed into the UI thread's tray slot, which outlives the
+        // controller: a tab opening while the launcher is hidden still asks it
+        // to refresh.
+        match crate::tray::Tray::new() {
+            Ok(tray) => crate::tray::install(tray),
             Err(error) => {
                 tracing::warn!(target: "flint", %error, "tray icon unavailable");
-                None
             }
-        };
+        }
 
         // Plugin hotkey registration arrives on sidecar threads but must run
         // on this one on Windows (see `plugin_hotkeys::on_ui_thread`).
@@ -5495,7 +5776,6 @@ pub fn run(
                     // asks the plugin what the press means.
                     let plugin_hotkeys = view.read(cx).plugin_hotkeys.clone();
                     let state = std::rc::Rc::new(ControllerState {
-                        tray,
                         hotkeys,
                         native_slot: native_slot.clone(),
                         view: view.clone(),
@@ -5666,11 +5946,6 @@ pub fn run(
 /// work while hidden (the hotkey, the tray, second-launch summons) lives in
 /// the tick: the watcher thread owns those.
 struct ControllerState {
-    /// Owned for its lifetime only: the icon vanishes when this drops. All
-    /// events arrive through crate-global channels that the watcher
-    /// thread drains, so nothing here is polled from the tick.
-    #[allow(dead_code)]
-    tray: Option<crate::tray::Tray>,
     /// Owned for its lifetime: dropping this unregisters the global hotkey,
     /// which must survive for the whole app. The watcher thread polls the
     /// crate-global event channel with a copied id; it never touches this.
@@ -5837,11 +6112,10 @@ fn controller_tick(
         }
     }
 
-    // Keep the tray's "打开的窗口" submenu in step with the open plugin
-    // windows. The menu is rebuilt only when the list changes.
-    if let Some(tray) = state.tray.as_ref() {
-        tray.set_windows(&crate::plugin_windows::live_windows());
-    }
+    // The tray's "打开的窗口" submenu is refreshed by the tab registry when a
+    // tab opens or closes (`plugin_windows::register` / `unregister`), so it
+    // stays current even while the launcher is hidden and this tick is not
+    // running.
 
     // Step aside for a plugin window: the panel resigns key to the plugin
     // window when it opens, and that is the moment to hide - never before,
@@ -6112,9 +6386,14 @@ fn controller_tick(
     if hide {
         // Whatever the closing page said stays with it: a notice is not a
         // greeting for the next summon.
-        state
-            .view
-            .update(cx, |view, _cx| view.forget_page_feedback());
+        state.view.update(cx, |view, cx| {
+            view.forget_page_feedback();
+            // A composition that is still marked when the panel disappears
+            // comes back on the next summon. Commit the typed text and drop
+            // the preedit before the window is ordered out.
+            view.settle_ime(window, cx);
+        });
+        crate::mac_window::discard_marked_text(state.native_slot.get());
         native_hide(state.native_slot.get(), cx);
     }
     if show {
@@ -6746,5 +7025,32 @@ mod tests {
         assert!(is_modifier_key("alt"));
         assert!(!is_modifier_key("v"));
         assert!(!is_modifier_key("space"));
+    }
+
+    #[test]
+    fn a_blank_caption_does_not_open_a_column() {
+        use flint_protocol::LauncherItem;
+        assert_eq!(launcher_caption(&LauncherItem::new(1, "Safari")), None);
+        assert_eq!(
+            launcher_caption(&LauncherItem::new(1, "Safari").caption("   ")),
+            None,
+            "an empty caption is no caption"
+        );
+        assert_eq!(
+            launcher_caption(&LauncherItem::new(1, "Safari").caption("  来自 Finder ")),
+            Some("来自 Finder".to_string())
+        );
+    }
+
+    #[test]
+    fn an_ime_composition_is_settled_only_when_the_surface_changes() {
+        // Typing on the same page: the composition belongs to the user.
+        assert!(!ime_needs_settle(true, false, true));
+        // A page switch reuses the Input for a different buffer.
+        assert!(ime_needs_settle(true, true, true));
+        // The switcher replaces the editable search surface.
+        assert!(ime_needs_settle(true, false, false));
+        // Nothing to settle without a composition.
+        assert!(!ime_needs_settle(false, true, false));
     }
 }

@@ -579,6 +579,27 @@ impl PluginWindowView {
         cx.notify();
     }
 
+    /// Which plugin owns this tab. Used to route a launcher result's custom
+    /// action back to the window that knows what the id means.
+    pub(crate) fn plugin_id(&self) -> &str {
+        &self.source
+    }
+
+    /// The liveness flag shared with the plugin-window registry.
+    pub(crate) fn alive_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.alive.clone()
+    }
+
+    /// Re-point this tab at the workspace that now owns it after a drag
+    /// between windows. The plugin's worker thread and state stay untouched.
+    pub(crate) fn set_embed(
+        &mut self,
+        embed: gpui::WeakEntity<crate::workspace::WorkspaceView>,
+        _cx: &mut Context<Self>,
+    ) {
+        self.embed = embed;
+    }
+
     /// Send without notifying: the tick loop drains the plugin's answer
     /// and notifies on its own schedule. Used from the list's confirm
     /// callback, which runs inside event handling - notifying there

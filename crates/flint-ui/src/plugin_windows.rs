@@ -54,6 +54,10 @@ pub(crate) fn register(
             pinned: false,
         },
     );
+    // The tray's window list is a second view of this registry. Ask the main
+    // thread to rebuild it; the launcher may be hidden, so a frame tick is not
+    // something to rely on.
+    crate::tray::request_refresh();
 }
 
 /// Forget a window when its view drops.
@@ -62,6 +66,7 @@ pub(crate) fn unregister(window: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&window);
+    crate::tray::request_refresh();
 }
 
 /// The native handle for a window, only if it belongs to `plugin` and is

@@ -120,6 +120,12 @@ pub fn hide_raw(native: NativeWindow) -> bool {
     true
 }
 
+/// Windows IME state lives in the window's input context and is torn down with
+/// the hidden window; the Input's own state is cleared by `settle_ime`.
+pub fn discard_marked_text(_native: NativeWindow) -> bool {
+    false
+}
+
 /// Show the window and put it in front of whatever the user was doing.
 ///
 /// Showing a previously hidden window does not make it the foreground window:

@@ -180,6 +180,8 @@ impl Host {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            notifier: None,
+            http: None,
             persist_always: {
                 let path = self.grants_path.clone();
                 let gate = self.gate.clone();

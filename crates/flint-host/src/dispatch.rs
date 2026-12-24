@@ -29,6 +29,12 @@ const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Ceiling on `fs.read`. A capability that can pull a gigabyte into memory is a
 /// capability that can take the launcher down.
 const MAX_READ_BYTES: usize = 1024 * 1024;
+
+/// `fs.list` ceilings. A directory listing is for a person choosing a file,
+/// not for mirroring a home directory.
+const MAX_LIST_ENTRIES: usize = 1000;
+const DEFAULT_LIST_ENTRIES: usize = 500;
+
 use crate::gate::CapabilityGate;
 
 /// Called when a permanent permission should be written down.
@@ -38,6 +44,18 @@ pub type PersistAlways = Arc<dyn Fn(&str, Capability) + Send + Sync>;
 /// the global-shortcut manager (`ui.pin`, `hotkey`). The plugin identity is
 /// supplied by the host, never read from plugin-controlled arguments.
 pub type HostService = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+/// Shows a system notification. Injectable so tests never pop one on the
+/// developer's screen.
+pub type Notifier = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
+/// Runs one HTTP request. Injectable for the same reason, and so a test can
+/// inspect the request the dispatcher built without a network.
+pub type HttpExecutor = Arc<
+    dyn Fn(&flint_platform::net::Request) -> Result<flint_platform::net::Response, String>
+        + Send
+        + Sync,
+>;
 
 /// Everything a dispatch needs, bundled so the signature stays readable.
 pub struct Dispatcher {
@@ -60,6 +78,10 @@ pub struct Dispatcher {
     pub pin_service: Option<HostService>,
     /// UI service for `hotkey` (per-plugin global shortcuts).
     pub hotkey_service: Option<HostService>,
+    /// How `notify` reaches the screen. `None` uses the platform default.
+    pub notifier: Option<Notifier>,
+    /// How `net.http` reaches the network. `None` uses the real curl client.
+    pub http: Option<HttpExecutor>,
 }
 
 impl Dispatcher {
@@ -142,14 +164,14 @@ impl Dispatcher {
                     parsed,
                     ACTION_CALL,
                     true,
-                    summarise(args),
+                    summarise(parsed, args),
                 )),
                 Err(error) => log.record(AuditRecord::now(
                     plugin,
                     parsed,
                     ACTION_CALL,
                     false,
-                    format!("{}: {error}", summarise(args)),
+                    format!("{}: {error}", summarise(parsed, args)),
                 )),
             }
         }
@@ -274,6 +296,49 @@ impl Dispatcher {
                     other => Err(format!("unknown hotkey operation {other:?}")),
                 }
             }
+            Capability::FsList => {
+                if args.get("path").and_then(Value::as_str).is_none() {
+                    return Err("fs.list needs a \"path\" string".to_string());
+                }
+                if let Some(limit) = args.get("limit") {
+                    let limit = limit
+                        .as_u64()
+                        .ok_or_else(|| "fs.list \"limit\" must be a number".to_string())?;
+                    if limit == 0 || limit > MAX_LIST_ENTRIES as u64 {
+                        return Err(format!(
+                            "fs.list \"limit\" must be between 1 and {MAX_LIST_ENTRIES}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Capability::FsHash => {
+                if args.get("path").and_then(Value::as_str).is_none() {
+                    return Err("fs.hash needs a \"path\" string".to_string());
+                }
+                if let Some(algorithm) = args.get("algorithm") {
+                    let algorithm = algorithm
+                        .as_str()
+                        .ok_or_else(|| "fs.hash \"algorithm\" must be a string".to_string())?;
+                    if !algorithm.eq_ignore_ascii_case("sha256") {
+                        return Err(format!("fs.hash only supports sha256, not {algorithm:?}"));
+                    }
+                }
+                Ok(())
+            }
+            Capability::Notify => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "notify needs a \"title\" string".to_string())?;
+                let body = match args.get("body") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(text)) => text.as_str(),
+                    Some(_) => return Err("notify \"body\" must be a string".to_string()),
+                };
+                flint_platform::notify::check(title, body).map_err(|error| error.to_string())
+            }
+            Capability::NetHttp => http_request(args).map(|_| ()),
             _ => Ok(()),
         }
     }
@@ -459,12 +524,182 @@ impl Dispatcher {
                 };
                 service(plugin, args)
             }
+            Capability::FsList => self.list_dir(args),
+            Capability::FsHash => self.hash_file(args),
+            Capability::Notify => self.notify(args),
+            Capability::NetHttp => self.http(args),
             _ => Err(format!(
                 "capability not implemented yet: {} (risk {:?})",
                 capability.as_str(),
                 capability.risk()
             )),
         }
+    }
+
+    /// `fs.list`: one directory, bounded.
+    fn list_dir(&self, args: &Value) -> Result<Value, String> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("fs.list needs a \"path\" string")?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|limit| limit as usize)
+            .unwrap_or(DEFAULT_LIST_ENTRIES)
+            .clamp(1, MAX_LIST_ENTRIES);
+
+        let path = std::path::PathBuf::from(path);
+        crate::safety::PathGuard::standard()
+            .check(&path)
+            .map_err(|refusal| refusal.to_string())?;
+
+        let metadata =
+            std::fs::metadata(&path).map_err(|error| format!("could not inspect: {error}"))?;
+        if !metadata.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        let read_dir =
+            std::fs::read_dir(&path).map_err(|error| format!("could not list: {error}"))?;
+        for entry in read_dir {
+            let Ok(entry) = entry else { continue };
+            if entries.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => "dir",
+                Ok(file_type) if file_type.is_file() => "file",
+                Ok(file_type) if file_type.is_symlink() => "symlink",
+                _ => "other",
+            };
+            // Metadata can fail for a dangling symlink or a permission edge;
+            // the name is still worth returning.
+            let metadata = entry.metadata().ok();
+            let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+            let modified_ms = metadata
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|since| since.as_millis() as u64)
+                });
+            entries.push(serde_json::json!({
+                "name": name,
+                "path": entry_path.to_string_lossy(),
+                "kind": kind,
+                "size": size,
+                "modified_ms": modified_ms,
+            }));
+        }
+        entries.sort_by(|left, right| {
+            left["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(&right["name"].as_str().unwrap_or("").to_ascii_lowercase())
+        });
+
+        Ok(serde_json::json!({
+            "path": path.to_string_lossy(),
+            "entries": entries,
+            "truncated": truncated,
+        }))
+    }
+
+    /// `fs.hash`: the SHA-256 of one file, streamed so size does not matter.
+    fn hash_file(&self, args: &Value) -> Result<Value, String> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("fs.hash needs a \"path\" string")?;
+        let path = std::path::PathBuf::from(path);
+        crate::safety::PathGuard::standard()
+            .check(&path)
+            .map_err(|refusal| refusal.to_string())?;
+
+        let metadata =
+            std::fs::metadata(&path).map_err(|error| format!("could not inspect: {error}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", path.display()));
+        }
+
+        use std::io::Read as _;
+        let mut file =
+            std::fs::File::open(&path).map_err(|error| format!("could not open: {error}"))?;
+        let mut hasher = crate::sha256::Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|error| format!("could not read: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            size += read as u64;
+        }
+
+        Ok(serde_json::json!({
+            "path": path.to_string_lossy(),
+            "algorithm": "sha256",
+            "size": size,
+            "sha256": hasher.hex(),
+        }))
+    }
+
+    /// `notify`: a title and an optional body, straight to the system.
+    fn notify(&self, args: &Value) -> Result<Value, String> {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or("notify needs a \"title\" string")?;
+        let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+
+        if let Some(notifier) = &self.notifier {
+            notifier(title, body)?;
+        } else {
+            flint_platform::notify::send(title, body).map_err(|error| error.to_string())?;
+        }
+        Ok(serde_json::json!({ "shown": true }))
+    }
+
+    /// `net.http`: one bounded HTTP request.
+    fn http(&self, args: &Value) -> Result<Value, String> {
+        let request = http_request(args)?;
+        let response = match &self.http {
+            Some(executor) => executor(&request)?,
+            None => flint_platform::net::execute(&request)?,
+        };
+
+        let body_text = String::from_utf8_lossy(&response.body).into_owned();
+        let body_base64 = if std::str::from_utf8(&response.body).is_err() {
+            use base64::Engine as _;
+            Some(base64::engine::general_purpose::STANDARD.encode(&response.body))
+        } else {
+            None
+        };
+
+        Ok(serde_json::json!({
+            "status": response.status,
+            "url": response.url,
+            "headers": response
+                .headers
+                .iter()
+                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .collect::<Vec<_>>(),
+            "content_type": response.content_type,
+            "body": body_text,
+            "body_base64": body_base64,
+            "bytes": response.body.len(),
+            "truncated": response.truncated,
+        }))
     }
 
     /// `fs.trash`: the whole Plan → quarantine → undo pipeline, finally driven
@@ -698,6 +933,162 @@ impl Dispatcher {
     }
 }
 
+/// Build and validate a `net.http` request from plugin arguments.
+///
+/// Shared by precheck, execute and describe so the three cannot disagree about
+/// what a valid request is.
+fn http_request(args: &Value) -> Result<flint_platform::net::Request, String> {
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "net.http needs a \"url\" string".to_string())?;
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+
+    let mut headers = Vec::new();
+    match args.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| format!("header {name:?} must be a string"))?;
+                headers.push((name.clone(), value.to_string()));
+            }
+        }
+        Some(_) => return Err("net.http \"headers\" must be an object of strings".to_string()),
+    }
+
+    let body = match args.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_bytes().to_vec()),
+        Some(_) => return Err("net.http \"body\" must be a string".to_string()),
+    };
+
+    let default_timeout = flint_platform::net::DEFAULT_TIMEOUT.as_millis() as u64;
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => default_timeout,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "net.http \"timeout_ms\" must be a number".to_string())?,
+    };
+    if timeout_ms == 0 || timeout_ms > flint_platform::net::MAX_TIMEOUT.as_millis() as u64 {
+        return Err(format!(
+            "net.http \"timeout_ms\" must be between 1 and {}",
+            flint_platform::net::MAX_TIMEOUT.as_millis()
+        ));
+    }
+
+    let max_bytes = match args.get("max_bytes") {
+        None | Some(Value::Null) => flint_platform::net::DEFAULT_RESPONSE_BYTES,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "net.http \"max_bytes\" must be a number".to_string())?
+            as usize,
+    };
+
+    let request = flint_platform::net::Request {
+        url: url.to_string(),
+        method,
+        headers,
+        body,
+        timeout: std::time::Duration::from_millis(timeout_ms),
+        max_bytes,
+    };
+    flint_platform::net::validate(&request)?;
+    Ok(request)
+}
+
+/// Replace the parts of a URL a person should not see in a log or a prompt:
+/// the userinfo, and the values of query parameters that name a credential.
+fn redact_url(url: &str) -> String {
+    let (before_fragment, fragment) = match url.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (url, None),
+    };
+    let (base, query) = match before_fragment.split_once('?') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (before_fragment, None),
+    };
+
+    let mut out = redact_userinfo(base);
+    if let Some(query) = query {
+        let pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                let (key, value) = match pair.split_once('=') {
+                    Some((key, value)) => (key, Some(value)),
+                    None => (pair, None),
+                };
+                if is_sensitive_name(key) {
+                    format!("{key}=[REDACTED]")
+                } else if let Some(value) = value {
+                    format!("{key}={value}")
+                } else {
+                    key.to_string()
+                }
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&pairs.join("&"));
+    }
+    if fragment.is_some() {
+        // A fragment can carry a token too, and it is never sent to the
+        // server; dropping its value is safer than copying it into a log.
+        out.push_str("#[REDACTED]");
+    }
+    out
+}
+
+fn redact_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find('/')
+        .map(|index| authority_start + index)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!(
+        "{}[REDACTED]@{}{}",
+        &url[..authority_start],
+        &authority[at + 1..],
+        &url[authority_end..]
+    )
+}
+
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "key"
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+        || [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "authorization",
+            "auth",
+            "apikey",
+            "api_key",
+            "api-key",
+            "credential",
+            "session",
+            "signature",
+            "cookie",
+            "sig",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Turn a capability and its arguments into a sentence and a list.
 ///
 /// The user is deciding whether to let something happen to their files. That
@@ -759,9 +1150,32 @@ fn describe(capability: Capability, args: &Value) -> (String, Vec<String>) {
             }
             (format!("运行 {program}"), details)
         }
+        Capability::NetHttp => {
+            let request =
+                http_request(args).unwrap_or_else(|_| flint_platform::net::Request::get(""));
+            let header_names: Vec<String> = request
+                .headers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            let headline = format!("发送 {} 请求", request.method);
+            let mut details = vec![redact_url(&request.url)];
+            details.push(if header_names.is_empty() {
+                "请求头：无".to_string()
+            } else {
+                format!("请求头：{}", header_names.join(", "))
+            });
+            details.push(format!(
+                "请求体：{} 字节，超时 {} ms，最多接收 {} 字节",
+                request.body.as_ref().map(|body| body.len()).unwrap_or(0),
+                request.timeout.as_millis(),
+                request.max_bytes
+            ));
+            (headline, details)
+        }
         _ => (
             format!("执行 {}", capability.as_str()),
-            vec![summarise(args)],
+            vec![summarise(capability, args)],
         ),
     }
 }
@@ -784,10 +1198,50 @@ fn string_list(args: &Value, key: &str) -> Vec<String> {
 ///
 /// Truncated on purpose: an audit log that can be filled with a plugin's
 /// megabyte payload is an audit log that stops being readable.
-fn summarise(args: &Value) -> String {
+fn summarise(capability: Capability, args: &Value) -> String {
+    if capability == Capability::NetHttp {
+        return summarise_http(args);
+    }
     let text = args.to_string();
-    let mut out: String = text.chars().take(120).collect();
-    if text.chars().count() > 120 {
+    truncate_chars(&text, 120)
+}
+
+/// `net.http` never puts a header value or a body into the log. The method,
+/// the redacted URL, the header *names* and the body size are enough to know
+/// what happened without copying a credential into a text file.
+fn summarise_http(args: &Value) -> String {
+    let method = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(redact_url)
+        .unwrap_or_default();
+    let names: Vec<String> = args
+        .get("headers")
+        .and_then(Value::as_object)
+        .map(|headers| headers.keys().cloned().collect())
+        .unwrap_or_default();
+    let body_bytes = args
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|body| body.len())
+        .unwrap_or(0);
+    truncate_chars(
+        &format!(
+            "{method} {url} headers=[{}] body_bytes={body_bytes}",
+            names.join(",")
+        ),
+        240,
+    )
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let mut out: String = text.chars().take(limit).collect();
+    if text.chars().count() > limit {
         out.push('…');
     }
     out
@@ -827,6 +1281,8 @@ mod tests {
             clipboard_watch: None,
             pin_service: None,
             hotkey_service: None,
+            notifier: None,
+            http: None,
         }
     }
 
@@ -1457,13 +1913,323 @@ mod tests {
     #[test]
     fn arguments_are_truncated_in_the_log() {
         let long = serde_json::json!({ "text": "x".repeat(1000) });
-        let summary = summarise(&long);
+        let summary = summarise(Capability::ClipboardWrite, &long);
         assert!(
             summary.chars().count() <= 121,
             "got {} chars",
             summary.chars().count()
         );
         assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn fs_list_returns_entries_and_says_when_it_stopped() {
+        let dir = temp("list");
+        std::fs::write(dir.join("b.txt"), b"12").unwrap();
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        let d = dispatcher(&[Capability::FsList], None);
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "fs.list",
+                &serde_json::json!({ "path": dir.to_string_lossy() }),
+            )
+            .unwrap();
+        let entries = value["entries"].as_array().expect("entries");
+        let names: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "folder"]);
+        assert_eq!(value["truncated"], serde_json::json!(false));
+        assert_eq!(entries[0]["kind"], serde_json::json!("file"));
+        assert_eq!(entries[2]["kind"], serde_json::json!("dir"));
+
+        let capped = d
+            .dispatch(
+                "dev.demo",
+                "fs.list",
+                &serde_json::json!({ "path": dir.to_string_lossy(), "limit": 1 }),
+            )
+            .unwrap();
+        assert_eq!(capped["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(capped["truncated"], serde_json::json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_list_refuses_a_file_and_a_guard_protected_path() {
+        let dir = temp("list-file");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let d = dispatcher(&[Capability::FsList], None);
+
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.list",
+                &serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not a directory"), "got {error}");
+
+        let here = std::env::current_dir().expect("a working directory");
+        let root = here.ancestors().last().expect("a filesystem root");
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.list",
+                &serde_json::json!({ "path": root.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("root") || error.contains("protected"),
+            "the guard must refuse a filesystem root, got {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_hash_matches_the_standard_vector() {
+        let dir = temp("hash");
+        let file = dir.join("abc.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        let d = dispatcher(&[Capability::FsHash], None);
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "fs.hash",
+                &serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .unwrap();
+        assert_eq!(value["algorithm"], serde_json::json!("sha256"));
+        assert_eq!(value["size"], serde_json::json!(3));
+        assert_eq!(
+            value["sha256"],
+            serde_json::json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.hash",
+                &serde_json::json!({ "path": dir.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not a file"), "got {error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_hash_only_supports_sha256() {
+        let d = dispatcher(&[Capability::FsHash], None);
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.hash",
+                &serde_json::json!({ "path": "/tmp/x", "algorithm": "md5" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("sha256"), "got {error}");
+    }
+
+    #[test]
+    fn notify_goes_through_the_injected_notifier() {
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let mut d = dispatcher(&[Capability::Notify], None);
+        d.notifier = Some(Arc::new(move |title: &str, body: &str| {
+            captured
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string()));
+            Ok(())
+        }));
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "notify",
+                &serde_json::json!({ "title": "构建完成", "body": "用时 3 秒" }),
+            )
+            .unwrap();
+        assert_eq!(value["shown"], serde_json::json!(true));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("构建完成".to_string(), "用时 3 秒".to_string())]
+        );
+    }
+
+    #[test]
+    fn notify_needs_a_title_and_never_reaches_the_notifier_without_one() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = called.clone();
+        let mut d = dispatcher(&[Capability::Notify], None);
+        d.notifier = Some(Arc::new(move |_: &str, _: &str| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }));
+
+        for args in [
+            serde_json::json!({ "body": "no title" }),
+            serde_json::json!({ "title": "   " }),
+            serde_json::json!({ "title": "x".repeat(201) }),
+        ] {
+            let error = d.dispatch("dev.demo", "notify", &args).unwrap_err();
+            assert!(
+                error.contains("title"),
+                "a malformed notification must be refused, got {error}"
+            );
+        }
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn http_dispatcher() -> Dispatcher {
+        let mut d = dispatcher(&[Capability::NetHttp], None);
+        d.confirmer = Some(Arc::new(|request: crate::confirm::ConfirmationRequest| {
+            let _ = request.reply.send(crate::confirm::Decision::AllowOnce);
+        }));
+        d.http = Some(Arc::new(|request: &flint_platform::net::Request| {
+            Ok(flint_platform::net::Response {
+                status: 200,
+                url: request.url.clone(),
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                content_type: Some("text/plain".to_string()),
+                body: b"ok".to_vec(),
+                truncated: false,
+            })
+        }));
+        d
+    }
+
+    #[test]
+    fn net_http_asks_before_sending_and_returns_the_response() {
+        let d = http_dispatcher();
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "net.http",
+                &serde_json::json!({ "url": "https://example.com/status" }),
+            )
+            .unwrap();
+        assert_eq!(value["status"], serde_json::json!(200));
+        assert_eq!(value["body"], serde_json::json!("ok"));
+        assert_eq!(value["truncated"], serde_json::json!(false));
+        assert_eq!(value["content_type"], serde_json::json!("text/plain"));
+    }
+
+    #[test]
+    fn net_http_refuses_bad_urls_methods_and_headers_before_prompting() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let mut d = dispatcher(&[Capability::NetHttp], None);
+        d.confirmer = Some(Arc::new(
+            move |request: crate::confirm::ConfirmationRequest| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = request.reply.send(crate::confirm::Decision::Deny);
+            },
+        ));
+
+        let cases = [
+            serde_json::json!({ "url": "file:///etc/passwd" }),
+            serde_json::json!({ "url": "https://example.com", "method": "TRACE" }),
+            serde_json::json!({
+                "url": "https://example.com",
+                "headers": { "X-Test": "a\r\nX-Injected: yes" }
+            }),
+            serde_json::json!({ "url": "https://example.com", "max_bytes": 0 }),
+            serde_json::json!({ "url": "https://example.com", "timeout_ms": 999999 }),
+        ];
+        for args in cases {
+            let error = d.dispatch("dev.demo", "net.http", &args).unwrap_err();
+            assert!(
+                !error.contains("not available"),
+                "the request must be refused, got {error}"
+            );
+        }
+        assert!(
+            !asked.load(std::sync::atomic::Ordering::Relaxed),
+            "a request that cannot work must not waste a prompt"
+        );
+    }
+
+    #[test]
+    fn the_net_http_audit_redacts_credentials_and_never_stores_the_body() {
+        let d = http_dispatcher();
+        d.dispatch(
+            "dev.demo",
+            "net.http",
+            &serde_json::json!({
+                "url": "https://user:pass@example.com/path?token=SECRET&ok=1",
+                "method": "post",
+                "headers": {
+                    "Authorization": "Bearer TOPSECRET",
+                    "X-Api-Key": "KEYVALUE",
+                    "Content-Type": "application/json"
+                },
+                "body": "{\"password\":\"BODYSECRET\"}"
+            }),
+        )
+        .unwrap();
+
+        let records = d.audit.lock().unwrap();
+        let record = records
+            .records()
+            .iter()
+            .find(|record| record.capability == Capability::NetHttp && record.allowed)
+            .expect("the call is audited");
+        let detail = &record.detail;
+        for secret in ["TOPSECRET", "KEYVALUE", "BODYSECRET", "pass", "SECRET"] {
+            assert!(
+                !detail.contains(secret),
+                "{secret} leaked into the audit log: {detail}"
+            );
+        }
+        assert!(detail.contains("POST"), "{detail}");
+        assert!(detail.contains("example.com"), "{detail}");
+        assert!(
+            detail.contains("Authorization"),
+            "names are useful: {detail}"
+        );
+        assert!(
+            detail.contains("body_bytes=25"),
+            "the size is recorded: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_url_fragment_is_redacted_too() {
+        let redacted = redact_url("https://example.com/page#access_token=FRAGSECRET");
+        assert!(!redacted.contains("FRAGSECRET"), "got {redacted}");
+        assert!(redacted.ends_with("#[REDACTED]"), "got {redacted}");
+    }
+
+    #[test]
+    fn the_net_http_prompt_shows_the_method_url_and_header_names() {
+        let (headline, details) = describe(
+            Capability::NetHttp,
+            &serde_json::json!({
+                "url": "https://user:pass@example.com/a?api_key=SECRET&q=rust",
+                "method": "put",
+                "headers": { "Authorization": "Bearer SECRET", "Accept": "text/plain" },
+                "body": "hello"
+            }),
+        );
+        assert_eq!(headline, "发送 PUT 请求");
+        let joined = details.join("\n");
+        assert!(joined.contains("https://[REDACTED]@example.com/a?api_key=[REDACTED]&q=rust"));
+        assert!(joined.contains("Authorization"));
+        assert!(joined.contains("Accept"));
+        assert!(joined.contains("请求体：5 字节"));
+        for secret in ["pass", "Bearer SECRET", "SECRET"] {
+            assert!(!joined.contains(secret), "{secret} leaked: {joined}");
+        }
     }
 
     #[test]

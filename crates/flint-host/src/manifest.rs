@@ -158,18 +158,22 @@ mod tests {
     /// A tiny stand-in so the tests do not need an extra dependency.
     mod tempdir {
         use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
 
         pub struct TempDir(PathBuf);
 
         impl TempDir {
             pub fn new() -> Self {
                 let unique = format!(
-                    "flint-manifest-{}-{:?}",
+                    "flint-manifest-{}-{}-{}",
                     std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
-                        .unwrap_or(0)
+                        .unwrap_or(0),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
                 );
                 let path = std::env::temp_dir().join(unique);
                 std::fs::create_dir_all(&path).unwrap();

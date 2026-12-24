@@ -35,6 +35,7 @@
 - **搜索框**：gpui-kit `Input` 接管选区、撤销/重做、剪贴板与 IME 候选定位；首页 / 插件管理页自动聚焦，点结果行或空白处回焦，`Tab` 明暗、`↑↓`、`Enter`、`Esc` 在输入框内继续生效。
 - **输入光标**：搜索框与插件页输入统一由 kit 绘制并闪烁。
 - **窗口条**：搜索框下方一行，列出所有打开的窗口，可点击切换、`⌘1..9` 切换、`⌘W` 关闭。已打开的插件会在搜索结果里标「已打开」，回车直接切过去。
+- **结果行**：标题、副标题之外，插件可以给 `caption` 一个独立固定列（来源、状态），行与行对齐；选中行按 `⌘K` 打开动作面板，`↑↓` 选择、`Enter` 执行、`Esc` 关闭，也可以直接用鼠标点。
 - **窗口切换器** `⌘⇧P`：一个列表看全所有窗口（宿主页面与插件工作台标签），`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
 - **跨桌面**：插件窗口和工作台在被创建或聚焦时会跟随到当前桌面，不会被留在别的 Space 里找不到。
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
@@ -47,7 +48,7 @@
 - **全局热键**：macOS `⌘⇧Space`，Windows `Ctrl+Shift+Space`。被别的软件占用时自动回退到备选组合，并在日志里写明实际生效的键。
 - **双击 `Shift` 呼出**（Windows）：不占任何快捷键。
 - **单实例**：重复启动不会开第二个窗口，而是把已有窗口叫出来。
-- **托盘图标**：菜单栏常驻火焰标志，右键菜单可显示窗口、打开插件管理、从「打开的窗口」里前置任意插件窗口、全部收起 / 全部关闭或退出。热键被别的软件抢走时，至少还有地方能点。唤起启动器不会自动收起已打开的插件窗口。
+- **托盘图标**：菜单栏常驻火焰标志，右键菜单可显示窗口、打开插件管理、从「打开的窗口」里前置任意插件窗口、全部收起 / 全部关闭或退出。窗口列表在标签打开 / 关闭时主动刷新，启动器隐藏时也不会过期。热键被别的软件抢走时，至少还有地方能点。唤起启动器不会自动收起已打开的插件窗口。
 - 启动器主窗口和插件工作台都用原生显示/隐藏，不最小化，也不占 Dock / 任务栏。
 
 ### <img src="packaging/icons/ui-light/plugin-96.png" width="20" align="center"> 插件
@@ -81,7 +82,7 @@ flint plugin install dev.flint.deps
 
 插件不能画像素，只能返回结构化内容（文本 / 列表 / 树 / 提示），由宿主渲染——**第三方插件破坏不了启动器的视觉语言**。
 
-- **统一工作台**：所有插件窗口都在同一个共享窗口里以标签页打开——标签条显示图标与标题，`⌘1..9` 切换、`⌘W` 关闭当前标签；关掉最后一个标签，窗口才关闭。不再有附着页或独立 OS 窗口，旧清单里的 `window` / `standalone` 仍能解析，但会被忽略。
+- **统一工作台**：所有插件窗口都在同一个共享窗口里以标签页打开——标签条显示图标与标题，`⌘1..9` 切换、`⌘W` 关闭当前标签；关掉最后一个标签，窗口才关闭。标签可拖拽重排、拖到标签条下方拆成新的工作台窗口、拖到另一个工作台的标签条合并；窗口位置和尺寸会记住，下次从原来的屏幕位置打开。不再有附着页或独立 OS 窗口，旧清单里的 `window` / `standalone` 仍能解析，但会被忽略。
 - **窗口有自己的输入区**（gpui-kit `Input`：IME、选区、撤销、粘贴），和搜索框互不影响；点列表行/筛选/空白处后焦点自动回到输入框。
 - **置顶**：插件声明 `ui.pin` 时，标签条右侧出现图钉（Lucide `pin` / `pin-off`）；置顶的是整个共享工作台窗口，所有标签一起置顶。
 - **自绘窗口**：工作台不用系统标题栏，跟着明暗主题走；窗口边缘可拖动缩放，标签条统一提供最小化与关闭。
@@ -102,8 +103,8 @@ flint plugin install dev.flint.deps
 - 身份由**宿主指定**，插件不能在请求里自称是谁。
 - 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
 - 每一次请求都进审计日志，**包括被拒绝的**。
-- 高风险能力（删除、执行命令）默认每次都要用户确认，也可以对某个插件选「始终允许」——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
-- 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
+- 高风险能力（删除、执行命令、联网）默认每次都要用户确认，也可以对某个插件选「始终允许」——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
+- 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.list`、`fs.hash`、`notify`、`net.http`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
 
@@ -365,7 +366,7 @@ spikes/             一次性可行性验证（独立 crate，不参与主构建
 1. `flint-core` 不认识 GPUI，也不认识 Win32/Cocoa，只依赖 `flint-protocol`。
 2. 插件永远不直接操作 OS，只能通过 `Provider` 返回数据、向宿主申请能力。
 3. `CapabilityGate` 是高危操作的唯一入口；`FsTrash`、`ShellExec` 等默认每次确认，用户可对某个插件选择「始终允许」；安全模式下全部挂起。
-4. **UI 优先使用 gpui-kit**：新增或改动的界面优先用 gpui-kit 组件（Button / Input / Editor / List / Tree / TabBar / Kbd / Tag / AlertDialog / Notification 等），主题经 `theme_bridge` 单向桥接；只有宿主窗口层、kit 缺失组件或组件与窗口级交互冲突时才自绘，并在代码或文档里注明原因。详细约定与现状见 [docs/gpui-kit迁移.md](docs/gpui-kit迁移.md)。
+4. **UI 优先使用 gpui-kit，不重复造轮子**：新增或改动的界面优先用 gpui-kit 组件（Button / Input / Editor / List / Tree / TabBar / Kbd / Tag / AlertDialog / Notification 等），主题经 `theme_bridge` 单向桥接；只有宿主窗口层、kit 缺失组件或组件与窗口级交互冲突时才自绘，并在代码或文档里注明原因。缺组件/通用能力前先查 [docs/gpui生态库选型.md](docs/gpui生态库选型.md)（awesome-gpui 全量评估）：兼容的优先引入或移植单组件源码，不引入第二套完整组件库 / `gpui-pre` / fork 依赖。详细约定与现状见 [docs/gpui-kit迁移.md](docs/gpui-kit迁移.md)。
 
 ## 构建与发布
 

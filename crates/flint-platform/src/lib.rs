@@ -15,6 +15,8 @@ pub use icon_win::{file_icon_png, init_icon_thread};
 pub mod fsevents;
 pub mod index_watch;
 pub mod instance;
+pub mod net;
+pub mod notify;
 pub mod system;
 pub mod usn;
 

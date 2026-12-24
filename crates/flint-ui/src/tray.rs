@@ -89,7 +89,60 @@ pub struct Tray {
     /// the application does.
     icon: TrayIcon,
     /// The window list baked into the current menu, to rebuild only on change.
-    windows: RefCell<Vec<(u64, String)>>,
+    windows: RefCell<WindowList>,
+}
+
+/// The list of windows the menu was last built from.
+///
+/// Kept separate from the `TrayIcon` so the "did anything change?" decision is
+/// testable without a menu bar.
+#[derive(Debug, Default)]
+struct WindowList {
+    windows: Vec<(u64, String)>,
+}
+
+impl WindowList {
+    /// Replace the list and report whether it actually differed. A plugin tab
+    /// repainting its title must not rebuild the menu.
+    fn update(&mut self, next: &[(u64, String)]) -> bool {
+        if self.windows == next {
+            return false;
+        }
+        self.windows = next.to_vec();
+        true
+    }
+}
+
+thread_local! {
+    /// The tray icon on the UI thread.
+    ///
+    /// It lives here rather than in the controller so that a tab opening or
+    /// closing can ask for a menu refresh from any thread: the request is
+    /// dispatched to the main queue, which is the only thread allowed to touch
+    /// an `NSStatusItem` / `Shell_NotifyIcon` item.
+    static ACTIVE: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+/// Adopt the tray icon. Must run on the UI thread; the icon stays for the life
+/// of the process.
+pub fn install(tray: Tray) {
+    ACTIVE.with(|slot| *slot.borrow_mut() = Some(tray));
+}
+
+/// Rebuild the "打开的窗口" submenu from the current registry. Must run on the
+/// UI thread.
+pub fn refresh() {
+    ACTIVE.with(|slot| {
+        if let Some(tray) = slot.borrow().as_ref() {
+            tray.set_windows(&crate::plugin_windows::live_windows());
+        }
+    });
+}
+
+/// Ask the UI thread to refresh the menu. Safe from the watcher thread and from
+/// a tab opening or closing while the launcher is hidden.
+pub fn request_refresh() {
+    crate::mac_window::dispatch_on_main(refresh);
 }
 
 impl Tray {
@@ -114,22 +167,24 @@ impl Tray {
 
         Ok(Self {
             icon,
-            windows: RefCell::new(empty),
+            windows: RefCell::new(WindowList::default()),
         })
     }
 
-    /// Rebuild the menu when the open plugin windows changed. Called from the
-    /// controller tick on the main thread.
+    /// Rebuild the menu when the open plugin windows changed. Called on the
+    /// main thread.
     pub fn set_windows(&self, windows: &[(u64, String)]) {
-        if *self.windows.borrow() == windows {
+        if !self.windows.borrow_mut().update(windows) {
             return;
         }
         match build_menu(windows) {
             Ok(menu) => {
                 self.icon.set_menu(Some(Box::new(menu)));
-                *self.windows.borrow_mut() = windows.to_vec();
             }
             Err(error) => {
+                // The menu still shows the old list; clear the snapshot so the
+                // next change (or the next tick) tries again.
+                self.windows.borrow_mut().windows.clear();
                 tracing::warn!(target: "flint", %error, "could not update tray menu");
             }
         }
@@ -192,5 +247,25 @@ mod tests {
     fn a_window_title_with_a_colon_is_not_mistaken_for_an_id() {
         // Titles are labels only; the id keeps its own prefix and numeric tail.
         assert_eq!(parse_menu_id("window:7"), Some(TrayCommand::FocusWindow(7)));
+    }
+
+    #[test]
+    fn the_window_list_only_reports_real_changes() {
+        let mut list = WindowList::default();
+        assert!(list.update(&[(1, "编辑 json".to_string())]));
+        assert!(
+            !list.update(&[(1, "编辑 json".to_string())]),
+            "an unchanged list must not rebuild the menu"
+        );
+        assert!(
+            list.update(&[(1, "编辑 json".to_string()), (2, "剪贴板".to_string())]),
+            "a new tab is a change"
+        );
+        assert!(
+            list.update(&[(1, "改过的标题".to_string()), (2, "剪贴板".to_string())]),
+            "a changed title is a change"
+        );
+        assert!(list.update(&[]), "closing the last tab is a change");
+        assert!(!list.update(&[]));
     }
 }

@@ -203,8 +203,14 @@ impl Capability {
             | ClipboardRead | StorageKv | StorageBlob | UiDetail | UiForm | UiWindow | UiPin
             | Notify | Hotkey => Risk::Low,
 
-            ProcessKill | ProcessSetPriority | ClipboardWrite | ClipboardWatch | FsQuarantine
-            | NetHttp => Risk::Medium,
+            ProcessKill | ProcessSetPriority | ClipboardWrite | ClipboardWatch | FsQuarantine => {
+                Risk::Medium
+            }
+
+            // Sending a request is sending the user's data somewhere. The
+            // request itself is bounded, but who receives it is not something
+            // the host can check, so it is a per-call decision.
+            NetHttp => Risk::High,
 
             // Uninstalling moves an application out of the system, which is the
             // same kind of act as trashing a file - so the same risk, and the

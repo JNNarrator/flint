@@ -85,6 +85,30 @@ pub fn hide_raw(native: NativeWindow) -> bool {
     true
 }
 
+/// Drop any IME composition the platform still has marked on this window.
+///
+/// Hiding an `NSPanel` with `orderOut:` does not resign its first responder, so
+/// the input context can keep a preedit that the next summon would type into.
+/// Called by the controller after the Input has committed its own state.
+pub fn discard_marked_text(native: NativeWindow) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    unsafe {
+        let window = native.0 as *mut AnyObject;
+        let view: *mut AnyObject = msg_send![window, contentView];
+        if view.is_null() {
+            return false;
+        }
+        let input_context: *mut AnyObject = msg_send![view, inputContext];
+        if input_context.is_null() {
+            return false;
+        }
+        let _: () = msg_send![input_context, discardMarkedText];
+    }
+    true
+}
+
 /// Order the window back in. Call outside any GPUI borrow.
 pub fn show_raw(native: NativeWindow) -> bool {
     if !native.is_valid() {

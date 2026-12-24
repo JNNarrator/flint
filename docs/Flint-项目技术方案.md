@@ -15,7 +15,7 @@
 >
 > - **索引**：实际自建全盘 slab 索引（字符串池 + 定长记录表）+ 前缀/子串双查询路径，带 FSEvents / USN Journal 增量监听与关闭期间重放，**没有**委托 Spotlight / Everything；索引格式当前为 `FLNTSLB6`，排序含标准安装位置优先与缓存/挂载卷降权。
 > - **插件**：落地为原生 sidecar（JSON-RPC over stdio，4 字节大端长度前缀），内置文件搜索也走同一接口；WASM 沙箱与 L1 声明式插件尚未实现。
-> - **UI**：GPUI 0.3.0 + gpui-kit 1.0.0（组件优先，主题单向桥接），三档玻璃（纯色 / 毛玻璃 / 液态玻璃）；macOS 27 系统模糊已由 GPUI 0.3.0 修复。
+> - **UI**：GPUI 0.3.0 + gpui-kit 1.1.0（组件优先，主题单向桥接），三档玻璃（纯色 / 毛玻璃 / 液态玻璃）；macOS 27 系统模糊已由 GPUI 0.3.0 修复。
 > - **已落地能力**：文件/应用搜索、插件管理/分发（registry + sha256）、插件窗口、Plan/Undo 高危操作框架（已接入 `fs.trash` 与 `app.uninstall`）、剪贴板插件、检查更新与原地自更新。
 > - 当前功能、用法、构建与发布以 `README.md`、`CHANGELOG.md`、`docs/进度与问题.md` 为准。
 
@@ -323,7 +323,7 @@ flint/
 |        | <code>shell.elevate</code>                                                                   | 提权执行（UAC / 授权）                               | **极高** | ✅   | ✅   |
 | **环境** | <code>clipboard.read</code> / <code>clipboard.write</code> / <code>clipboard.watch</code>    | 剪贴板                                          | 中      | ✅   | ✅   |
 |        | <code>window.enumerate</code> / <code>window.manage</code>                                   | 窗口枚举、移动、置顶                                   | 中      | ✅   | ✅   |
-|        | <code>net.http</code>                                                                        | HTTP 请求（域名白名单）                               | 中      | ✅   | ✅   |
+|        | <code>net.http</code>                                                                        | HTTP 请求（域名白名单）                               | 高      | ✅   | ✅   |
 |        | <code>notify</code>                                                                          | 系统通知                                         | 低      | ✅   | ✅   |
 |        | <code>storage.kv</code> / <code>storage.sqlite</code>                                        | 插件私有存储                                       | 低      | ✅   | ✅   |
 | **UI** | <code>ui.list</code> / <code>ui.detail</code> / <code>ui.form</code> / <code>ui.toast</code> | 结构化 UI（宿主渲染）                                 | 低      | ✅   | ✅   |
