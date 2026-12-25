@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -454,20 +455,31 @@ impl ContentIndex {
 
 pub struct ContentPlugin {
     index: Arc<RwLock<ContentIndex>>,
+    /// False until the first pass has been published.
+    ///
+    /// A launch spends a few seconds reading the folders; a query in that
+    /// window answers nothing, and an empty list would say "this phrase is not
+    /// in any document" when the truth is "the index is not built yet".
+    ready: Arc<AtomicBool>,
 }
 
 impl ContentPlugin {
     /// Start with the cached index, then refresh it in the background.
     pub fn new(roots: Vec<PathBuf>, cache: PathBuf) -> Self {
         let index = Arc::new(RwLock::new(ContentIndex::default()));
-        spawn_indexer(index.clone(), roots, cache);
-        Self { index }
+        // Nothing to walk means nothing to wait for.
+        let ready = Arc::new(AtomicBool::new(roots.is_empty()));
+        spawn_indexer(index.clone(), roots, cache, ready.clone());
+        Self { index, ready }
     }
 
     /// A plugin over an index the caller built. Used by tests, and by any
     /// future caller that wants to control when indexing happens.
     pub fn from_index(index: Arc<RwLock<ContentIndex>>) -> Self {
-        Self { index }
+        Self {
+            index,
+            ready: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// The folders a content search reads by default.
@@ -527,6 +539,10 @@ impl Provider for ContentPlugin {
         Some("c")
     }
 
+    fn status(&self) -> Option<String> {
+        status_line(self.ready.load(Ordering::Relaxed))
+    }
+
     fn unscoped(&self) -> bool {
         // See the module comment: a keystroke must not pay for a library scan.
         false
@@ -567,7 +583,12 @@ impl Provider for ContentPlugin {
     }
 }
 
-fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: PathBuf) {
+fn spawn_indexer(
+    index: Arc<RwLock<ContentIndex>>,
+    roots: Vec<PathBuf>,
+    cache: PathBuf,
+    ready: Arc<AtomicBool>,
+) {
     tracing::info!(target: "flint::content", roots = roots.len(), "content indexer starting");
     if roots.is_empty() {
         return;
@@ -604,6 +625,7 @@ fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: P
                         "content index ready"
                     );
                     *index.write().unwrap_or_else(|error| error.into_inner()) = state.clone();
+                    ready.store(true, Ordering::Relaxed);
                 }
                 let changed = match &watch {
                     // A save names its file, so only that file is read.
@@ -640,6 +662,13 @@ fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: P
     if let Err(error) = spawned {
         tracing::warn!(target: "flint::content", %error, "content indexer did not start");
     }
+}
+
+/// What to say about the index while it is being built.
+///
+/// Split out so both branches are testable without waiting on a thread.
+fn status_line(ready: bool) -> Option<String> {
+    (!ready).then(|| "正在建立内容索引…（首次启动约 10 秒，之后随文件变化更新）".to_string())
 }
 
 /// A file the walk found, before any of it is read.
@@ -769,26 +798,507 @@ fn extract_pdf(path: &Path, size: u64) -> Option<String> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    // `pdf-extract` panics on fonts it does not know (`UniGB-UTF16-H` is
-    // common in Chinese PDFs), and a panic would take the whole indexer
-    // thread with it. One unreadable document is data, not a crash.
+    // `pdf-extract` panics on fonts it does not know, and a panic would take
+    // the whole indexer thread with it. One unreadable document is data, not a
+    // crash - and some of them can still be read, see `unicode_cmap_text`.
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pdf_extract::extract_text_from_mem(&bytes)
     }));
-    let text = match parsed {
-        Ok(Ok(text)) => text,
-        Ok(Err(_)) => return None,
-        Err(_) => {
-            tracing::warn!(
-                target: "flint::content",
-                file = %path.display(),
-                "pdf parser could not read this file; skipping"
-            );
-            return None;
+    let (text, reason) = match parsed {
+        Ok(Ok(text)) => (text, None),
+        Ok(Err(error)) => (String::new(), Some(error.to_string())),
+        Err(payload) => (String::new(), Some(panic_message(payload.as_ref()))),
+    };
+
+    let text = if text.trim().is_empty() {
+        match text_from_cmaps(&bytes) {
+            Some(recovered) if !recovered.trim().is_empty() => {
+                tracing::info!(
+                    target: "flint::content",
+                    file = %path.display(),
+                    reason = reason.as_deref().unwrap_or("no text layer"),
+                    chars = recovered.chars().count(),
+                    "pdf text recovered from its font CMaps"
+                );
+                recovered
+            }
+            _ => {
+                if let Some(reason) = &reason {
+                    tracing::warn!(
+                        target: "flint::content",
+                        file = %path.display(),
+                        %reason,
+                        "pdf parser could not read this file; skipping"
+                    );
+                }
+                return None;
+            }
         }
+    } else {
+        text
     };
     let text = cap(clean(&text));
     (!text.is_empty()).then_some(text)
+}
+
+/// Why a panic happened, for the log.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "panicked".to_string())
+}
+
+/// Text from a PDF whose fonts `pdf-extract` refuses.
+///
+/// Two encodings cover the Chinese PDFs this kept losing: `UniGB-UCS2-H` and
+/// `UniGB-UTF16-H`, where the string bytes *are* Unicode, and `Identity-H`,
+/// where the bytes are glyph ids that the font's `ToUnicode` map turns back
+/// into text. Both are read here without the font program. Everything else is
+/// skipped rather than guessed: a wrong guess would put invented words in the
+/// index, which is worse than a document that cannot be searched.
+fn text_from_cmaps(bytes: &[u8]) -> Option<String> {
+    let doc = lopdf::Document::load_mem(bytes).ok()?;
+    let mut out = String::new();
+    // One budget for the whole document: a page's own limit is not a limit if
+    // there are fifty-five pages.
+    let mut visited = Visited::default();
+    for (_, page_id) in doc.get_pages() {
+        let Ok(page) = doc.get_dictionary(page_id) else {
+            continue;
+        };
+        let Some(resources) = resources_of(&doc, page) else {
+            continue;
+        };
+        let Ok(content) = doc.get_page_content(page_id) else {
+            continue;
+        };
+        render(&doc, &content, resources, &mut out, 0, &mut visited);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// How deep a form XObject may nest before it is treated as a loop.
+const MAX_FORM_DEPTH: usize = 4;
+/// How much work the fallback may do for one document.
+///
+/// The text cap alone is not enough: a page that draws a form which draws a
+/// form produces no text but unbounded work. A real 55-page Chinese PDF did
+/// exactly that and took the test process to 1.6 GB before anyone noticed.
+const MAX_CMAP_RENDERS: usize = 1_000;
+
+fn resources_of<'a>(
+    doc: &'a lopdf::Document,
+    dict: &'a lopdf::Dictionary,
+) -> Option<&'a lopdf::Dictionary> {
+    let resources = dict.get(b"Resources").ok()?;
+    doc.dereference(resources).ok()?.1.as_dict().ok()
+}
+
+/// Walk one content stream, appending the text it draws.
+fn render(
+    doc: &lopdf::Document,
+    content: &[u8],
+    resources: &lopdf::Dictionary,
+    out: &mut String,
+    depth: usize,
+    visited: &mut Visited,
+) {
+    if depth > MAX_FORM_DEPTH
+        || visited.renders >= MAX_CMAP_RENDERS
+        || out.len() >= MAX_EXTRACTED_BYTES
+    {
+        return;
+    }
+    visited.renders += 1;
+    let fonts = fonts_of(doc, resources, visited);
+    let Ok(content) = lopdf::content::Content::decode(content) else {
+        return;
+    };
+    let mut current: Option<&Font> = None;
+    for operation in content.operations {
+        match operation.operator.as_str() {
+            "Tf" => {
+                current = operation
+                    .operands
+                    .first()
+                    .and_then(|name| name.as_name().ok())
+                    .and_then(|name| fonts.get(String::from_utf8_lossy(name).as_ref()));
+            }
+            "Tj" | "'" | "\"" => {
+                if let Some(font) = current
+                    && let Some(text) = operation
+                        .operands
+                        .last()
+                        .and_then(|value| value.as_str().ok())
+                {
+                    font.decode(text, out);
+                }
+            }
+            "TJ" => {
+                if let Some(font) = current
+                    && let Some(items) = operation
+                        .operands
+                        .last()
+                        .and_then(|value| value.as_array().ok())
+                {
+                    for item in items {
+                        match item.as_str() {
+                            Ok(text) => font.decode(text, out),
+                            // The numbers in a TJ array are kerning, not text.
+                            Err(_) => out.push(' '),
+                        }
+                    }
+                }
+            }
+            "Td" | "TD" | "T*" | "ET" => out.push(' '),
+            "Do" => {
+                if let Some(name) = operation.operands.first().and_then(|value| value.as_name().ok())
+                    && let Some((id, content, resources)) = form(doc, resources, name)
+                    // The same form twice is one piece of text, and a form that
+                    // draws itself is not a page at all.
+                    && visited.forms.insert(id)
+                {
+                    render(doc, &content, resources, out, depth + 1, visited);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What one document's fallback has already done.
+#[derive(Default)]
+struct Visited {
+    forms: std::collections::HashSet<lopdf::ObjectId>,
+    /// Parsed fonts, by object id. The same font is used by every page, and
+    /// its `ToUnicode` map is the expensive part.
+    fonts: std::collections::HashMap<lopdf::ObjectId, Font>,
+    renders: usize,
+}
+
+/// A form XObject's id, content stream and resources.
+fn form<'a>(
+    doc: &'a lopdf::Document,
+    resources: &'a lopdf::Dictionary,
+    name: &[u8],
+) -> Option<(lopdf::ObjectId, Vec<u8>, &'a lopdf::Dictionary)> {
+    let xobjects = resources.get(b"XObject").ok()?;
+    let (_, xobjects) = doc.dereference(xobjects).ok()?;
+    let xobjects = xobjects.as_dict().ok()?;
+    let (id, object) = doc.dereference(xobjects.get(name).ok()?).ok()?;
+    let stream = object.as_stream().ok()?;
+    if !stream
+        .dict
+        .get(b"Subtype")
+        .ok()?
+        .as_name()
+        .ok()?
+        .eq_ignore_ascii_case(b"Form")
+    {
+        return None;
+    }
+    let content = stream.decompressed_content().ok()?;
+    Some((
+        id?,
+        content,
+        resources_of(doc, &stream.dict).unwrap_or(resources),
+    ))
+}
+
+/// How one font's strings turn into text.
+#[derive(Clone, Default)]
+struct Font {
+    /// `Uni*UTF16*` / `Uni*UCS2*`: the bytes are already Unicode.
+    unicode: bool,
+    /// One code to its text: `beginbfchar`, and the array form of
+    /// `beginbfrange`.
+    chars: std::collections::HashMap<u16, Vec<u16>>,
+    /// A run of codes counted up from one base. Kept as a rule, never as
+    /// 65,536 entries: a CJK `ToUnicode` map is mostly these, and
+    /// materialising them is what took a test process to 1.5 GB.
+    ranges: Vec<(u16, u16, u32)>,
+}
+
+impl Font {
+    fn decode(&self, bytes: &[u8], out: &mut String) {
+        if out.len() >= MAX_EXTRACTED_BYTES {
+            return;
+        }
+        if self.unicode {
+            out.push_str(&utf16_string(bytes));
+            return;
+        }
+        for pair in bytes.as_chunks::<2>().0 {
+            let code = u16::from_be_bytes(*pair);
+            if let Some(units) = self.chars.get(&code) {
+                out.extend(
+                    char::decode_utf16(units.iter().copied())
+                        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+                );
+                continue;
+            }
+            // Later rules win, so the last range that covers the code answers.
+            if let Some(&(first, _, base)) = self
+                .ranges
+                .iter()
+                .rev()
+                .find(|(first, last, _)| code >= *first && code <= *last)
+            {
+                let offset = (code - first) as u32;
+                if let Some(character) = char::from_u32(base + offset) {
+                    out.push(character);
+                }
+            }
+        }
+    }
+}
+
+fn fonts_of(
+    doc: &lopdf::Document,
+    resources: &lopdf::Dictionary,
+    visited: &mut Visited,
+) -> std::collections::HashMap<String, Font> {
+    let mut fonts = std::collections::HashMap::new();
+    let Some(dict) = resources
+        .get(b"Font")
+        .ok()
+        .and_then(|fonts| doc.dereference(fonts).ok())
+        .and_then(|(_, fonts)| fonts.as_dict().ok())
+    else {
+        return fonts;
+    };
+    for (name, value) in dict.iter() {
+        let Some((id, font)) = doc
+            .dereference(value)
+            .ok()
+            .and_then(|(id, font)| Some((id?, font.as_dict().ok()?)))
+        else {
+            continue;
+        };
+        let parsed = match visited.fonts.get(&id) {
+            Some(font) => font.clone(),
+            None => {
+                let font = parse_font(doc, font);
+                visited.fonts.insert(id, font.clone());
+                font
+            }
+        };
+        fonts.insert(String::from_utf8_lossy(name).to_string(), parsed);
+    }
+    fonts
+}
+
+fn parse_font(doc: &lopdf::Document, font: &lopdf::Dictionary) -> Font {
+    let mut parsed = Font::default();
+    let mut unicode = false;
+    let encoding = font
+        .get(b"Encoding")
+        .ok()
+        .and_then(|encoding| doc.dereference(encoding).ok())
+        .map(|(_, encoding)| encoding);
+    match encoding {
+        Some(lopdf::Object::Name(name)) => {
+            let name = String::from_utf8_lossy(name);
+            unicode = name.contains("UTF16") || name.contains("UCS2");
+        }
+        // An embedded CMap is written in the same grammar as `ToUnicode`.
+        Some(lopdf::Object::Stream(stream)) => {
+            if let Ok(content) = stream.decompressed_content() {
+                parsed = parse_cmap(&content);
+            }
+        }
+        _ => {}
+    }
+    if !unicode
+        && parsed.chars.is_empty()
+        && parsed.ranges.is_empty()
+        && let Some(lopdf::Object::Stream(stream)) = font
+            .get(b"ToUnicode")
+            .ok()
+            .and_then(|map| doc.dereference(map).ok())
+            .map(|(_, map)| map)
+        && let Ok(content) = stream.decompressed_content()
+    {
+        parsed = parse_cmap(&content);
+    }
+    parsed.unicode = unicode;
+    parsed
+}
+
+/// Read a `ToUnicode` CMap: `beginbfchar` pairs and `beginbfrange` runs.
+///
+/// Ranges stay ranges. A `UniGB-UCS2-H` document can carry `<0000> <FFFF>`
+/// rules, and expanding them into one entry per code is how a 1.6 MB PDF cost
+/// gigabytes.
+fn parse_cmap(bytes: &[u8]) -> Font {
+    /// Enough for any real map; a document that needs more is guessing.
+    const MAX_RANGES: usize = 4_096;
+
+    let mut map = Font::default();
+    let text = String::from_utf8_lossy(bytes);
+    let mut tokens = tokens(&text).into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::Word("beginbfchar") => loop {
+                match (tokens.next(), tokens.next()) {
+                    (Some(Token::Hex(source)), Some(Token::Hex(destination))) => {
+                        if let Some(code) = code_of(&source) {
+                            map.chars.insert(code, utf16_units(&destination));
+                        }
+                    }
+                    (Some(Token::Word("endbfchar")), _) | (None, _) => break,
+                    (_, None) => break,
+                    _ => {}
+                }
+            },
+            Token::Word("beginbfrange") => {
+                // `endbfrange` is a word, not a hex string, so it ends the
+                // `while` on its own.
+                while let Some(Token::Hex(first)) = tokens.next() {
+                    let (Some(Token::Hex(last)), Some(target)) = (tokens.next(), tokens.next())
+                    else {
+                        break;
+                    };
+                    let (Some(first), Some(last)) = (code_of(&first), code_of(&last)) else {
+                        continue;
+                    };
+                    match target {
+                        Token::Hex(destination) => {
+                            if map.ranges.len() >= MAX_RANGES {
+                                continue;
+                            }
+                            let base =
+                                utf16_units(&destination).first().copied().unwrap_or(0) as u32;
+                            map.ranges.push((first, last, base));
+                        }
+                        Token::Open => {
+                            // One destination per code, in order.
+                            let mut code = first;
+                            loop {
+                                match tokens.next() {
+                                    Some(Token::Hex(destination)) => {
+                                        map.chars.insert(code, utf16_units(&destination));
+                                        code = code.saturating_add(1);
+                                    }
+                                    Some(Token::Close) | None => break,
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+enum Token<'a> {
+    Hex(Vec<u8>),
+    Word(&'a str),
+    Open,
+    Close,
+}
+
+/// Split a CMap into hex strings, brackets and words. Comments (`%`) run to
+/// the end of the line, as they do in PostScript.
+fn tokens(text: &str) -> Vec<Token<'_>> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            byte if byte.is_ascii_whitespace() => index += 1,
+            b'%' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'<' => {
+                let start = index + 1;
+                let end = text[start..]
+                    .find('>')
+                    .map(|at| start + at)
+                    .unwrap_or(bytes.len());
+                found.push(Token::Hex(hex_bytes(&text[start..end])));
+                index = (end + 1).min(bytes.len());
+            }
+            b'>' => {
+                // The end of a dictionary (`>>`). Not a token this reader
+                // uses, but it has to be consumed: a stray `>` that stayed put
+                // was an infinite loop that filled memory with empty tokens.
+                index += 1;
+            }
+            b'[' => {
+                found.push(Token::Open);
+                index += 1;
+            }
+            b']' => {
+                found.push(Token::Close);
+                index += 1;
+            }
+            _ => {
+                let start = index;
+                while index < bytes.len()
+                    && !bytes[index].is_ascii_whitespace()
+                    && !matches!(bytes[index], b'<' | b'>' | b'[' | b']' | b'%')
+                {
+                    index += 1;
+                }
+                if index == start {
+                    // A delimiter with no word after it. Step over it rather
+                    // than looping on it.
+                    index += 1;
+                }
+                found.push(Token::Word(&text[start..index]));
+            }
+        }
+    }
+    found
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|byte| byte.is_ascii_hexdigit())
+        .collect();
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+            let low = pair
+                .get(1)
+                .map(|byte| (*byte as char).to_digit(16).unwrap_or(0) as u8)
+                .unwrap_or(0);
+            high << 4 | low
+        })
+        .collect()
+}
+
+fn code_of(bytes: &[u8]) -> Option<u16> {
+    Some(match bytes.len() {
+        1 => bytes[0] as u16,
+        2 => u16::from_be_bytes([bytes[0], bytes[1]]),
+        _ => return None,
+    })
+}
+
+fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
+        .collect()
+}
+
+fn utf16_string(bytes: &[u8]) -> String {
+    String::from_utf16_lossy(&utf16_units(bytes))
 }
 
 fn extract_docx(path: &Path) -> Option<String> {
@@ -1268,6 +1778,113 @@ mod tests {
             .collect();
         assert_eq!(order, vec!["newest.md", "middle.md"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_status_line_explains_a_build() {
+        let text = status_line(false).expect("a build has something to say");
+        assert!(text.contains("索引"), "got {text:?}");
+        assert!(status_line(true).is_none(), "a ready index stays quiet");
+    }
+
+    #[test]
+    fn a_plugin_with_no_folders_is_ready_at_once() {
+        // Nothing to walk means nothing to wait for; a permanent "building"
+        // line on a machine without those folders would be a lie.
+        let plugin = ContentPlugin::new(Vec::new(), temp("ready-none").join("cache.bin"));
+        assert!(plugin.status().is_none());
+    }
+
+    #[test]
+    fn a_plugin_becomes_ready_after_its_first_pass() {
+        let dir = temp("ready");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "status words").unwrap();
+        let plugin = ContentPlugin::new(vec![dir.clone()], dir.join("cache.bin"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while plugin.status().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(plugin.status().is_none(), "the first pass should be done");
+        assert_eq!(plugin.query(&Query::new("status"), 10).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_payload_becomes_a_reason() {
+        let payload =
+            std::panic::catch_unwind(|| panic!("unsupported encoding {}", "UniGB-UTF16-H"))
+                .unwrap_err();
+        // `as_ref()` matters: passing the `Box` itself would downcast as a
+        // `Box`, and every reason would read "panicked".
+        assert_eq!(
+            panic_message(payload.as_ref()),
+            "unsupported encoding UniGB-UTF16-H"
+        );
+    }
+
+    #[test]
+    fn a_cmap_is_read_without_expanding_its_ranges() {
+        // The `>>` used to be neither consumed nor skipped: the reader looped
+        // forever, pushing an empty token each round until memory ran out.
+        let tokenised = tokens("<< /Type /XObject >> beginbfchar <0001> <004E> endbfchar");
+        assert!(tokenised.len() < 12, "got {} tokens", tokenised.len());
+
+        let map = parse_cmap(b"beginbfchar <0001> <004E> endbfchar");
+        assert_eq!(map.chars.get(&1).cloned(), Some(vec![0x004E]));
+
+        // A counted-up range answers by arithmetic, not by 65,536 entries.
+        let map = parse_cmap(b"beginbfrange <0010> <0012> <0041> endbfrange");
+        assert!(map.chars.is_empty());
+        assert_eq!(map.ranges, vec![(0x10, 0x12, 0x41)]);
+        let mut text = String::new();
+        map.decode(&[0x00, 0x11], &mut text);
+        assert_eq!(text, "B");
+
+        // The array form names each destination.
+        let map = parse_cmap(b"beginbfrange <0002> <0003> [<4E2D> <6587>] endbfrange");
+        let mut text = String::new();
+        map.decode(&[0x00, 0x02, 0x00, 0x03], &mut text);
+        assert_eq!(text, "中文");
+
+        // The whole code space in one rule stays one rule.
+        let map = parse_cmap(b"beginbfrange <0000> <FFFF> <4E00> endbfrange");
+        assert_eq!(map.ranges.len(), 1);
+        assert!(map.chars.is_empty());
+    }
+
+    #[test]
+    fn a_unicode_cmap_font_is_read_as_utf16() {
+        // `UniGB-UCS2-H` and friends: the bytes are the code points.
+        let font = Font {
+            unicode: true,
+            ..Default::default()
+        };
+        let mut text = String::new();
+        font.decode(&[0x4E, 0x2D, 0x65, 0x87], &mut text);
+        assert_eq!(text, "中文");
+    }
+
+    /// Ask one PDF what the indexer makes of it, fallback included:
+    /// `FLINT_PDF=/path cargo test -p flint-plugin-content probe_pdf -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs FLINT_PDF"]
+    fn probe_pdf() {
+        let Ok(path) = std::env::var("FLINT_PDF") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match extract_pdf(&path, size) {
+            Some(text) => println!(
+                "OK {} chars: {:?}",
+                text.chars().count(),
+                text.chars().take(160).collect::<String>()
+            ),
+            None => println!("NO TEXT"),
+        }
     }
 
     /// The real folders, for numbers rather than assertions:

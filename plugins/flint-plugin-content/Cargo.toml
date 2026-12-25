@@ -14,4 +14,7 @@ memchr.workspace = true
 notify = "8"
 tracing.workspace = true
 pdf-extract = "0.12.1"
+# Already in the tree through `pdf-extract`; read directly for the PDFs whose
+# fonts it refuses (see `text_from_cmaps`).
+lopdf = "0.42"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }

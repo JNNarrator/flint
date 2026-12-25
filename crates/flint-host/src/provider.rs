@@ -51,6 +51,17 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// A line to show under the search box while this provider is the active
+    /// scope, when it has something to explain about its own answer.
+    ///
+    /// The content search spends the first seconds after a launch building its
+    /// index, and "no results" during that window is a lie. `None` - the
+    /// default, and what every other provider returns - means "nothing to
+    /// say".
+    fn status(&self) -> Option<String> {
+        None
+    }
+
     /// Describe one item in depth, for the second-level pane.
     ///
     /// Returning `None` means "this provider has nothing more to say", which is

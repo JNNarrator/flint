@@ -960,6 +960,13 @@ impl LauncherView {
         )
     }
 
+    /// The active scope's own status line, when it has one.
+    fn scope_status(&self) -> Option<String> {
+        self.scope
+            .as_ref()
+            .and_then(|scope| self.host.plugin_status(&scope.provider))
+    }
+
     /// Entering the plugin manager: show the cached registry at once, then
     /// refresh it from GitHub in the background.
     fn enter_plugins_page(&mut self) {
@@ -1372,6 +1379,11 @@ impl LauncherView {
         } else {
             0.0
         };
+        let status = if self.scope_status().is_some() {
+            SCOPE_ROW_HEIGHT
+        } else {
+            0.0
+        };
         let strip = if self.state.strip_pages().is_empty() {
             0.0
         } else {
@@ -1383,6 +1395,7 @@ impl LauncherView {
             + strip
             + notice
             + scope
+            + status
             + body
             + self.action_panel_height()
             + FOOTER_HEIGHT
@@ -2050,6 +2063,21 @@ impl Render for LauncherView {
         }
         if let Some(scope_row) = scope_row {
             list_column = list_column.child(scope_row);
+        }
+        // A scope that is still working says so. The content index takes a few
+        // seconds on a launch, and an empty list during that window reads as
+        // "that phrase is in no document".
+        if let Some(status) = self.scope_status() {
+            list_column = list_column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(SCOPE_ROW_HEIGHT))
+                    .px(px(INPUT_PADDING_X))
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child(status),
+            );
         }
         let list_column = list_column.child(list);
 
@@ -5262,6 +5290,9 @@ struct LauncherListDelegate {
     /// Whether the search box is empty, so the empty state can say "start
     /// typing" instead of "no matches".
     input_empty: bool,
+    /// The active scope's status line, if it has one. When it does, the list
+    /// is empty *because* of that status, so the empty state says nothing.
+    status: Option<String>,
     /// Whether any visible row has a caption. When none do, the column is not
     /// reserved at all, so a plain result list keeps the full width for its
     /// title.
@@ -5285,6 +5316,7 @@ impl LauncherListDelegate {
                     sections: Vec::new(),
                     positions: Vec::new(),
                     input_empty: true,
+                    status: None,
                     show_caption: false,
                     theme: Theme::dark(),
                 },
@@ -5315,6 +5347,7 @@ impl LauncherListDelegate {
             }
         }
         self.input_empty = view.state.input.is_empty();
+        self.status = view.scope_status();
         self.theme = view.state.theme();
         self.selected = self.position_of(view.state.selected);
         self.selected
@@ -5486,6 +5519,10 @@ impl ListDelegate for LauncherListDelegate {
     ) -> impl IntoElement {
         let label = if self.input_empty {
             "输入以开始搜索"
+        } else if self.status.is_some() {
+            // The line above already says why the list is empty; "no matches"
+            // here would contradict it.
+            ""
         } else {
             "没有匹配项"
         };

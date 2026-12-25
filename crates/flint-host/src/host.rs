@@ -455,6 +455,13 @@ impl Host {
         self.plugins.list()
     }
 
+    /// What the provider with this id wants to say about itself right now, for
+    /// the line under the search box. Cheap enough for the render path: it is
+    /// a flag read, not a query.
+    pub fn plugin_status(&self, id: &str) -> Option<String> {
+        self.registry.get(id)?.status()
+    }
+
     pub fn plugin_dir(&self) -> Option<&Path> {
         self.plugins.plugin_dir()
     }
