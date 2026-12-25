@@ -35,27 +35,32 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --workspace --features flint-app/gui 2>&1 | tee test.log
+          cargo test --workspace --features flint-app/gui 2>&1 \
+            | sed -e 's/\x1b\[[0-9;]*m//g' | tee test.log
 
       - name: Clippy
         shell: bash
         run: |
           set -o pipefail
-          cargo clippy --workspace --all-targets --features flint-app/gui --message-format=short -- -D warnings 2>&1 | tee clippy.log
+          cargo clippy --workspace --all-targets --features flint-app/gui --message-format=short -- -D warnings 2>&1 \
+            | sed -e 's/\x1b\[[0-9;]*m//g' | tee clippy.log
 
       # Job logs need a token to read; annotations do not. Surface the failing
       # lines so a red Windows job can be diagnosed from the API alone.
       - name: Failure details
         if: failure()
+        continue-on-error: true
         shell: bash
         run: |
           for f in test.log clippy.log; do
-            [ -f "$f" ] || continue
-            grep -E "^(error|warning|failures:|---- |test result: FAILED)" "$f" \
-              | head -12 | while IFS= read -r line; do
-              echo "::error::$f: $line"
-            done
+            if [ -f "$f" ]; then
+              grep -E "^(error|warning|failures:|---- |test result: FAILED)" "$f" \
+                | head -12 | while IFS= read -r line; do
+                echo "::error::$f: $line"
+              done
+            fi
           done
+          true
           exit 0
 
   # The registry index is generated from the TOML files. A pull request that
