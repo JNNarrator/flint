@@ -1,6 +1,6 @@
 # 借鉴 Lumen 的分阶段计划（P0–P3）
 
-> 状态：P0 已完成（2026-12-24），P1–P3 待做；完成记录见 `docs/进度与问题.md`。
+> 状态：P0 / P1 / P2 已完成（2026-12-24 ~ 12-25）；P3 已用真实索引基准评估，**未触发，搁置**（见 `docs/技术验证报告.md` A13）。完成记录见 `docs/进度与问题.md`。
 > 来源：<https://github.com/Surfire/Lumen>，本地克隆 commit `c364195`，版本 `v0.14.1`。
 > 已读源码：`docs/ARCHITECTURE.md`、`docs/BENCHMARK.md`、`src/name_soa.rs`、`src/name_fast.rs`、`src/query.rs`、`src/ffi.rs`、`src/content.rs`、`src/filter_policy.rs`、`src/scope_paths.rs`、`src/watch/resume.rs`、`src/platform.rs`、`crates/lumen-domain/src/{search_fusion,frecency,window_layout,update_envelope}.rs`、`app/{LauncherEngine,PanelGeometryController,LumenApp}.swift`。
 
@@ -213,6 +213,8 @@ Lumen 的性能来自机制组合，不是单点优化：**名称 SoA 热索引 
 ## 5. P3：确认瓶颈后再做
 
 **mmap SoA / 内存档位 / SIMD 名称扫描**
+
+> **2026-12-25 结论：未触发。** 真实索引 774k 条 / 99 MB，release 下 full query p95 9.2 ms、单字符 `a` 9.2 ms（`docs/技术验证报告.md` A13）。距「1M 条 >300 MB」差一个量级，延迟也在 60fps 预算内。要再压，先调 `candidate_cap`（40k 固定值），不是换数据结构。
 
 - **触发条件**：P0-1 基线显示 `SlabIndex` 的 RSS 或 `load` 已成为瓶颈（例如 1M 条 >300 MB，或冷启动 load >300 ms）。没有数字就不动。
 - **做法**：快照 mmap 只读 + 列式存储 + generation 增量；按物理内存分档（≤8 GB 用更小预算）。
