@@ -29,7 +29,11 @@ jobs:
       # The gui feature is included on purpose: it is the code path that ships,
       # and leaving it out of CI is how a platform-specific break reaches users.
       - name: Build
-        run: cargo build --workspace --all-targets --features flint-app/gui
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-targets --features flint-app/gui 2>&1 \
+            | sed -e 's/\x1b\[[0-9;]*m//g' | tee build.log
 
       - name: Test
         shell: bash
@@ -52,7 +56,7 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          for f in test.log clippy.log; do
+          for f in build.log test.log clippy.log; do
             if [ -f "$f" ]; then
               grep -E "^(error|warning|failures:|---- |test result: FAILED)" "$f" \
                 | head -12 | while IFS= read -r line; do
