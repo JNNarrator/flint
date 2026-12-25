@@ -323,14 +323,19 @@ mod tests {
             index.finalize();
         }
         let plugin = plugin_with(index);
-        let target = std::path::Path::new("/Users/me/docs/alpha-2.txt");
-        plugin.frecency.lock().unwrap().touch(target, unix_now());
+        // Build the key the way the index does (`dir.join(name)`), so the
+        // separator is whatever this platform uses: a hard-coded
+        // "/Users/me/docs/alpha-2.txt" never equals the joined path on
+        // Windows, and the tie then looks unbroken.
+        let target = std::path::Path::new("/Users/me/docs").join("alpha-2.txt");
+        plugin.frecency.lock().unwrap().touch(&target, unix_now());
+        let expected = target.display().to_string();
 
         let items = plugin.query(&Query::new("alpha"), 10);
         assert_eq!(items.len(), 2);
         assert_eq!(
             items[0].path.as_deref(),
-            Some("/Users/me/docs/alpha-2.txt"),
+            Some(expected.as_str()),
             "the opened file breaks the tie"
         );
     }
