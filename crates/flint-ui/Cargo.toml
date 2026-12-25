@@ -13,6 +13,7 @@ flint-protocol.workspace = true
 flint-core.workspace = true
 flint-host.workspace = true
 flint-plugin-files.workspace = true
+flint-plugin-content.workspace = true
 flint-platform.workspace = true
 flint-config.workspace = true
 anyhow.workspace = true

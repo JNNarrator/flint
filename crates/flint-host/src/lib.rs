@@ -30,6 +30,7 @@ pub mod self_update;
 pub mod sha256;
 pub mod sidecar;
 pub mod update;
+pub mod update_envelope;
 
 pub use audit::{AuditLog, AuditRecord};
 pub use confirm::{CONFIRM_TIMEOUT, ConfirmationRequest, Confirmer};

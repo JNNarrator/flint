@@ -147,7 +147,10 @@ impl Engine {
                     .filter(|p| p.id() == scope.provider)
                     .collect(),
             ),
-            None => (raw.to_lowercase(), snapshot),
+            None => (
+                raw.to_lowercase(),
+                snapshot.into_iter().filter(|p| p.unscoped()).collect(),
+            ),
         };
 
         if needle.is_empty() {
@@ -583,6 +586,40 @@ mod tests {
         let result = engine.search(&Query::new("x"));
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].source.as_deref(), Some("ok"));
+    }
+
+    /// A provider that only answers inside its own keyword scope.
+    struct ScopedOnly(&'static str);
+
+    impl Provider for ScopedOnly {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn keyword(&self) -> Option<&str> {
+            Some(self.0)
+        }
+        fn unscoped(&self) -> bool {
+            false
+        }
+        fn query(&self, _query: &Query, _limit: usize) -> Vec<LauncherItem> {
+            vec![LauncherItem::new(1, "content hit").source(self.0)]
+        }
+    }
+
+    #[test]
+    fn a_scoped_only_provider_stays_out_of_the_global_list() {
+        let engine = engine_with(vec![
+            Arc::new(Fixed("files", 1.0)),
+            Arc::new(ScopedOnly("content")),
+        ]);
+
+        let global = engine.search(&Query::new("x"));
+        assert_eq!(global.items.len(), 1, "content must not join every query");
+        assert_eq!(global.items[0].source.as_deref(), Some("files"));
+
+        let scoped = engine.search(&Query::new("content x"));
+        assert_eq!(scoped.items.len(), 1);
+        assert_eq!(scoped.items[0].source.as_deref(), Some("content"));
     }
 
     struct Recording(std::sync::Arc<std::sync::Mutex<Option<u64>>>);

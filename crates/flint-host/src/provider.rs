@@ -40,6 +40,17 @@ pub trait Provider: Send + Sync {
     /// every keystroke and must not do IO that can be done at startup.
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem>;
 
+    /// Whether this provider contributes to a query that is not narrowed by a
+    /// keyword.
+    ///
+    /// Most providers do. A content search does not: scanning a library costs
+    /// milliseconds per keystroke, and the global list is for names. It
+    /// answers only in its own scope (`c invoice`), which is also why it can
+    /// never push a name result out of the top rows.
+    fn unscoped(&self) -> bool {
+        true
+    }
+
     /// Describe one item in depth, for the second-level pane.
     ///
     /// Returning `None` means "this provider has nothing more to say", which is

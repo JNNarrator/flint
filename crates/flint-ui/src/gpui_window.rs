@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use flint_config::{Action, Keymap};
 use flint_core::SlabIndex;
 use flint_host::{Engine, Host};
+use flint_plugin_content::ContentPlugin;
 use flint_plugin_files::FilesPlugin;
 use flint_protocol::ActionKind;
 use gpui::{
@@ -595,6 +596,16 @@ impl LauncherView {
                     return;
                 }
                 if let Ok(release) = flint_host::update::fetch_latest() {
+                    // Verification before the check is recorded: a rejected
+                    // release should be retried next launch, not forgotten
+                    // for a day.
+                    let release = match flint_host::update::check_release(release, &data_dir) {
+                        Ok(release) => release,
+                        Err(error) => {
+                            tracing::warn!(target: "flint", %error, "update check failed");
+                            return;
+                        }
+                    };
                     let _ = flint_host::update::record_check(&data_dir);
                     match flint_host::update::compare(env!("CARGO_PKG_VERSION"), &release) {
                         Ok(outcome) => {
@@ -629,6 +640,10 @@ impl LauncherView {
         )));
         host.registry()
             .register(Arc::new(FilesPlugin::new(index, frecency.clone())));
+        // Content search reads the usual document folders in the background.
+        // It answers only under `c `, so this does not touch global queries.
+        host.registry()
+            .register(Arc::new(ContentPlugin::new(ContentPlugin::default_roots())));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()

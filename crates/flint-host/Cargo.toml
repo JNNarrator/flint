@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 base64.workspace = true
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
 flint-protocol.workspace = true
 flint-platform.workspace = true
@@ -18,3 +19,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+hex = "0.4"

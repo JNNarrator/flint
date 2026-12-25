@@ -33,6 +33,10 @@ pub enum UpdateError {
     NoAsset(String),
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     Checksum { expected: String, actual: String },
+    #[error("signed update rejected: {0}")]
+    Signed(#[from] crate::update_envelope::Error),
+    #[error("the signed metadata does not cover {0}")]
+    UnsignedAsset(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -91,6 +95,10 @@ pub struct Release {
     pub html_url: String,
     #[serde(default)]
     pub assets: Vec<ReleaseAsset>,
+    /// The verified signed payload, when [`check_release`] accepted one.
+    /// Never comes from the feed: it is only set after a signature check.
+    #[serde(skip)]
+    pub signed: Option<crate::update_envelope::Payload>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +153,18 @@ impl Release {
     pub fn checksums(&self) -> Option<&ReleaseAsset> {
         self.assets.iter().find(|asset| asset.name == "SHA256SUMS")
     }
+
+    /// The signed metadata asset, if this release publishes one.
+    pub fn envelope(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == crate::update_envelope::ENVELOPE_ASSET)
+    }
+
+    /// The signed hash for one asset, when the release was verified.
+    pub fn signed_sha256(&self, asset: &str) -> Option<&str> {
+        self.signed.as_ref()?.sha256_for(asset)
+    }
 }
 
 /// The outcome of a check.
@@ -177,6 +197,60 @@ pub fn compare(current: &str, release: &Release) -> Result<Outcome, UpdateError>
     } else {
         Outcome::UpToDate { current }
     })
+}
+
+/// Check the release's signed metadata, if it publishes any.
+///
+/// A release without an envelope, or a build without a public key, is left
+/// alone: that is the pre-signing path, and refusing to update because a key
+/// was not configured would strand everyone. A release *with* an envelope is
+/// verified before it is offered, and a bad one is refused.
+pub fn check_release(release: Release, data_dir: &std::path::Path) -> Result<Release, UpdateError> {
+    match crate::update_envelope::UPDATE_PUBKEY_X963 {
+        Some(pubkey) => check_release_with(release, data_dir, &pubkey),
+        None => {
+            if release.envelope().is_some() {
+                tracing::warn!(
+                    target: "flint",
+                    "release publishes signed metadata, but this build has no release key; using SHA256SUMS"
+                );
+            }
+            Ok(release)
+        }
+    }
+}
+
+fn check_release_with(
+    mut release: Release,
+    data_dir: &std::path::Path,
+    pubkey: &[u8],
+) -> Result<Release, UpdateError> {
+    let Some(asset) = release.envelope() else {
+        return Ok(release);
+    };
+
+    let text = flint_platform::fetch::text(&asset.browser_download_url)?;
+    let envelope: crate::update_envelope::Envelope = serde_json::from_str(&text)
+        .map_err(|error| UpdateError::Parse(format!("signed metadata: {error}")))?;
+    let stored = crate::update_envelope::stored_seq(data_dir);
+    let payload = crate::update_envelope::verify(&envelope, pubkey, stored)?;
+
+    // The signature covers the version too; it must agree with the tag the
+    // feed advertised, or the two were not published together.
+    let signed_version = Version::parse(&payload.version)
+        .ok_or_else(|| UpdateError::Parse(format!("signed version {:?}", payload.version)))?;
+    if Some(signed_version) != release.version() {
+        return Err(UpdateError::Parse(format!(
+            "signed metadata says {}, the release says {}",
+            payload.version, release.tag_name
+        )));
+    }
+
+    if let Err(error) = crate::update_envelope::remember_seq(data_dir, envelope.seq) {
+        tracing::warn!(target: "flint", %error, "could not remember the update sequence");
+    }
+    release.signed = Some(payload);
+    Ok(release)
 }
 
 /// Ask GitHub what the newest release is.
@@ -243,6 +317,28 @@ fn download_asset(
         return Err(error.into());
     }
 
+    // A verified envelope is stronger than the checksum file next to the
+    // installer: it is the one hash an attacker cannot rewrite.
+    if release.signed.is_some() {
+        let Some(expected) = release.signed_sha256(&asset.name) else {
+            let _ = std::fs::remove_file(&path);
+            return Err(UpdateError::UnsignedAsset(asset.name.clone()));
+        };
+        let bytes = std::fs::read(&path)?;
+        let actual = crate::sha256::hex_digest(&bytes);
+        if actual != expected {
+            let _ = std::fs::remove_file(&path);
+            return Err(UpdateError::Checksum {
+                expected: expected.to_string(),
+                actual,
+            });
+        }
+        return Ok(Downloaded {
+            path,
+            verified: true,
+        });
+    }
+
     let mut verified = false;
     if let Some(checksums) = release.checksums() {
         let text = flint_platform::fetch::text(&checksums.browser_download_url)?;
@@ -297,7 +393,7 @@ pub fn is_due(data_dir: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
-    fn release(tag: &str, assets: &[(&str, &str)]) -> Release {
+    fn release_with(tag: &str, assets: &[(&str, &str)]) -> Release {
         Release {
             tag_name: tag.to_string(),
             name: String::new(),
@@ -311,6 +407,7 @@ mod tests {
                     size: 1,
                 })
                 .collect(),
+            signed: None,
         }
     }
 
@@ -344,7 +441,7 @@ mod tests {
 
     #[test]
     fn a_newer_tag_is_reported_as_available() {
-        match compare("1.3.0", &release("v1.3.1", &[])).unwrap() {
+        match compare("1.3.0", &release_with("v1.3.1", &[])).unwrap() {
             Outcome::Available { latest, .. } => assert_eq!(latest.to_string(), "1.3.1"),
             other => panic!("expected an update, got {other:?}"),
         }
@@ -355,18 +452,18 @@ mod tests {
         // Running a newer build than the published one - a local development
         // build - must not be told to update backwards.
         assert!(matches!(
-            compare("1.3.0", &release("v1.3.0", &[])).unwrap(),
+            compare("1.3.0", &release_with("v1.3.0", &[])).unwrap(),
             Outcome::UpToDate { .. }
         ));
         assert!(matches!(
-            compare("1.4.0", &release("v1.3.0", &[])).unwrap(),
+            compare("1.4.0", &release_with("v1.3.0", &[])).unwrap(),
             Outcome::UpToDate { .. }
         ));
     }
 
     #[test]
     fn the_platform_asset_is_chosen_per_os() {
-        let release = release(
+        let release = release_with(
             "v1.3.1",
             &[
                 ("Flint-1.3.1.dmg", "https://example/dmg"),
@@ -394,7 +491,7 @@ mod tests {
 
     #[test]
     fn the_self_update_archive_is_chosen_per_os() {
-        let release = release(
+        let release = release_with(
             "v1.4.0",
             &[
                 ("Flint-1.4.0.dmg", "https://example/dmg"),
@@ -416,9 +513,13 @@ mod tests {
 
     #[test]
     fn a_release_without_checksums_says_so() {
-        assert!(release("v1.3.1", &[("a.dmg", "u")]).checksums().is_none());
         assert!(
-            release("v1.3.1", &[("SHA256SUMS", "u")])
+            release_with("v1.3.1", &[("a.dmg", "u")])
+                .checksums()
+                .is_none()
+        );
+        assert!(
+            release_with("v1.3.1", &[("SHA256SUMS", "u")])
                 .checksums()
                 .is_some()
         );
@@ -459,7 +560,7 @@ mod tests {
         let sums = dir.join("SHA256SUMS");
         std::fs::write(&sums, format!("{hash}  Flint-1.4.0.dmg\n")).unwrap();
 
-        let release = release(
+        let release = release_with(
             "v1.4.0",
             &[
                 (
@@ -488,7 +589,7 @@ mod tests {
         let sums = dir.join("SHA256SUMS");
         std::fs::write(&sums, format!("{}  Flint-1.4.0.dmg\n", "0".repeat(64))).unwrap();
 
-        let release = release(
+        let release = release_with(
             "v1.4.0",
             &[
                 (
@@ -502,6 +603,173 @@ mod tests {
         let error = download_installer(&release, "macos-aarch64", &out).unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"), "{error}");
         assert!(!out.join("Flint-1.4.0.dmg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // --- signed metadata ---------------------------------------------------
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+
+    fn signing_key() -> SigningKey {
+        SigningKey::from_slice(&[7u8; 32]).expect("a valid scalar")
+    }
+
+    fn pubkey() -> Vec<u8> {
+        signing_key()
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn file_url(path: &std::path::Path) -> String {
+        format!("file://{}", path.display())
+    }
+
+    /// Write a signed envelope covering `assets` and return its path.
+    fn envelope_file(
+        dir: &std::path::Path,
+        version: &str,
+        assets: &[(&str, &str)],
+        seq: u64,
+    ) -> std::path::PathBuf {
+        let payload = serde_json::json!({
+            "version": version,
+            "assets": assets
+                .iter()
+                .map(|(name, sha256)| serde_json::json!({ "name": name, "sha256": sha256 }))
+                .collect::<Vec<_>>(),
+        });
+        let bytes = payload.to_string();
+        let signature: Signature = signing_key().sign(bytes.as_bytes());
+        let envelope = serde_json::json!({
+            "schema": crate::update_envelope::SCHEMA,
+            "seq": seq,
+            "payload_b64": STANDARD.encode(bytes.as_bytes()),
+            "sig_p256_b64": STANDARD.encode(signature.to_bytes()),
+        });
+        let path = dir.join("update.json");
+        std::fs::write(&path, envelope.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_signed_release_is_verified_and_its_sequence_remembered() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let envelope = envelope_file(&dir, "1.4.0", &[("Flint-1.4.0.dmg", "abc")], 3);
+
+        let release = release_with("v1.4.0", &[("update.json", &file_url(&envelope))]);
+        let checked = check_release_with(release, &dir, &pubkey()).unwrap();
+        assert!(checked.signed.is_some());
+        assert_eq!(checked.signed_sha256("Flint-1.4.0.dmg"), Some("abc"));
+        assert_eq!(crate::update_envelope::stored_seq(&dir), 3);
+
+        // The same envelope again is a replay: the sequence must move forward.
+        let release = release_with("v1.4.0", &[("update.json", &file_url(&envelope))]);
+        let error = check_release_with(release, &dir, &pubkey()).unwrap_err();
+        assert!(error.to_string().contains("not newer"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_signed_version_that_disagrees_with_the_tag_is_refused() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let envelope = envelope_file(&dir, "1.3.0", &[], 1);
+
+        let release = release_with("v1.4.0", &[("update.json", &file_url(&envelope))]);
+        let error = check_release_with(release, &dir, &pubkey()).unwrap_err();
+        assert!(
+            error.to_string().contains("signed metadata says"),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsigned_release_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-none-{}", std::process::id()));
+        let release = release_with("v1.4.0", &[("SHA256SUMS", "https://example/sums")]);
+        let checked = check_release(release, &dir).unwrap();
+        assert!(checked.signed.is_none());
+    }
+
+    #[test]
+    fn a_download_uses_the_signed_hash() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = b"installer bytes";
+        let installer = dir.join("Flint-1.4.0.dmg");
+        std::fs::write(&installer, payload).unwrap();
+        let hash = crate::sha256::hex_digest(payload);
+
+        let mut release = release_with("v1.4.0", &[("Flint-1.4.0.dmg", &file_url(&installer))]);
+        release.signed = Some(crate::update_envelope::Payload {
+            version: "1.4.0".into(),
+            assets: vec![crate::update_envelope::PayloadAsset {
+                name: "Flint-1.4.0.dmg".into(),
+                sha256: hash,
+            }],
+        });
+
+        let out = dir.join("out");
+        let downloaded = download_installer(&release, "macos-aarch64", &out).unwrap();
+        assert!(downloaded.verified);
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), payload);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tampered_installer_fails_the_signed_hash() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = dir.join("Flint-1.4.0.dmg");
+        std::fs::write(&installer, b"installer bytes").unwrap();
+
+        let mut release = release_with("v1.4.0", &[("Flint-1.4.0.dmg", &file_url(&installer))]);
+        release.signed = Some(crate::update_envelope::Payload {
+            version: "1.4.0".into(),
+            assets: vec![crate::update_envelope::PayloadAsset {
+                name: "Flint-1.4.0.dmg".into(),
+                sha256: "0".repeat(64),
+            }],
+        });
+
+        let out = dir.join("out");
+        let error = download_installer(&release, "macos-aarch64", &out).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert!(!out.join("Flint-1.4.0.dmg").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_asset_missing_from_the_signed_metadata_is_refused() {
+        let dir = std::env::temp_dir().join(format!("flint-signed-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let installer = dir.join("Flint-1.4.0.dmg");
+        std::fs::write(&installer, b"installer bytes").unwrap();
+
+        let mut release = release_with("v1.4.0", &[("Flint-1.4.0.dmg", &file_url(&installer))]);
+        release.signed = Some(crate::update_envelope::Payload {
+            version: "1.4.0".into(),
+            assets: Vec::new(),
+        });
+
+        let out = dir.join("out");
+        let error = download_installer(&release, "macos-aarch64", &out).unwrap_err();
+        assert!(error.to_string().contains("does not cover"), "{error}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

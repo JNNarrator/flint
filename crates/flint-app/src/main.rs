@@ -358,6 +358,9 @@ fn cmd_update(download: bool, install: bool) -> Result<()> {
     println!("当前版本 {current}");
 
     let release = flint_host::update::fetch_latest()?;
+    // A release that publishes signed metadata is verified before it is
+    // offered; a bad one fails here rather than at install time.
+    let release = flint_host::update::check_release(release, &platform::data_dir())?;
     let outcome = flint_host::update::compare(current, &release)?;
 
     let (_current, _latest, release) = match outcome {
