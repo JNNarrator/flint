@@ -78,13 +78,45 @@ fn curl(args: &[&str], max_time: &str) -> Result<std::process::Output, FetchErro
     if output.status.success() {
         Ok(output)
     } else {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(FetchError::Failed(if message.is_empty() {
-            format!("curl exited with {}", output.status)
-        } else {
-            message
-        }))
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(FetchError::Failed(describe(&stderr, output.status)))
     }
+}
+
+/// Turn curl's report into something a person can act on.
+///
+/// `curl: (22) The requested URL returned error: 503` in a panel is not an
+/// explanation; "服务器暂时不可用（HTTP 503）" is. The exit codes curl uses for
+/// the cases a launcher actually hits are spelled out; anything else keeps
+/// curl's own words rather than pretending to know.
+fn describe(stderr: &str, status: std::process::ExitStatus) -> String {
+    if let Some(code) = http_code(stderr) {
+        return match code {
+            500..=599 => format!("服务器暂时不可用（HTTP {code}）"),
+            404 => "服务器上找不到这个文件（HTTP 404）".to_string(),
+            401 | 403 => format!("服务器拒绝访问（HTTP {code}）"),
+            _ => format!("服务器返回 HTTP {code}"),
+        };
+    }
+    match status.code() {
+        // 6: could not resolve host, 7: could not connect, 28: timed out,
+        // 35: TLS handshake failed.
+        Some(6) => "域名解析失败（检查网络或代理）".to_string(),
+        Some(7) => "连不上服务器（检查网络或代理）".to_string(),
+        Some(28) => "连接超时".to_string(),
+        Some(35) => "TLS 握手失败（证书或代理）".to_string(),
+        _ if stderr.is_empty() => format!("curl exited with {status}"),
+        _ => stderr.to_string(),
+    }
+}
+
+/// The HTTP status curl reports on failure, e.g. `(22) ... error: 503`.
+fn http_code(stderr: &str) -> Option<u16> {
+    let tail = stderr.rsplit_once("returned error: ")?.1;
+    tail.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|digits| !digits.is_empty())
+        .and_then(|digits| digits.parse().ok())
 }
 
 /// Fetch a small file into memory. For the index, which is a few kilobytes.
@@ -101,4 +133,23 @@ pub fn to_file(url: &str, dest: &Path) -> Result<(), FetchError> {
     let dest = dest.to_string_lossy().into_owned();
     curl(&["--output", dest.as_str(), url], DOWNLOAD_MAX_TIME)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_http_failure_is_named() {
+        assert_eq!(
+            http_code("curl: (22) The requested URL returned error: 503"),
+            Some(503)
+        );
+        assert_eq!(
+            http_code("curl: (22) The requested URL returned error: 404"),
+            Some(404)
+        );
+        assert_eq!(http_code("curl: (7) Failed to connect"), None);
+        assert_eq!(http_code(""), None);
+    }
 }

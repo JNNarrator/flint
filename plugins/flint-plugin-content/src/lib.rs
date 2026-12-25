@@ -15,8 +15,9 @@
 //! and cloud placeholders are skipped rather than downloaded or half-indexed.
 //!
 //! The index is cached on disk with each file's `(size, mtime)`, so a restart
-//! only re-reads what changed. A refresh runs at startup and every ten
-//! minutes.
+//! only re-reads what changed. A refresh runs at startup, whenever one of the
+//! folders changes, and every ten minutes as a backstop for a watcher that
+//! misses something.
 //!
 //! # Privacy
 //!
@@ -33,6 +34,7 @@ use flint_host::Provider;
 use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
 mod store;
+mod watch;
 
 pub const PLUGIN_ID: &str = "dev.flint.content";
 
@@ -43,12 +45,24 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
 /// How much text one PDF / Office document may contribute.
 const MAX_EXTRACTED_BYTES: usize = 256 * 1024;
-/// Total text held in memory. Beyond this the index stops, keeping startup and
-/// RSS bounded; raise it deliberately rather than by accident.
+/// Total text a full pass will fill. Beyond this the walk stops, keeping
+/// startup and RSS bounded; raise it deliberately rather than by accident.
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Ceiling for text after edits.
+///
+/// A full pass fills the base cap exactly, which leaves no room at all: without
+/// slack, editing a document to be one byte longer would be ignored and that
+/// file would stay stale until the next restart. Replacements only ever touch
+/// documents that are already counted (each bounded by `MAX_EXTRACTED_BYTES`),
+/// so twice the base is still a small, explicit number.
+const MAX_TEXT_BYTES: usize = MAX_TOTAL_BYTES * 2;
 const MAX_DOCS: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 const REINDEX_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// How often the cache may be rewritten. Refreshes happen per save now, and
+/// the cache is 16 MB: writing it on every one would be pure disk churn. The
+/// in-memory index is always current - only a restart reads this file.
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Extensions read as plain text.
 const TEXT_EXTENSIONS: &[&str] = &[
@@ -128,9 +142,14 @@ pub struct SearchHit {
     index: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ContentIndex {
     docs: Vec<Doc>,
+    /// Where each document sits in `docs`, so a watcher event is a lookup
+    /// rather than a scan.
+    positions: HashMap<PathBuf, usize>,
+    /// Text held, the number the budget is spent from.
+    total: usize,
 }
 
 impl ContentIndex {
@@ -146,6 +165,7 @@ impl ContentIndex {
     /// costs a `stat` per file rather than a re-read of every PDF. Returns
     /// whether anything was added, removed or re-extracted.
     pub(crate) fn refresh(roots: &[PathBuf], previous: Vec<Doc>) -> (Self, bool) {
+        let started = std::time::Instant::now();
         let mut cached: HashMap<PathBuf, Doc> = previous
             .into_iter()
             .map(|doc| (doc.path.clone(), doc))
@@ -155,6 +175,7 @@ impl ContentIndex {
         let mut changed = false;
         let mut reused = 0usize;
         let mut extracted = 0usize;
+        let mut skipped = 0usize;
 
         for root in roots {
             if !root.is_dir() {
@@ -230,6 +251,13 @@ impl ContentIndex {
                     }
 
                     let Some(text) = extract(&path, &extension, size) else {
+                        // Remember the failure as "no text". A PDF this parser
+                        // cannot read (a Chinese font encoding it does not
+                        // know) would otherwise be parsed again on every
+                        // refresh - seconds of CPU, for nothing, on each save
+                        // in the folder.
+                        docs.push(Doc::new(path, size, modified, String::new()));
+                        skipped += 1;
                         changed = true;
                         continue;
                     };
@@ -251,18 +279,131 @@ impl ContentIndex {
             target: "flint::content",
             reused,
             extracted,
+            skipped,
             removed,
+            took_ms = started.elapsed().as_millis() as u64,
             "content refresh"
         );
-        (Self { docs }, changed)
+        let mut index = Self {
+            docs,
+            ..Default::default()
+        };
+        index.reindex();
+        (index, changed)
     }
 
+    /// Rebuild the path lookup and the byte count after a full pass.
+    fn reindex(&mut self) {
+        self.positions.clear();
+        self.positions.extend(
+            self.docs
+                .iter()
+                .enumerate()
+                .map(|(index, doc)| (doc.path.clone(), index)),
+        );
+        self.total = self.docs.iter().map(|doc| doc.text.len()).sum();
+    }
+
+    /// Update only the files a watcher named.
+    ///
+    /// A full pass costs seconds on a real Documents folder - tens of thousands
+    /// of `readdir` calls - which is fine once at startup and far too much on
+    /// every save. A save names its file, so only that file is read; anything
+    /// that no longer exists stops being an answer.
+    ///
+    /// Returns whether the index changed.
+    pub(crate) fn apply(&mut self, paths: &[PathBuf]) -> bool {
+        let mut changed = false;
+        let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        for path in paths {
+            if !seen.insert(path.as_path()) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let indexable = !name.starts_with('.')
+                && extension_of(name).is_some_and(|extension| is_indexable(&extension));
+            let existing = self.positions.get(path).copied();
+            // Anything that is not a file the index keeps stops answering.
+            let usable = indexable
+                && path
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && !is_placeholder(&metadata));
+            if !usable {
+                tracing::debug!(target: "flint::content", path = %path.display(), "apply: not usable");
+                if let Some(index) = existing {
+                    self.remove_at(index);
+                    changed = true;
+                }
+                continue;
+            }
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            let size = metadata.len();
+            let modified = modified_seconds(&metadata);
+            if let Some(index) = existing
+                && self.docs[index].size == size
+                && self.docs[index].modified == modified
+            {
+                tracing::debug!(target: "flint::content", path = %path.display(), "apply: unchanged");
+                continue;
+            }
+            let extension = extension_of(name).unwrap_or_default();
+            // A refused file is remembered with no text: retrying a PDF the
+            // parser cannot read on every save would cost seconds each time.
+            let text = extract(path, &extension, size).unwrap_or_default();
+            let held = existing.map_or(0, |index| self.docs[index].text.len());
+            if text.len() > MAX_TEXT_BYTES.saturating_sub(self.total.saturating_sub(held)) {
+                tracing::debug!(target: "flint::content", path = %path.display(), total = self.total, held, new = text.len(), "apply: over budget");
+                continue;
+            }
+            let doc = Doc::new(path.clone(), size, modified, text);
+            match existing {
+                Some(index) => {
+                    self.total = self.total - held + doc.text.len();
+                    self.docs[index] = doc;
+                }
+                None if self.docs.len() < MAX_DOCS => {
+                    self.total += doc.text.len();
+                    self.docs.push(doc);
+                    self.positions.insert(path.clone(), self.docs.len() - 1);
+                }
+                None => continue,
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Drop one document, keeping the path lookup correct for the one that
+    /// `swap_remove` moved into its place.
+    fn remove_at(&mut self, index: usize) {
+        let doc = self.docs.swap_remove(index);
+        self.total -= doc.text.len();
+        self.positions.remove(&doc.path);
+        if let Some(moved) = self.docs.get(index) {
+            self.positions.insert(moved.path.clone(), index);
+        }
+    }
+
+    /// Documents that carry text, which is what a query can match.
+    ///
+    /// The cache also remembers files that were looked at and refused (binary,
+    /// oversized, a PDF this parser cannot read) so they are not re-read on
+    /// every refresh; those are not part of the answer to anything.
     pub fn len(&self) -> usize {
-        self.docs.len()
+        self.docs.iter().filter(|doc| !doc.text.is_empty()).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty()
+        self.docs.iter().all(|doc| doc.text.is_empty())
+    }
+
+    /// Entries the cache holds, including the ones that were refused.
+    pub fn known(&self) -> usize {
+        self.docs.len()
     }
 
     /// Rank documents by how well they answer `needle`.
@@ -433,21 +574,64 @@ fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: P
         .spawn(move || {
             // Start from the cache: unchanged files are not read again, so the
             // first refresh after a restart is a walk plus a `stat` each.
-            let mut previous = store::load(&cache).unwrap_or_default();
+            let mut state =
+                ContentIndex::refresh(&roots, store::load(&cache).unwrap_or_default()).0;
+            // The folders say when to look; without a watcher the loop still
+            // polls, just ten minutes at a time.
+            let watch = watch::ChangeWatch::new(&roots);
+            let mut saved_at: Option<std::time::Instant> = None;
+            // `Some(changed)` means "the index moved and has to be published";
+            // the first pass always does.
+            let mut pending = Some(true);
             loop {
-                let (built, changed) = ContentIndex::refresh(&roots, std::mem::take(&mut previous));
-                if changed {
-                    store::save_quietly(&cache, &built.docs);
+                if let Some(changed) = pending.take()
+                    && changed
+                {
+                    let save =
+                        saved_at.is_none_or(|at: std::time::Instant| at.elapsed() >= SAVE_INTERVAL);
+                    if save {
+                        store::save_quietly(&cache, &state.docs);
+                        saved_at = Some(std::time::Instant::now());
+                    }
+                    tracing::info!(
+                        target: "flint::content",
+                        docs = state.len(),
+                        known = state.known(),
+                        save,
+                        "content index ready"
+                    );
+                    *index.write().unwrap_or_else(|error| error.into_inner()) = state.clone();
                 }
-                tracing::info!(
-                    target: "flint::content",
-                    docs = built.len(),
-                    changed,
-                    "content index ready"
-                );
-                previous = built.docs.clone();
-                *index.write().unwrap_or_else(|error| error.into_inner()) = built;
-                std::thread::sleep(REINDEX_INTERVAL);
+                let changed = match &watch {
+                    // A save names its file, so only that file is read.
+                    Some(watch) => match watch.wait(REINDEX_INTERVAL) {
+                        Some(paths) => {
+                            tracing::debug!(
+                                target: "flint::content",
+                                paths = paths.len(),
+                                "content change"
+                            );
+                            state.apply(&paths)
+                        }
+                        // The timer: a full pass, in case the watcher missed
+                        // something (a network volume, an event the kernel
+                        // dropped).
+                        None => {
+                            let (fresh, changed) =
+                                ContentIndex::refresh(&roots, std::mem::take(&mut state.docs));
+                            state = fresh;
+                            changed
+                        }
+                    },
+                    None => {
+                        std::thread::sleep(REINDEX_INTERVAL);
+                        let (fresh, changed) =
+                            ContentIndex::refresh(&roots, std::mem::take(&mut state.docs));
+                        state = fresh;
+                        changed
+                    }
+                };
+                pending = Some(changed);
             }
         });
     if let Err(error) = spawned {
@@ -788,7 +972,15 @@ mod tests {
     use std::io::Write;
 
     fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("flint-content-{}-{name}", std::process::id()))
+        // The test harness may run a test more than once in one process (it
+        // does for these), so the folder carries a counter as well as the pid:
+        // two instances sharing a path would delete each other's files.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "flint-content-{}-{serial}-{name}",
+            std::process::id()
+        ))
     }
 
     fn index_with(name: &str, files: &[(&str, &str)]) -> ContentIndex {
@@ -929,6 +1121,73 @@ mod tests {
     }
 
     // --- caching ----------------------------------------------------------
+
+    #[test]
+    fn a_save_is_applied_without_walking_the_folder() {
+        let dir = temp("apply");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("first.md"), "old words").unwrap();
+        let (mut index, _) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+
+        // A new file, named by the watcher.
+        let added = dir.join("second.md");
+        std::fs::write(&added, "zebra appears here").unwrap();
+        assert!(index.apply(std::slice::from_ref(&added)));
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.search("zebra", 10).len(), 1);
+
+        // The same file again: nothing moved, so nothing is read.
+        assert!(!index.apply(std::slice::from_ref(&added)));
+
+        // Content changes, size and mtime move with it.
+        std::fs::write(&added, "the lion left and a giraffe arrived").unwrap();
+        assert!(index.apply(std::slice::from_ref(&added)));
+        assert_eq!(index.search("zebra", 10).len(), 0);
+        assert_eq!(index.search("giraffe", 10).len(), 1);
+
+        // Deleting it stops it answering.
+        std::fs::remove_file(&added).unwrap();
+        assert!(index.apply(std::slice::from_ref(&added)));
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.search("giraffe", 10).len(), 0);
+    }
+
+    #[test]
+    fn an_apply_ignores_paths_the_index_never_wanted() {
+        let dir = temp("apply-noise");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept.md"), "words").unwrap();
+        let (mut index, _) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+
+        std::fs::write(dir.join("photo.png"), b"\x89PNG").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        let noise = [dir.join("photo.png"), dir.join(".env"), dir.join("gone")];
+        assert!(!index.apply(&noise), "none of these is a document");
+        assert_eq!(index.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_document_is_not_parsed_again() {
+        let dir = temp("unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not a PDF at all: the parser refuses it.
+        std::fs::write(dir.join("broken.pdf"), b"this is not a pdf").unwrap();
+
+        let (first, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+        assert!(changed);
+        // The file is remembered with no text, so the decision is cached...
+        assert_eq!(first.len(), 0, "nothing searchable came out of it");
+        assert_eq!(first.known(), 1, "but the file is remembered");
+        assert!(first.docs[0].text.is_empty());
+
+        // ...and the next refresh reuses it instead of parsing it again.
+        let (second, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), first.docs);
+        assert!(!changed, "an unreadable file must not be retried");
+        assert_eq!(second.known(), 1);
+    }
 
     #[test]
     fn a_refresh_reuses_unchanged_files() {

@@ -21,7 +21,9 @@ pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 6
 pub enum ClientError {
     #[error("{0}")]
     Registry(#[from] RegistryError),
-    #[error("{0}")]
+    // Transparent: the fetch error already says what went wrong, and anyhow
+    // would otherwise print the same sentence twice ("Error: ... Caused by: ...").
+    #[error(transparent)]
     Network(#[from] flint_platform::fetch::FetchError),
     #[error("{0}")]
     Package(#[from] PackageError),
@@ -41,30 +43,67 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 
 /// The index, from cache when it is fresh.
 pub fn index(data_dir: &Path, refresh: bool) -> Result<Index, ClientError> {
+    index_with(data_dir, refresh, flint_platform::fetch::text).map(|(index, _)| index)
+}
+
+/// The index, preferring a fresh fetch and falling back to the cached copy.
+///
+/// A 503 or a dead link is not a reason to show an empty plugin list when
+/// yesterday's copy is sitting in the data directory. The second value says
+/// the list is stale, and why, so the caller can say so instead of pretending
+/// the fetch worked.
+pub fn index_or_cached(data_dir: &Path) -> Result<(Index, Option<String>), ClientError> {
+    index_with(data_dir, true, flint_platform::fetch::text)
+}
+
+fn index_with(
+    data_dir: &Path,
+    refresh: bool,
+    fetch: impl Fn(&str) -> Result<String, flint_platform::fetch::FetchError>,
+) -> Result<(Index, Option<String>), ClientError> {
     let path = cache_path(data_dir);
 
-    if !refresh
-        && let Ok(metadata) = std::fs::metadata(&path)
-        && let Ok(modified) = metadata.modified()
-        && modified.elapsed().unwrap_or(CACHE_TTL) < CACHE_TTL
-        && let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(index) = serde_json::from_str::<Index>(&text)
-    {
-        return Ok(index);
+    if !refresh && let Some(index) = fresh_cache(&path) {
+        return Ok((index, None));
     }
 
-    let text = flint_platform::fetch::text(&index_url())?;
-    // Parse before caching: a truncated download must not become tomorrow's
-    // cached index.
-    let index: Index = serde_json::from_str(&text)
-        .map_err(|error| ClientError::Invalid(format!("the index is not valid JSON: {error}")))?;
-    index.validate()?;
-
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    match fetch(&index_url()) {
+        Ok(text) => {
+            // Parse before caching: a truncated download must not become
+            // tomorrow's cached index.
+            let index: Index = serde_json::from_str(&text).map_err(|error| {
+                ClientError::Invalid(format!("the index is not valid JSON: {error}"))
+            })?;
+            index.validate()?;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, &text);
+            Ok((index, None))
+        }
+        Err(error) => match read_cache(&path) {
+            Some(index) => Ok((index, Some(error.to_string()))),
+            None => Err(ClientError::Network(error)),
+        },
     }
-    let _ = std::fs::write(&path, &text);
-    Ok(index)
+}
+
+/// The cached index when it is young enough to trust without asking.
+fn fresh_cache(path: &Path) -> Option<Index> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    if modified.elapsed().unwrap_or(CACHE_TTL) >= CACHE_TTL {
+        return None;
+    }
+    read_cache(path)
+}
+
+/// The cached index, however old. Only used when the network said no.
+fn read_cache(path: &Path) -> Option<Index> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let index: Index = serde_json::from_str(&text).ok()?;
+    index.validate().ok()?;
+    Some(index)
 }
 
 /// A search hit with this platform's availability already resolved, so the
@@ -133,7 +172,7 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{Asset, PROTOCOL, SCHEMA};
+    use crate::registry::{Asset, Index, PROTOCOL, SCHEMA};
     use flint_protocol::Capability;
     use std::io::Write;
 
@@ -183,6 +222,38 @@ mod tests {
                 sha256: sha.to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_still_answers_from_the_cache() {
+        let dir = base("fallback");
+        let cached = Index {
+            entries: vec![entry(
+                "file:///nowhere",
+                &"a".repeat(64),
+                flint_platform::platform_key(),
+            )],
+        };
+        std::fs::write(cache_path(&dir), serde_json::to_string(&cached).unwrap()).unwrap();
+
+        // A server that answers 503.
+        let failed = |_: &str| {
+            Err(flint_platform::fetch::FetchError::Failed(
+                "服务器暂时不可用（HTTP 503）".to_string(),
+            ))
+        };
+        let (index, warning) =
+            index_with(&dir, true, failed).expect("the cache is still an answer");
+        assert_eq!(index.entries.len(), 1);
+        assert!(warning.unwrap().contains("503"));
+
+        // With nothing cached, the network error is the answer.
+        let empty = base("fallback-none");
+        let error = index_with(&empty, true, failed).unwrap_err();
+        assert!(error.to_string().contains("503"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

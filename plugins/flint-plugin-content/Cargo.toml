@@ -10,6 +10,8 @@ repository.workspace = true
 flint-protocol.workspace = true
 flint-host.workspace = true
 memchr.workspace = true
+# The document folders say when to re-index; the same crate the name index uses.
+notify = "8"
 tracing.workspace = true
 pdf-extract = "0.12.1"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }

@@ -306,8 +306,7 @@ pub struct LauncherView {
     registry_index: Option<flint_host::registry::Index>,
     /// A registry fetch running off the main thread. `manual` marks a `U`
     /// press, which reports success; an automatic refresh stays quiet.
-    registry_rx:
-        Option<std::sync::mpsc::Receiver<(bool, Result<flint_host::registry::Index, String>)>>,
+    registry_rx: Option<std::sync::mpsc::Receiver<RegistryFetch>>,
     /// When the last registry fetch finished, for the refresh throttle.
     registry_fetched_at: Option<std::time::Instant>,
     /// Message from the last failed registry refresh. Kept on the page (not
@@ -991,7 +990,9 @@ impl LauncherView {
         let (tx, rx) = std::sync::mpsc::channel();
         self.registry_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = flint_host::registry_client::index(&data_dir, true)
+            // A failed fetch still answers with the cached list, and says so:
+            // a 503 should not empty the plugin manager.
+            let result = flint_host::registry_client::index_or_cached(&data_dir)
                 .map_err(|error| error.to_string());
             let _ = tx.send((manual, result));
         });
@@ -1656,11 +1657,19 @@ impl Render for LauncherView {
                     .min_h(px(0.0))
                     .child(div().flex_1().min_h(px(0.0)).child(List::new(state)));
                 if let Some(error) = &self.registry_error {
-                    let shown: String = error.chars().take(72).collect();
-                    let ellipsis = if error.chars().count() > 72 {
+                    let shown: String = error.chars().take(60).collect();
+                    let ellipsis = if error.chars().count() > 60 {
                         "…"
                     } else {
                         ""
+                    };
+                    // Say which list is on screen: the cached one is still
+                    // usable, and pretending the fetch worked would be worse
+                    // than the 503 itself.
+                    let rest = if self.registry_index.is_some() {
+                        "（显示的是缓存）· 按 U 重试"
+                    } else {
+                        " · 按 U 重试"
                     };
                     body = body.child(
                         div()
@@ -1670,7 +1679,7 @@ impl Render for LauncherView {
                             .px(px(INPUT_PADDING_X))
                             .text_size(px(10.5))
                             .text_color(color(theme.accent))
-                            .child(format!("无法获取最新列表：{shown}{ellipsis} · 按 U 重试")),
+                            .child(format!("无法获取最新列表：{shown}{ellipsis}{rest}")),
                     );
                 }
                 body.into_any_element()
@@ -5201,6 +5210,14 @@ impl LauncherView {
     }
 }
 
+/// What a background registry fetch sends back: whether `U` asked for it, and
+/// either the index (plus a warning when it is the cached copy) or why the
+/// fetch failed.
+type RegistryFetch = (
+    bool,
+    Result<(flint_host::registry::Index, Option<String>), String>,
+);
+
 /// One launcher result row, snapshotted for the kit List so rendering never
 /// has to read the launcher state back out of an entity.
 #[derive(Clone)]
@@ -6464,11 +6481,15 @@ fn controller_tick(
             state.view.update(cx, |view, cx| {
                 view.registry_fetched_at = Some(std::time::Instant::now());
                 match result {
-                    Ok(index) => {
+                    Ok((index, stale)) => {
                         view.registry_index = Some(index);
-                        view.registry_error = None;
+                        view.registry_error = stale;
                         if manual {
-                            view.notify("已拉取最新插件列表");
+                            view.notify(if view.registry_error.is_some() {
+                                "拉取失败，显示的是缓存"
+                            } else {
+                                "已拉取最新插件列表"
+                            });
                         }
                     }
                     Err(error) => {

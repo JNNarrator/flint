@@ -1765,6 +1765,7 @@ dependencies = [
  "flint-host",
  "flint-protocol",
  "memchr",
+ "notify 8.2.2",
  "pdf-extract",
  "tracing",
  "zip",
