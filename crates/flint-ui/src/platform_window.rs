@@ -32,8 +32,6 @@ unsafe extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
-    fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
-    fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
     fn GetCursorPos(lp_point: *mut Point) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
     fn GetAsyncKeyState(vkey: i32) -> i16;
@@ -48,12 +46,6 @@ const HWND_NOTOPMOST: *mut c_void = -2isize as *mut c_void;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
-/// Extended window style index.
-const GWL_EXSTYLE: i32 = -20;
-/// Makes the window appear as a separate taskbar button, even if it belongs
-/// to the same process as the launcher. Without this, all windows of the
-/// process share one taskbar button.
-const WS_EX_APPWINDOW: isize = 0x00040000;
 /// Left mouse button virtual key code.
 const VK_LBUTTON: i32 = 0x01;
 
