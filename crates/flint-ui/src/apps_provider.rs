@@ -164,10 +164,14 @@ impl Provider for AppsProvider {
     }
 
     fn detail(&self, item: &LauncherItem) -> Option<Detail> {
-        let aumid = item.path.as_deref()?.strip_prefix(APPS_FOLDER)?;
+        let path = item.path.clone()?;
+        let aumid = path.strip_prefix(APPS_FOLDER)?.to_string();
         Some(
             Detail::new(item.title.clone())
                 .subtitle("商店应用 · 由 Windows 启动")
+                // The pane resolves the icon from this path, the same one the
+                // row already asked for - so it is usually a cache hit.
+                .path(path)
                 .field("应用标识", aumid)
                 .action(Action::primary("open", "打开", ActionKind::Open)),
         )
