@@ -642,8 +642,10 @@ impl LauncherView {
             .register(Arc::new(FilesPlugin::new(index, frecency.clone())));
         // Content search reads the usual document folders in the background.
         // It answers only under `c `, so this does not touch global queries.
-        host.registry()
-            .register(Arc::new(ContentPlugin::new(ContentPlugin::default_roots())));
+        host.registry().register(Arc::new(ContentPlugin::new(
+            ContentPlugin::default_roots(),
+            flint_platform::data_dir().join("content-index.bin"),
+        )));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()

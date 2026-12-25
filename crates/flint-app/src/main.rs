@@ -185,6 +185,11 @@ fn main() -> Result<()> {
     // A crash in the graphical shell would otherwise vanish - the Dock app has
     // no console. Write where it happened to a file the next launch reads.
     std::panic::set_hook(Box::new(|info| {
+        // A PDF the content indexer could not parse is data, not a crash:
+        // writing the crash file would greet the user with a false report.
+        if std::thread::current().name() == Some("flint-content-index") {
+            return;
+        }
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))

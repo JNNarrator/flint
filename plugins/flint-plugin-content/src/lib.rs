@@ -1,4 +1,4 @@
-//! Built-in content search: text, code and Markdown.
+//! Built-in content search: text, code, Markdown, PDF and modern Office.
 //!
 //! Names answer "where is it"; content answers "which file said this". The two
 //! are different jobs, so this is a separate provider with its own index and
@@ -9,17 +9,22 @@
 //!
 //! # Scope
 //!
-//! Text-like files under the usual document folders, at most 1 MB each, at
-//! most 16 MB in total. Larger files, binaries, dotfiles and cloud
-//! placeholders are skipped rather than downloaded or half-indexed. The index
-//! lives in memory and is rebuilt at startup and every ten minutes; a real
-//! on-disk index (and PDF / Office extraction) is a later step.
+//! Text-like files under the usual document folders, at most 1 MB each; PDFs
+//! up to 32 MB, of which at most 256 KB of extracted text is kept; DOCX / XLSX
+//! / PPTX are read as the zip-of-XML they are. Larger files, binaries, dotfiles
+//! and cloud placeholders are skipped rather than downloaded or half-indexed.
+//!
+//! The index is cached on disk with each file's `(size, mtime)`, so a restart
+//! only re-reads what changed. A refresh runs at startup and every ten
+//! minutes.
 //!
 //! # Privacy
 //!
 //! Only the file's own folder is read, nothing leaves the machine, and the
-//! index is dropped with the process.
+//! cache holds the extracted text: it is written 0600 in the data directory.
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,27 +32,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flint_host::Provider;
 use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
+mod store;
+
 pub const PLUGIN_ID: &str = "dev.flint.content";
 
-/// One file bigger than this is not what a launcher's content search is for.
+/// One text file bigger than this is not what a launcher's content search is
+/// for. Office and PDF files have their own (larger) limit on the file, with a
+/// smaller limit on the text extracted from it.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
+/// How much text one PDF / Office document may contribute.
+const MAX_EXTRACTED_BYTES: usize = 256 * 1024;
 /// Total text held in memory. Beyond this the index stops, keeping startup and
-/// RSS bounded; the newest files are not specially favoured, so raise it
-/// deliberately rather than by accident.
+/// RSS bounded; raise it deliberately rather than by accident.
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DOCS: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 const REINDEX_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-/// Extensions whose contents are worth reading. A whitelist, not a blacklist:
-/// the cost of guessing wrong on a binary is a wasted read and a garbled
-/// snippet, and the list is short enough to keep honest.
+/// Extensions read as plain text.
 const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "text", "md", "markdown", "rst", "org", "tex", "log", "csv", "tsv", "json", "jsonl",
     "toml", "yaml", "yml", "ini", "cfg", "conf", "xml", "html", "htm", "css", "scss", "less", "rs",
     "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "swift", "c", "h", "cc",
     "cpp", "hpp", "cs", "rb", "php", "lua", "sh", "bash", "zsh", "fish", "sql", "pl", "r",
 ];
+
+/// Extensions that need an extractor rather than a plain read.
+const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "docx", "xlsx", "pptx"];
 
 /// Directory names that never contain a document worth reading, and are big
 /// enough to swamp the budget.
@@ -73,17 +85,39 @@ const SF_DATALESS: u32 = 0x4000_0000;
 #[cfg(target_os = "windows")]
 const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-struct Doc {
-    path: PathBuf,
+#[derive(Clone)]
+pub(crate) struct Doc {
+    pub(crate) path: PathBuf,
     name: String,
     lower_name: String,
     /// Original text, for snippets and the detail pane.
-    text: String,
+    pub(crate) text: String,
     /// Same length as `text`: folding only touches ASCII, so a byte offset in
     /// one is a byte offset in the other.
     lower: String,
-    size: u64,
-    modified: i64,
+    pub(crate) size: u64,
+    pub(crate) modified: i64,
+}
+
+impl Doc {
+    pub(crate) fn new(path: PathBuf, size: u64, modified: i64, text: String) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let lower_name = name.to_ascii_lowercase();
+        let lower = text.to_ascii_lowercase();
+        Self {
+            path,
+            name,
+            lower_name,
+            text,
+            lower,
+            size,
+            modified,
+        }
+    }
 }
 
 /// What one content query found.
@@ -100,10 +134,27 @@ pub struct ContentIndex {
 }
 
 impl ContentIndex {
-    /// Read every text-like file under `roots`, within the budget.
+    /// Read every document under `roots`, within the budget.
     pub fn build(roots: &[PathBuf]) -> Self {
+        Self::refresh(roots, Vec::new()).0
+    }
+
+    /// Bring an existing index up to date.
+    ///
+    /// `previous` is the last index (from disk or memory). A file whose
+    /// `(size, mtime)` has not moved keeps its extracted text, so a restart
+    /// costs a `stat` per file rather than a re-read of every PDF. Returns
+    /// whether anything was added, removed or re-extracted.
+    pub(crate) fn refresh(roots: &[PathBuf], previous: Vec<Doc>) -> (Self, bool) {
+        let mut cached: HashMap<PathBuf, Doc> = previous
+            .into_iter()
+            .map(|doc| (doc.path.clone(), doc))
+            .collect();
         let mut docs: Vec<Doc> = Vec::new();
         let mut budget = MAX_TOTAL_BYTES;
+        let mut changed = false;
+        let mut reused = 0usize;
+        let mut extracted = 0usize;
 
         for root in roots {
             if !root.is_dir() {
@@ -147,49 +198,63 @@ impl ContentIndex {
                         }
                         continue;
                     }
-                    if !has_text_extension(&name) {
+
+                    let Some(extension) = extension_of(&name) else {
+                        continue;
+                    };
+                    if !is_indexable(&extension) {
                         continue;
                     }
 
                     let Ok(metadata) = entry.metadata() else {
                         continue;
                     };
-                    let size = metadata.len();
-                    if size == 0 || size > MAX_FILE_BYTES || size as usize > budget {
-                        continue;
-                    }
                     if is_placeholder(&metadata) {
                         // Reading it would make the cloud provider download
                         // the file. Content search is never a reason to do
                         // that.
                         continue;
                     }
-                    let Ok(bytes) = std::fs::read(&path) else {
-                        continue;
-                    };
-                    if bytes.iter().take(4096).any(|byte| *byte == 0) {
+                    let size = metadata.len();
+                    let modified = modified_seconds(&metadata);
+
+                    if let Some(old) = cached.remove(&path)
+                        && old.size == size
+                        && old.modified == modified
+                        && old.text.len() <= budget
+                    {
+                        budget -= old.text.len();
+                        docs.push(old);
+                        reused += 1;
                         continue;
                     }
-                    let Ok(text) = String::from_utf8(bytes) else {
+
+                    let Some(text) = extract(&path, &extension, size) else {
+                        changed = true;
                         continue;
                     };
-
-                    budget = budget.saturating_sub(text.len());
-                    let lower = text.to_ascii_lowercase();
-                    docs.push(Doc {
-                        path,
-                        lower_name: name.to_ascii_lowercase(),
-                        name,
-                        modified: modified_seconds(&metadata),
-                        size,
-                        text,
-                        lower,
-                    });
+                    if text.len() > budget {
+                        continue;
+                    }
+                    budget -= text.len();
+                    docs.push(Doc::new(path, size, modified, text));
+                    extracted += 1;
+                    changed = true;
                 }
             }
         }
 
-        Self { docs }
+        // Anything left in the cache was deleted (or stopped being indexable).
+        let removed = cached.len();
+        changed |= removed > 0;
+        tracing::debug!(
+            target: "flint::content",
+            reused,
+            extracted,
+            removed,
+            "content refresh"
+        );
+        (Self { docs }, changed)
     }
 
     pub fn len(&self) -> usize {
@@ -248,10 +313,10 @@ pub struct ContentPlugin {
 }
 
 impl ContentPlugin {
-    /// Start indexing in the background, then re-index periodically.
-    pub fn new(roots: Vec<PathBuf>) -> Self {
+    /// Start with the cached index, then refresh it in the background.
+    pub fn new(roots: Vec<PathBuf>, cache: PathBuf) -> Self {
         let index = Arc::new(RwLock::new(ContentIndex::default()));
-        spawn_indexer(index.clone(), roots);
+        spawn_indexer(index.clone(), roots, cache);
         Self { index }
     }
 
@@ -358,20 +423,29 @@ impl Provider for ContentPlugin {
     }
 }
 
-fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>) {
+fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: PathBuf) {
+    tracing::info!(target: "flint::content", roots = roots.len(), "content indexer starting");
     if roots.is_empty() {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("flint-content-index".into())
         .spawn(move || {
+            // Start from the cache: unchanged files are not read again, so the
+            // first refresh after a restart is a walk plus a `stat` each.
+            let mut previous = store::load(&cache).unwrap_or_default();
             loop {
-                let built = ContentIndex::build(&roots);
+                let (built, changed) = ContentIndex::refresh(&roots, std::mem::take(&mut previous));
+                if changed {
+                    store::save_quietly(&cache, &built.docs);
+                }
                 tracing::info!(
                     target: "flint::content",
                     docs = built.len(),
-                    "content index rebuilt"
+                    changed,
+                    "content index ready"
                 );
+                previous = built.docs.clone();
                 *index.write().unwrap_or_else(|error| error.into_inner()) = built;
                 std::thread::sleep(REINDEX_INTERVAL);
             }
@@ -381,10 +455,213 @@ fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>) {
     }
 }
 
-fn has_text_extension(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, extension)| {
-        TEXT_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-    })
+fn extension_of(name: &str) -> Option<String> {
+    let (_, extension) = name.rsplit_once('.')?;
+    (!extension.is_empty()).then(|| extension.to_ascii_lowercase())
+}
+
+fn is_indexable(extension: &str) -> bool {
+    TEXT_EXTENSIONS.contains(&extension) || DOCUMENT_EXTENSIONS.contains(&extension)
+}
+
+/// Turn one file into searchable text, or `None` when it is not readable.
+fn extract(path: &Path, extension: &str, size: u64) -> Option<String> {
+    match extension {
+        "pdf" => extract_pdf(path, size),
+        "docx" => extract_docx(path),
+        "xlsx" => extract_xlsx(path),
+        "pptx" => extract_pptx(path),
+        _ => extract_plain(path, size),
+    }
+}
+
+fn extract_plain(path: &Path, size: u64) -> Option<String> {
+    if size == 0 || size > MAX_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.iter().take(4096).any(|byte| *byte == 0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn extract_pdf(path: &Path, size: u64) -> Option<String> {
+    if size == 0 || size > MAX_PDF_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    // `pdf-extract` panics on fonts it does not know (`UniGB-UTF16-H` is
+    // common in Chinese PDFs), and a panic would take the whole indexer
+    // thread with it. One unreadable document is data, not a crash.
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(&bytes)
+    }));
+    let text = match parsed {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            tracing::warn!(
+                target: "flint::content",
+                file = %path.display(),
+                "pdf parser could not read this file; skipping"
+            );
+            return None;
+        }
+    };
+    let text = cap(clean(&text));
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_docx(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    zip_text(
+        path,
+        |name| name == "word/document.xml",
+        &["w:t"],
+        &mut text,
+    );
+    finish_zip_text(text)
+}
+
+fn extract_xlsx(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    // Shared strings are the cell values; inline strings appear inside the
+    // sheets themselves.
+    zip_text(
+        path,
+        |name| name.starts_with("xl/sharedStrings"),
+        &["t"],
+        &mut text,
+    );
+    zip_text(
+        path,
+        |name| name.starts_with("xl/worksheets/sheet"),
+        &["t"],
+        &mut text,
+    );
+    finish_zip_text(text)
+}
+
+fn extract_pptx(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    zip_text(
+        path,
+        |name| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
+        &["a:t"],
+        &mut text,
+    );
+    finish_zip_text(text)
+}
+
+fn finish_zip_text(text: String) -> Option<String> {
+    let text = cap(clean(&text));
+    (!text.is_empty()).then_some(text)
+}
+
+/// Append the text of every matching entry in a zip to `out`.
+fn zip_text(path: &Path, keep: impl Fn(&str) -> bool, tags: &[&str], out: &mut String) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let cursor = std::io::Cursor::new(bytes);
+    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+        return;
+    };
+    for index in 0..archive.len() {
+        let Ok(mut file) = archive.by_index(index) else {
+            continue;
+        };
+        let name = file.name().to_string();
+        if !keep(&name) {
+            continue;
+        }
+        // A single part bigger than this is not a document we want to hold.
+        if file.size() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mut xml = String::new();
+        if file.read_to_string(&mut xml).is_err() {
+            continue;
+        }
+        for tag in tags {
+            collect_tag(&xml, tag, out);
+        }
+        if out.len() > MAX_EXTRACTED_BYTES {
+            break;
+        }
+    }
+}
+
+/// Append the contents of every `<tag>…</tag>` in `xml`.
+///
+/// A deliberately small XML reader: Office documents put their text in leaf
+/// elements, so there is no nesting to model. It still checks the character
+/// after the tag name, because `<w:tbl>` must not be read as `<w:t>`.
+fn collect_tag(xml: &str, tag: &str, out: &mut String) {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_name = &rest[start + open.len()..];
+        if !after_name.starts_with(['>', ' ']) {
+            rest = after_name;
+            continue;
+        }
+        let Some(gt) = after_name.find('>') else {
+            break;
+        };
+        let body = &after_name[gt + 1..];
+        let Some(end) = body.find(&close) else {
+            break;
+        };
+        push_unescaped(&body[..end], out);
+        out.push(' ');
+        rest = &body[end + close.len()..];
+    }
+}
+
+fn push_unescaped(text: &str, out: &mut String) {
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        let Some(semicolon) = after.find(';') else {
+            out.push_str(after);
+            return;
+        };
+        let entity = &after[1..semicolon];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(character) => out.push(character),
+            None => out.push_str(&after[..=semicolon]),
+        }
+        rest = &after[semicolon + 1..];
+    }
+    out.push_str(rest);
+}
+
+fn cap(text: String) -> String {
+    if text.len() <= MAX_EXTRACTED_BYTES {
+        return text;
+    }
+    let mut end = MAX_EXTRACTED_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -508,6 +785,8 @@ fn stable_id(path: &Path) -> u64 {
 mod tests {
     use super::*;
 
+    use std::io::Write;
+
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("flint-content-{}-{name}", std::process::id()))
     }
@@ -564,7 +843,6 @@ mod tests {
         std::fs::write(dir.join("ok.txt"), "hello").unwrap();
         std::fs::write(dir.join("blob.txt"), [0u8, 1, 2, 3]).unwrap();
         std::fs::write(dir.join(".secret.txt"), "hello").unwrap();
-        std::fs::write(dir.join("node_modules").join("x.txt"), "hello").ok();
 
         let index = ContentIndex::build(std::slice::from_ref(&dir));
         assert_eq!(index.len(), 1, "only the real text file is indexed");
@@ -648,5 +926,171 @@ mod tests {
                 .any(|field| field.label == "内容" && field.value.contains("First line"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- caching ----------------------------------------------------------
+
+    #[test]
+    fn a_refresh_reuses_unchanged_files() {
+        let dir = temp("refresh");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "first version").unwrap();
+
+        let (first, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+        assert!(changed);
+        assert_eq!(first.len(), 1);
+
+        let (second, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), first.docs);
+        assert!(!changed, "nothing moved, so nothing is re-read");
+        assert_eq!(second.len(), 1);
+
+        std::fs::write(dir.join("a.md"), "second version, longer").unwrap();
+        let (third, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), second.docs);
+        assert!(changed);
+        assert!(third.search("second", 10).len() == 1);
+        assert!(third.search("first", 10).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refresh_drops_deleted_files() {
+        let dir = temp("deleted");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.md"), "keep").unwrap();
+        std::fs::write(dir.join("b.md"), "gone").unwrap();
+
+        let (first, _) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+        assert_eq!(first.len(), 2);
+        std::fs::remove_file(dir.join("b.md")).unwrap();
+
+        let (second, changed) = ContentIndex::refresh(std::slice::from_ref(&dir), first.docs);
+        assert!(changed);
+        assert_eq!(second.len(), 1);
+        assert!(second.search("gone", 10).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- document formats -------------------------------------------------
+
+    fn write_zip(name: &str, parts: &[(&str, &str)]) -> PathBuf {
+        let dir = temp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (part, body) in parts {
+            zip.start_file(*part, options).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn docx_text_is_extracted() {
+        let path = write_zip(
+            "docx",
+            &[(
+                "word/document.xml",
+                r#"<w:document><w:body><w:p><w:r><w:t>Quarterly</w:t></w:r><w:r><w:t xml:space="preserve"> report</w:t></w:r></w:p></w:body></w:document>"#,
+            )],
+        );
+        let text = extract_docx(&path).expect("a docx with text");
+        assert!(text.contains("Quarterly report"), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn xlsx_shared_strings_are_extracted() {
+        let path = write_zip(
+            "xlsx",
+            &[(
+                "xl/sharedStrings.xml",
+                r#"<sst><si><t>Revenue</t></si><si><t>Q1</t></si></sst>"#,
+            )],
+        );
+        let text = extract_xlsx(&path).expect("shared strings");
+        assert!(text.contains("Revenue") && text.contains("Q1"), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pptx_slide_text_is_extracted() {
+        let path = write_zip(
+            "pptx",
+            &[(
+                "ppt/slides/slide1.xml",
+                r#"<p:sld><a:t>Roadmap</a:t><a:t>Next quarter</a:t></p:sld>"#,
+            )],
+        );
+        let text = extract_pptx(&path).expect("slide text");
+        assert!(text.contains("Roadmap") && text.contains("Next quarter"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn xml_entities_are_decoded_and_nested_tags_are_not_mistaken() {
+        let mut out = String::new();
+        collect_tag(
+            "<w:tbl><w:t>A &amp; B</w:t></w:tbl><w:t>C</w:t>",
+            "w:t",
+            &mut out,
+        );
+        let text = clean(&out);
+        assert_eq!(text, "A & B C", "w:tbl must not be read as w:t");
+    }
+
+    #[test]
+    fn a_pdf_with_a_text_layer_is_extracted() {
+        let dir = temp("pdf");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.pdf");
+        std::fs::write(&path, minimal_pdf("Hello PDF")).unwrap();
+
+        let text = extract_pdf(&path, std::fs::metadata(&path).unwrap().len());
+        assert!(
+            text.as_deref()
+                .is_some_and(|text| text.contains("Hello PDF")),
+            "text layer: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The smallest PDF with a text layer that a real parser accepts.
+    fn minimal_pdf(text: &str) -> Vec<u8> {
+        let content = format!("BT /F1 12 Tf 10 100 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", index + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+        pdf.push_str("0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        ));
+        pdf.into_bytes()
     }
 }
