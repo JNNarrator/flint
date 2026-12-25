@@ -13,6 +13,19 @@ use crate::registry::{Asset, Entry, Index, RegistryError};
 pub const DEFAULT_INDEX_URL: &str =
     "https://raw.githubusercontent.com/JNNarrator/flint/main/registry/index.json";
 
+/// A CDN copy of the same file.
+///
+/// `raw.githubusercontent.com` answers 503 on some networks (a proxy or a DNS
+/// filter, not GitHub: the same file loads from here and from the API). One
+/// host being unreachable must not leave the plugin manager with no list.
+pub const MIRROR_INDEX_URL: &str =
+    "https://cdn.jsdelivr.net/gh/JNNarrator/flint@main/registry/index.json";
+
+/// The GitHub contents API. It hands the file back base64-encoded inside JSON
+/// and is rate limited per IP, so it is the last resort rather than the first.
+pub const CONTENTS_INDEX_URL: &str =
+    "https://api.github.com/repos/JNNarrator/flint/contents/registry/index.json";
+
 /// The index is cached for a day: it changes when someone merges a pull
 /// request, which is not something a launcher needs to notice instantly.
 pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
@@ -33,8 +46,17 @@ pub enum ClientError {
     Invalid(String),
 }
 
-fn index_url() -> String {
-    std::env::var("FLINT_REGISTRY").unwrap_or_else(|_| DEFAULT_INDEX_URL.to_string())
+/// The sources to try, in order. `FLINT_REGISTRY` replaces the whole list, so
+/// a fork or a private index never falls back to ours.
+fn index_urls() -> Vec<String> {
+    match std::env::var("FLINT_REGISTRY") {
+        Ok(url) => vec![url],
+        Err(_) => vec![
+            DEFAULT_INDEX_URL.to_string(),
+            MIRROR_INDEX_URL.to_string(),
+            CONTENTS_INDEX_URL.to_string(),
+        ],
+    }
 }
 
 fn cache_path(data_dir: &Path) -> PathBuf {
@@ -67,25 +89,75 @@ fn index_with(
         return Ok((index, None));
     }
 
-    match fetch(&index_url()) {
-        Ok(text) => {
-            // Parse before caching: a truncated download must not become
-            // tomorrow's cached index.
-            let index: Index = serde_json::from_str(&text).map_err(|error| {
-                ClientError::Invalid(format!("the index is not valid JSON: {error}"))
-            })?;
-            index.validate()?;
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+    let mut first_error: Option<ClientError> = None;
+    let mut tried = 0;
+    for url in index_urls() {
+        tried += 1;
+        let answer = fetch_text(&url, &fetch).and_then(|text| parse_and_store(&path, &text));
+        match answer {
+            Ok(index) => {
+                if tried > 1 {
+                    tracing::debug!(target: "flint", source = %url, "registry: a fallback source answered");
+                }
+                return Ok((index, None));
             }
-            let _ = std::fs::write(&path, &text);
-            Ok((index, None))
+            Err(error) => {
+                tracing::debug!(target: "flint", %url, %error, "registry fetch failed");
+                first_error.get_or_insert(error);
+            }
         }
-        Err(error) => match read_cache(&path) {
-            Some(index) => Ok((index, Some(error.to_string()))),
-            None => Err(ClientError::Network(error)),
-        },
     }
+
+    // Nothing answered: yesterday's copy is still a list, and saying which
+    // list is on screen beats an empty page.
+    let reason = first_error.map(|error| error.to_string());
+    match read_cache(&path) {
+        Some(index) => Ok((index, reason)),
+        None => Err(ClientError::Invalid(match reason {
+            Some(reason) => format!("拉取失败：{reason}"),
+            None => "没有可用的插件源".to_string(),
+        })),
+    }
+}
+
+/// Fetch one source and turn it into the index text.
+///
+/// The contents API wraps the file in JSON with base64; the others serve it
+/// as-is.
+fn fetch_text(
+    url: &str,
+    fetch: &impl Fn(&str) -> Result<String, flint_platform::fetch::FetchError>,
+) -> Result<String, ClientError> {
+    let body = fetch(url)?;
+    if url != CONTENTS_INDEX_URL {
+        return Ok(body);
+    }
+    #[derive(serde::Deserialize)]
+    struct Contents {
+        content: String,
+    }
+    let parsed: Contents = serde_json::from_str(&body)
+        .map_err(|error| ClientError::Invalid(format!("contents API: not JSON ({error})")))?;
+    // The API wraps the base64 at 60 characters; whitespace is not part of it.
+    let cleaned: String = parsed.content.split_whitespace().collect();
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|error| ClientError::Invalid(format!("contents API: not base64 ({error})")))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parse, validate, and only then cache: a truncated download must not become
+/// tomorrow's index.
+fn parse_and_store(path: &Path, text: &str) -> Result<Index, ClientError> {
+    let index: Index = serde_json::from_str(text)
+        .map_err(|error| ClientError::Invalid(format!("the index is not valid JSON: {error}")))?;
+    index.validate()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, text);
+    Ok(index)
 }
 
 /// The cached index when it is young enough to trust without asking.
@@ -222,6 +294,53 @@ mod tests {
                 sha256: sha.to_string(),
             }],
         }
+    }
+
+    fn valid_index_json() -> String {
+        let index = Index {
+            entries: vec![entry(
+                "file:///nowhere",
+                &"a".repeat(64),
+                flint_platform::platform_key(),
+            )],
+        };
+        serde_json::to_string(&index).unwrap()
+    }
+
+    #[test]
+    fn a_mirror_answers_when_the_canonical_host_fails() {
+        let dir = base("mirror");
+        let body = valid_index_json();
+        // The first source is the 503 the user hit; the mirror serves the file.
+        let fetch = move |url: &str| {
+            if url.contains("raw.githubusercontent.com") {
+                Err(flint_platform::fetch::FetchError::Failed(
+                    "服务器暂时不可用（HTTP 503）".to_string(),
+                ))
+            } else if url.contains("jsdelivr") {
+                Ok(body.clone())
+            } else {
+                Err(flint_platform::fetch::FetchError::Failed("no".to_string()))
+            }
+        };
+        let (index, warning) = index_with(&dir, true, fetch).expect("the mirror must answer");
+        assert_eq!(index.entries.len(), 1);
+        assert!(warning.is_none(), "a mirror that answered is not a failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_contents_api_answer_is_base64() {
+        let body = valid_index_json();
+        use base64::Engine as _;
+        let wrapped = serde_json::json!({
+            "encoding": "base64",
+            "content": base64::engine::general_purpose::STANDARD.encode(body.as_bytes()),
+        })
+        .to_string();
+        let fetch = move |_: &str| Ok(wrapped.clone());
+        let text = fetch_text(CONTENTS_INDEX_URL, &fetch).expect("the API body decodes");
+        assert_eq!(text, body);
     }
 
     #[test]
