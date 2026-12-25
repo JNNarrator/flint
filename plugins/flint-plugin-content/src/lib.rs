@@ -156,6 +156,12 @@ pub struct ContentIndex {
     positions: HashMap<PathBuf, usize>,
     /// Text held, the number the budget is spent from.
     total: usize,
+    /// The folders a full pass walks.
+    ///
+    /// An event names its file directly, so it never passes the walk's
+    /// filters; without these roots a build writing into `target/` would push
+    /// thousands of files into an index that deliberately excludes them.
+    roots: Vec<PathBuf>,
 }
 
 impl ContentIndex {
@@ -260,6 +266,7 @@ impl ContentIndex {
         );
         let mut index = Self {
             docs,
+            roots: roots.to_vec(),
             ..Default::default()
         };
         index.reindex();
@@ -297,7 +304,8 @@ impl ContentIndex {
                 continue;
             };
             let indexable = !name.starts_with('.')
-                && extension_of(name).is_some_and(|extension| is_indexable(&extension));
+                && extension_of(name).is_some_and(|extension| is_indexable(&extension))
+                && self.keeps(path);
             let existing = self.positions.get(path).copied();
             // Anything that is not a file the index keeps stops answering.
             let usable = indexable
@@ -349,6 +357,29 @@ impl ContentIndex {
             changed = true;
         }
         changed
+    }
+
+    /// Whether a full pass would have kept this file: inside one of the roots,
+    /// no dot or noise folder on the way, not deeper than the walk goes.
+    fn keeps(&self, path: &Path) -> bool {
+        let Some(relative) = self
+            .roots
+            .iter()
+            .filter_map(|root| path.strip_prefix(root).ok())
+            .min_by_key(|relative| relative.components().count())
+        else {
+            return false;
+        };
+        let parts = relative.components().count();
+        // The last component is the file; the walk's depth counts the folders
+        // above it.
+        if parts == 0 || parts - 1 > MAX_DEPTH {
+            return false;
+        }
+        relative.components().take(parts - 1).all(|component| {
+            let name = component.as_os_str().to_string_lossy();
+            !name.starts_with('.') && !NOISE_DIRS.contains(&name.as_ref())
+        })
     }
 
     /// Drop one document, keeping the path lookup correct for the one that
@@ -1347,6 +1378,34 @@ mod tests {
         assert!(index.apply(std::slice::from_ref(&added)));
         assert_eq!(index.len(), 1);
         assert_eq!(index.search("giraffe", 10).len(), 0);
+    }
+
+    #[test]
+    fn an_event_inside_a_skipped_folder_does_not_sneak_in() {
+        let dir = temp("apply-noise-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("kept.md"), "words").unwrap();
+        let (mut index, _) = ContentIndex::refresh(std::slice::from_ref(&dir), Vec::new());
+        assert_eq!(index.known(), 1);
+
+        // A build writes into a folder the walk skips. The watcher reports the
+        // file by path, which never passes the walk's filters.
+        let generated = dir.join("target/generated.rs");
+        std::fs::write(&generated, "fn generated() {}").unwrap();
+        assert!(
+            !index.apply(std::slice::from_ref(&generated)),
+            "target/ is not indexed, so an event inside it must not be either"
+        );
+        assert_eq!(index.known(), 1);
+
+        // Outside the roots is the same answer.
+        let elsewhere =
+            std::env::temp_dir().join(format!("flint-content-{}-outside.md", std::process::id()));
+        std::fs::write(&elsewhere, "outside").unwrap();
+        assert!(!index.apply(std::slice::from_ref(&elsewhere)));
+        let _ = std::fs::remove_file(&elsewhere);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
