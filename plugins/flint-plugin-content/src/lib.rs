@@ -45,9 +45,14 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
 /// How much text one PDF / Office document may contribute.
 const MAX_EXTRACTED_BYTES: usize = 256 * 1024;
-/// Total text a full pass will fill. Beyond this the walk stops, keeping
-/// startup and RSS bounded; raise it deliberately rather than by accident.
-const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Total text a full pass will fill.
+///
+/// The documents in three folders came to ~2,300 files and ~30 MB of text on
+/// the machine this was written on, so this is "everything, plus room" rather
+/// than a real ceiling: an index that covers most of the folder is worse than
+/// no index at all, because the gap is invisible. Past this the *oldest*
+/// documents are dropped, not the last ones the walk happened to reach.
+const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Ceiling for text after edits.
 ///
 /// A full pass fills the base cap exactly, which leaves no room at all: without
@@ -57,6 +62,9 @@ const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// so twice the base is still a small, explicit number.
 const MAX_TEXT_BYTES: usize = MAX_TOTAL_BYTES * 2;
 const MAX_DOCS: usize = 20_000;
+/// Files the walk may collect before the budget is applied. Only a bound on
+/// memory for a pathological tree; the real folders have a few thousand.
+const MAX_CANDIDATES: usize = 100_000;
 const MAX_DEPTH: usize = 8;
 const REINDEX_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// How often the cache may be rewritten. Refreshes happen per save now, and
@@ -104,11 +112,11 @@ pub(crate) struct Doc {
     pub(crate) path: PathBuf,
     name: String,
     lower_name: String,
-    /// Original text, for snippets and the detail pane.
+    /// Original text, for snippets, the detail pane, and matching.
+    ///
+    /// One copy, not two: matching folds case on the fly (`find_ci`), which
+    /// costs a byte compare per candidate and saves half the memory.
     pub(crate) text: String,
-    /// Same length as `text`: folding only touches ASCII, so a byte offset in
-    /// one is a byte offset in the other.
-    lower: String,
     pub(crate) size: u64,
     pub(crate) modified: i64,
 }
@@ -121,13 +129,11 @@ impl Doc {
             .unwrap_or_default()
             .to_string();
         let lower_name = name.to_ascii_lowercase();
-        let lower = text.to_ascii_lowercase();
         Self {
             path,
             name,
             lower_name,
             text,
-            lower,
             size,
             modified,
         }
@@ -165,111 +171,76 @@ impl ContentIndex {
     /// costs a `stat` per file rather than a re-read of every PDF. Returns
     /// whether anything was added, removed or re-extracted.
     pub(crate) fn refresh(roots: &[PathBuf], previous: Vec<Doc>) -> (Self, bool) {
+        Self::refresh_within(roots, previous, MAX_TOTAL_BYTES)
+    }
+
+    /// The pass, with the budget as an argument so a test can prove which
+    /// documents win when there is not room for all of them.
+    fn refresh_within(roots: &[PathBuf], previous: Vec<Doc>, budget: usize) -> (Self, bool) {
         let started = std::time::Instant::now();
+        let mut candidates = collect(roots);
+        // Newest first, so the budget drops the files nobody has opened since
+        // 2019 rather than whichever ones the walk reached last. It also puts
+        // recent documents first among equal scores, which is what a launcher
+        // should answer with.
+        candidates.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let found = candidates.len();
+
         let mut cached: HashMap<PathBuf, Doc> = previous
             .into_iter()
             .map(|doc| (doc.path.clone(), doc))
             .collect();
-        let mut docs: Vec<Doc> = Vec::new();
-        let mut budget = MAX_TOTAL_BYTES;
+        let mut docs: Vec<Doc> = Vec::with_capacity(found.min(MAX_DOCS));
+        let mut remaining = budget;
         let mut changed = false;
         let mut reused = 0usize;
         let mut extracted = 0usize;
         let mut skipped = 0usize;
+        let mut too_big = 0usize;
 
-        for root in roots {
-            if !root.is_dir() {
+        for candidate in candidates {
+            if docs.len() >= MAX_DOCS {
+                break;
+            }
+            if let Some(old) = cached.remove(&candidate.path)
+                && old.size == candidate.size
+                && old.modified == candidate.modified
+            {
+                // Already counted against the budget before; keeping it cannot
+                // make the index bigger than it was.
+                remaining = remaining.saturating_sub(old.text.len());
+                docs.push(old);
+                reused += 1;
                 continue;
             }
-            let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
-            while let Some((dir, depth)) = stack.pop() {
-                if docs.len() >= MAX_DOCS || budget == 0 {
-                    break;
-                }
-                let Ok(read) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in read.flatten() {
-                    if docs.len() >= MAX_DOCS || budget == 0 {
-                        break;
-                    }
-                    let Ok(file_type) = entry.file_type() else {
-                        continue;
-                    };
-                    if file_type.is_symlink() {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let Some(name) = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_string)
-                    else {
-                        continue;
-                    };
-                    // Dotfiles are configuration and secrets far more often
-                    // than they are documents.
-                    if name.starts_with('.') {
-                        continue;
-                    }
 
-                    if file_type.is_dir() {
-                        if depth < MAX_DEPTH && !NOISE_DIRS.contains(&name.as_str()) {
-                            stack.push((path, depth + 1));
-                        }
-                        continue;
-                    }
-
-                    let Some(extension) = extension_of(&name) else {
-                        continue;
-                    };
-                    if !is_indexable(&extension) {
-                        continue;
-                    }
-
-                    let Ok(metadata) = entry.metadata() else {
-                        continue;
-                    };
-                    if is_placeholder(&metadata) {
-                        // Reading it would make the cloud provider download
-                        // the file. Content search is never a reason to do
-                        // that.
-                        continue;
-                    }
-                    let size = metadata.len();
-                    let modified = modified_seconds(&metadata);
-
-                    if let Some(old) = cached.remove(&path)
-                        && old.size == size
-                        && old.modified == modified
-                        && old.text.len() <= budget
-                    {
-                        budget -= old.text.len();
-                        docs.push(old);
-                        reused += 1;
-                        continue;
-                    }
-
-                    let Some(text) = extract(&path, &extension, size) else {
-                        // Remember the failure as "no text". A PDF this parser
-                        // cannot read (a Chinese font encoding it does not
-                        // know) would otherwise be parsed again on every
-                        // refresh - seconds of CPU, for nothing, on each save
-                        // in the folder.
-                        docs.push(Doc::new(path, size, modified, String::new()));
-                        skipped += 1;
-                        changed = true;
-                        continue;
-                    };
-                    if text.len() > budget {
-                        continue;
-                    }
-                    budget -= text.len();
-                    docs.push(Doc::new(path, size, modified, text));
-                    extracted += 1;
-                    changed = true;
-                }
+            let text = extract(&candidate.path, &candidate.extension, candidate.size);
+            // A refused file is remembered as "no text". A PDF this parser
+            // cannot read (a Chinese font encoding it does not know) would
+            // otherwise be parsed again on every refresh - seconds of CPU, for
+            // nothing, on each save in the folder.
+            let text = text.unwrap_or_default();
+            if text.len() > remaining {
+                too_big += 1;
+                continue;
             }
+            remaining -= text.len();
+            if text.is_empty() {
+                skipped += 1;
+            } else {
+                extracted += 1;
+            }
+            changed = true;
+            docs.push(Doc::new(
+                candidate.path,
+                candidate.size,
+                candidate.modified,
+                text,
+            ));
         }
 
         // Anything left in the cache was deleted (or stopped being indexable).
@@ -277,10 +248,13 @@ impl ContentIndex {
         changed |= removed > 0;
         tracing::debug!(
             target: "flint::content",
+            found,
             reused,
             extracted,
             skipped,
+            too_big,
             removed,
+            text_bytes = budget - remaining,
             took_ms = started.elapsed().as_millis() as u64,
             "content refresh"
         );
@@ -421,16 +395,14 @@ impl ContentIndex {
             let name_hit = doc.lower_name.contains(&needle);
             // Count a few occurrences to break ties; finding all of them in a
             // megabyte-sized file buys nothing.
-            let matches = memchr::memmem::find_iter(doc.lower.as_bytes(), needle.as_bytes())
-                .take(4)
-                .count();
+            let matches = count_ci(doc.text.as_bytes(), needle.as_bytes(), 4);
             if matches == 0 && !name_hit {
                 continue;
             }
             let base = if name_hit { 60.0 } else { 20.0 };
             hits.push(SearchHit {
                 score: base + matches as f32 * 4.0,
-                snippet: snippet(&doc.text, &doc.lower, &needle),
+                snippet: snippet(&doc.text, &needle),
                 index,
             });
         }
@@ -637,6 +609,97 @@ fn spawn_indexer(index: Arc<RwLock<ContentIndex>>, roots: Vec<PathBuf>, cache: P
     if let Err(error) = spawned {
         tracing::warn!(target: "flint::content", %error, "content indexer did not start");
     }
+}
+
+/// A file the walk found, before any of it is read.
+struct Candidate {
+    path: PathBuf,
+    size: u64,
+    modified: i64,
+    extension: String,
+}
+
+/// Every indexable file under `roots`.
+///
+/// Separate from the reading: the whole list has to exist before the budget
+/// can be spent on the newest documents rather than the first ones found.
+fn collect(roots: &[PathBuf]) -> Vec<Candidate> {
+    let mut found: Vec<Candidate> = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if found.len() >= MAX_CANDIDATES {
+                break;
+            }
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                if found.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                // Dotfiles are configuration and secrets far more often than
+                // they are documents.
+                if name.starts_with('.') {
+                    continue;
+                }
+
+                if file_type.is_dir() {
+                    if depth < MAX_DEPTH && !NOISE_DIRS.contains(&name.as_str()) {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+
+                let Some(extension) = extension_of(&name) else {
+                    continue;
+                };
+                if !is_indexable(&extension) {
+                    continue;
+                }
+
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if is_placeholder(&metadata) {
+                    // Reading it would make the cloud provider download the
+                    // file. Content search is never a reason to do that.
+                    continue;
+                }
+                found.push(Candidate {
+                    path,
+                    size: metadata.len(),
+                    modified: modified_seconds(&metadata),
+                    extension,
+                });
+            }
+        }
+    }
+    if found.len() >= MAX_CANDIDATES {
+        tracing::warn!(
+            target: "flint::content",
+            candidates = found.len(),
+            "content walk hit its candidate cap"
+        );
+    }
+    found
 }
 
 fn extension_of(name: &str) -> Option<String> {
@@ -876,9 +939,49 @@ fn placeholder_from_flags(flags: u32) -> bool {
     flags & RECALL_ON_DATA_ACCESS != 0
 }
 
+/// The first `needle` in `haystack`, ignoring ASCII case.
+///
+/// The index keeps one copy of each document instead of a lowercased twin, so
+/// the fold happens here: `memchr2` finds the first byte in either case (the
+/// SIMD scan, which is where the time goes) and the rest is compared byte by
+/// byte. Folding is ASCII-only, exactly as `to_ascii_lowercase` was.
+fn find_ci(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut start = from;
+    while start + needle.len() <= haystack.len() {
+        let offset = memchr::memchr2(lower, upper, &haystack[start..])?;
+        let position = start + offset;
+        if position + needle.len() > haystack.len() {
+            return None;
+        }
+        if haystack[position + 1..position + needle.len()].eq_ignore_ascii_case(rest) {
+            return Some(position);
+        }
+        start = position + 1;
+    }
+    None
+}
+
+/// How many times `needle` appears, up to `cap`.
+fn count_ci(haystack: &[u8], needle: &[u8], cap: usize) -> usize {
+    let step = needle.len().max(1);
+    let mut count = 0;
+    let mut from = 0;
+    while count < cap {
+        let Some(position) = find_ci(haystack, needle, from) else {
+            break;
+        };
+        count += 1;
+        from = position + step;
+    }
+    count
+}
+
 /// A short window around the first hit, on character boundaries.
-fn snippet(text: &str, lower: &str, needle: &str) -> String {
-    let Some(position) = memchr::memmem::find(lower.as_bytes(), needle.as_bytes()) else {
+fn snippet(text: &str, needle: &str) -> String {
+    let Some(position) = find_ci(text.as_bytes(), needle.as_bytes(), 0) else {
         return clean(&text.chars().take(120).collect::<String>());
     };
     let start = floor_boundary(text, position.saturating_sub(40));
@@ -1069,9 +1172,102 @@ mod tests {
     #[test]
     fn snippets_stay_on_character_boundaries() {
         let text = "前文 微信 后文";
-        let lower = text.to_ascii_lowercase();
-        let snippet = snippet(text, &lower, "微信");
+        let snippet = snippet(text, "微信");
         assert!(snippet.contains("微信"));
+    }
+
+    #[test]
+    fn case_is_folded_while_matching() {
+        assert_eq!(find_ci(b"aBcAbC", b"abc", 0), Some(0));
+        assert_eq!(find_ci(b"aBcAbC", b"abc", 1), Some(3));
+        assert_eq!(find_ci(b"aBc", b"abcd", 0), None);
+        assert_eq!(find_ci(b"", b"a", 0), None);
+        assert_eq!(find_ci(b"aaaa", b"aa", 0), Some(0));
+        assert_eq!(count_ci(b"aaXaA", b"aa", 4), 2);
+        assert_eq!(count_ci(b"aaXaA", b"aa", 1), 1);
+    }
+
+    #[test]
+    fn a_query_matches_regardless_of_case_and_keeps_the_original_text() {
+        // One copy of the text, not two: the answer still shows the casing the
+        // document was written in.
+        let index = index_with("case", &[("notes.md", "The Zebra Crossing report")]);
+        for needle in ["zebra", "ZEBRA", "ZeBrA"] {
+            let hits = index.search(needle, 10);
+            assert_eq!(hits.len(), 1, "{needle} should match");
+            assert!(
+                hits[0].snippet.contains("Zebra"),
+                "snippet should keep the document's casing, got {:?}",
+                hits[0].snippet
+            );
+        }
+    }
+
+    #[test]
+    fn the_newest_documents_keep_the_budget() {
+        let dir = temp("newest-first");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, word: &str, days_ago: u64| {
+            let path = dir.join(name);
+            // Fifty bytes each, so the budget below holds exactly two.
+            std::fs::write(&path, format!("{word} {}", "x".repeat(43))).unwrap();
+            let when =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days_ago * 86_400);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(when))
+                .unwrap();
+        };
+        write("oldest.md", "oldest", 30);
+        write("middle.md", "middle", 10);
+        write("newest.md", "newest", 1);
+
+        // Room for two documents: the two most recently touched survive.
+        let (index, _) = ContentIndex::refresh_within(std::slice::from_ref(&dir), Vec::new(), 100);
+        assert_eq!(index.known(), 2);
+        assert_eq!(index.search("newest", 10).len(), 1);
+        assert_eq!(index.search("middle", 10).len(), 1);
+        assert_eq!(index.search("oldest", 10).len(), 0);
+
+        // Newest first also decides a tie in the answer order.
+        let order: Vec<String> = index
+            .search("x", 10)
+            .into_iter()
+            .map(|hit| index.docs[hit.index].name.clone())
+            .collect();
+        assert_eq!(order, vec!["newest.md", "middle.md"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real folders, for numbers rather than assertions:
+    /// `cargo test --release -p flint-plugin-content real_corpus -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads the real documents folder"]
+    fn real_corpus() {
+        let roots = ContentPlugin::default_roots();
+        let started = std::time::Instant::now();
+        let index = ContentIndex::build(&roots);
+        println!(
+            "build {:?} known={} docs={} text={:.1} MB",
+            started.elapsed(),
+            index.known(),
+            index.len(),
+            index.total as f64 / (1024.0 * 1024.0)
+        );
+        for needle in ["the", "e", "会议", "zzzznothing"] {
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                let hits = index.search(needle, 12);
+                samples.push(began.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(hits);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "{needle:?}: p50 {:.1} ms p95 {:.1} ms",
+                samples[2], samples[4]
+            );
+        }
     }
 
     #[test]
