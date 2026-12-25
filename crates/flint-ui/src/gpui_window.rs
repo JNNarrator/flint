@@ -650,7 +650,9 @@ impl LauncherView {
         // them; the provider asks the shell for their names in the background.
         // Registered everywhere: the list is simply empty off Windows.
         host.registry()
-            .register(Arc::new(crate::apps_provider::AppsProvider::new()));
+            .register(Arc::new(crate::apps_provider::AppsProvider::new(
+                frecency.clone(),
+            )));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()

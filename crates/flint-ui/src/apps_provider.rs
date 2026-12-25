@@ -11,9 +11,10 @@
 //! The list is filled on a thread of its own: the shell takes tens of
 //! milliseconds to answer, and that must not happen on the first keystroke.
 
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 
-use flint_host::Provider;
+use flint_host::{FrecencyStore, Provider};
 use flint_platform::StoreApp;
 use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
@@ -68,17 +69,14 @@ impl Entry {
 
 pub struct AppsProvider {
     entries: Arc<RwLock<Vec<Entry>>>,
-}
-
-impl Default for AppsProvider {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Opening an app raises it the way opening a file does; the same store,
+    /// so "the thing I use most" means the same in both lists.
+    frecency: Option<Arc<Mutex<FrecencyStore>>>,
 }
 
 impl AppsProvider {
     /// Start empty and fill in the background.
-    pub fn new() -> Self {
+    pub fn new(frecency: Arc<Mutex<FrecencyStore>>) -> Self {
         let entries: Arc<RwLock<Vec<Entry>>> = Arc::new(RwLock::new(Vec::new()));
         let fill = Arc::clone(&entries);
         let spawned = std::thread::Builder::new()
@@ -94,7 +92,10 @@ impl AppsProvider {
         if let Err(error) = spawned {
             tracing::warn!(target: "flint", %error, "could not start the store app loader");
         }
-        Self { entries }
+        Self {
+            entries,
+            frecency: Some(frecency),
+        }
     }
 
     /// A provider over a fixed list, for tests and for a caller that already
@@ -102,6 +103,7 @@ impl AppsProvider {
     pub fn with_apps(apps: Vec<StoreApp>) -> Self {
         Self {
             entries: Arc::new(RwLock::new(apps.into_iter().map(Entry::new).collect())),
+            frecency: None,
         }
     }
 }
@@ -124,10 +126,22 @@ impl Provider for AppsProvider {
             .entries
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = unix_now();
+        let history = self.frecency.as_ref().map(|store| {
+            store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
         let mut hits: Vec<(f32, usize)> = entries
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| entry.score(&needle).map(|score| (score, index)))
+            .filter_map(|(index, entry)| {
+                let mut score = entry.score(&needle)?;
+                if let Some(history) = &history {
+                    score += history.bonus(Path::new(&entry.path()), now);
+                }
+                Some((score, index))
+            })
             .collect();
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         hits.truncate(limit);
@@ -158,6 +172,14 @@ impl Provider for AppsProvider {
                 .action(Action::primary("open", "打开", ActionKind::Open)),
         )
     }
+}
+
+/// Seconds since the epoch, the unit the history is kept in.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -232,6 +254,43 @@ mod tests {
             .map(|item| item.title)
             .collect();
         assert_eq!(titles, vec!["照片", "我的照片"]);
+    }
+
+    #[test]
+    fn an_app_opened_before_wins_a_tie() {
+        // Two names that score the same; the one that was opened moves up.
+        let apps = vec![app("相册", "A_1!App"), app("相机", "B_2!App")];
+        let history_path =
+            std::env::temp_dir().join(format!("flint-apps-frecency-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&history_path);
+        let frecency = Arc::new(Mutex::new(FrecencyStore::load(history_path)));
+        let provider = AppsProvider {
+            entries: Arc::new(RwLock::new(apps.into_iter().map(Entry::new).collect())),
+            frecency: Some(Arc::clone(&frecency)),
+        };
+        let before: Vec<String> = provider
+            .query(&Query::new("相"), 10)
+            .into_iter()
+            .map(|item| item.title)
+            .collect();
+        assert_eq!(before.len(), 2);
+
+        // Open the loser.
+        let opened = before.last().unwrap().clone();
+        let path = provider
+            .query(&Query::new("相"), 10)
+            .into_iter()
+            .find(|item| item.title == opened)
+            .and_then(|item| item.path)
+            .unwrap();
+        frecency.lock().unwrap().touch(Path::new(&path), unix_now());
+
+        let after = provider
+            .query(&Query::new("相"), 10)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(after.title, opened, "the opened app breaks the tie");
     }
 
     #[test]
