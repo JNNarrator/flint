@@ -3771,9 +3771,25 @@ impl LauncherView {
         self.state.is_home() && self.state.input.trim().is_empty() && !self.state.results.is_empty()
     }
 
+    /// The words the query is actually asking for: scope keyword and
+    /// `kind:` / `path:` filters removed, so they are not lit up in results.
+    fn highlight_terms(&self) -> Vec<String> {
+        let text = match &self.scope {
+            Some(scope) => scope.text.as_str(),
+            None => self.state.input.as_str(),
+        };
+        crate::highlight::terms(text)
+    }
+
     /// Snapshot the result rows into sections for the kit List.
     fn launcher_sections(&self) -> Vec<LauncherSection> {
         let showing_recents = self.showing_recents();
+        // Recents are not answers to anything, so there is nothing to mark.
+        let terms = if showing_recents {
+            Vec::new()
+        } else {
+            self.highlight_terms()
+        };
         launcher_section_groups(&self.state.results, self.source_count, showing_recents)
             .into_iter()
             .map(|(header_source, indices)| LauncherSection {
@@ -3799,19 +3815,25 @@ impl LauncherView {
                                         && window.alive.load(std::sync::atomic::Ordering::Relaxed)
                                 })
                             });
+                        let subtitle = if already_open {
+                            Some(match subtitle {
+                                Some(text) if !text.trim().is_empty() => {
+                                    format!("{text} · 已打开")
+                                }
+                                _ => "已打开".to_string(),
+                            })
+                        } else {
+                            subtitle
+                        };
                         LauncherRow {
                             index,
+                            title_hits: crate::highlight::ranges(&item.title, &terms),
                             title: item.title.clone(),
-                            subtitle: if already_open {
-                                Some(match subtitle {
-                                    Some(text) if !text.trim().is_empty() => {
-                                        format!("{text} · 已打开")
-                                    }
-                                    _ => "已打开".to_string(),
-                                })
-                            } else {
-                                subtitle
-                            },
+                            subtitle_hits: subtitle
+                                .as_deref()
+                                .map(|text| crate::highlight::ranges(text, &terms))
+                                .unwrap_or_default(),
+                            subtitle,
                             caption: launcher_caption(item),
                             icon: self.row_icons.get(index).cloned().flatten(),
                         }
@@ -5187,7 +5209,10 @@ struct LauncherRow {
     /// activation callback.
     index: usize,
     title: String,
+    /// Where the query sits inside the title, for the accent colour.
+    title_hits: Vec<std::ops::Range<usize>>,
     subtitle: Option<String>,
+    subtitle_hits: Vec<std::ops::Range<usize>>,
     /// A short label with its own fixed-width column (a source app, a status).
     caption: Option<String>,
     icon: Option<RowIcon>,
@@ -5288,6 +5313,30 @@ impl LauncherListDelegate {
     }
 }
 
+/// One line of row text, with the query terms picked out.
+///
+/// A row is 48 px tall and the list is a snapshot of the results, so the text
+/// stays on one line (see the `whitespace_nowrap` at the call site); the
+/// highlight only changes colour, never the metrics, so the rows keep lining
+/// up whatever matched.
+fn highlighted_line(
+    text: String,
+    hits: &[std::ops::Range<usize>],
+    accent: gpui::Rgba,
+) -> gpui::AnyElement {
+    if hits.is_empty() {
+        return text.into_any_element();
+    }
+    let style = gpui::HighlightStyle {
+        color: Some(gpui::Hsla::from(accent)),
+        font_weight: Some(gpui::FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    gpui::StyledText::new(text)
+        .with_highlights(hits.iter().map(|range| (range.clone(), style)))
+        .into_any_element()
+}
+
 impl ListDelegate for LauncherListDelegate {
     type Item = ListItem;
 
@@ -5359,19 +5408,32 @@ impl ListDelegate for LauncherListDelegate {
                     .flex_1()
                     .min_w(px(0.0))
                     .overflow_hidden()
+                    // One line each, always: a row is a fixed 48 px tall, and
+                    // a wrapped subtitle (a long content snippet has plenty
+                    // of spaces to wrap at) would paint over the row below.
                     .child(
                         div()
                             .text_size(px(15.0))
                             .text_color(color(text))
+                            .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(row.title.clone()),
+                            .child(highlighted_line(
+                                row.title.clone(),
+                                &row.title_hits,
+                                color(theme.accent),
+                            )),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(color(theme.item_subtitle))
+                            .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(row.subtitle.clone().unwrap_or_default()),
+                            .child(highlighted_line(
+                                row.subtitle.clone().unwrap_or_default(),
+                                &row.subtitle_hits,
+                                color(theme.accent),
+                            )),
                     ),
             )
             .when(show_caption, |el| {
@@ -5385,6 +5447,7 @@ impl ListDelegate for LauncherListDelegate {
                         .overflow_hidden()
                         .text_size(px(11.5))
                         .text_color(color(theme.item_subtitle))
+                        .whitespace_nowrap()
                         .text_ellipsis()
                         .child(row.caption.clone().unwrap_or_default()),
                 )

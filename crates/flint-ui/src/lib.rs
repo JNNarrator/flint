@@ -6,6 +6,7 @@
 pub mod apps_provider;
 pub mod brand;
 pub mod file_icons;
+pub mod highlight;
 pub mod page;
 pub mod page_store;
 pub mod panel_store;
