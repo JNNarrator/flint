@@ -1753,6 +1753,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
 ]

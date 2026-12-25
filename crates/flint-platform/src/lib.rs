@@ -12,6 +12,24 @@ pub mod fetch;
 mod icon_win;
 #[cfg(windows)]
 pub use icon_win::{file_icon_png, init_icon_thread};
+#[cfg(windows)]
+mod store_apps_win;
+#[cfg(windows)]
+pub use store_apps_win::{StoreApp, store_apps};
+
+/// A packaged app. Empty on every platform that does not have them.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreApp {
+    pub name: String,
+    pub aumid: String,
+}
+
+/// The packaged apps Windows lists. Nothing elsewhere.
+#[cfg(not(windows))]
+pub fn store_apps() -> Vec<StoreApp> {
+    Vec::new()
+}
 pub mod fsevents;
 pub mod index_watch;
 pub mod instance;
@@ -502,10 +520,23 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(target_os = "windows")]
 pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // A packaged app is not a file: `shell:AppsFolder\<AppUserModelId>` is a
+    // namespace path only Explorer resolves, and it activates the app. It
+    // returns at once, which is what a launcher wants.
+    if let Some(text) = path.to_str()
+        && text.starts_with(r"shell:AppsFolder\")
+    {
+        return std::process::Command::new("explorer.exe")
+            .arg(text)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|_| ());
+    }
     std::process::Command::new("cmd")
         .args(["/C", "start", ""])
         .arg(path)
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|_| ())
 }

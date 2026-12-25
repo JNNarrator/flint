@@ -646,6 +646,11 @@ impl LauncherView {
             ContentPlugin::default_roots(),
             flint_platform::data_dir().join("content-index.bin"),
         )));
+        // Store (UWP) apps have no file on disk, so the index cannot see
+        // them; the provider asks the shell for their names in the background.
+        // Registered everywhere: the list is simply empty off Windows.
+        host.registry()
+            .register(Arc::new(crate::apps_provider::AppsProvider::new()));
         host.registry()
             .register(Arc::new(crate::settings_provider::SettingsProvider));
         host.registry()
@@ -1160,32 +1165,39 @@ impl LauncherView {
             .map(|item| {
                 // Three sources, in order of how much they know:
                 //
-                // 1. an application gets the system icon, because the real
-                //    artwork of the app beats any generic glyph;
-                // 2. a file or folder gets the glyph for its kind;
-                // 3. a plugin that named a symbol gets that symbol.
-                if let Some(path) = item.path.as_deref() {
-                    let path = std::path::Path::new(path);
-                    return match crate::file_icons::glyph_for(path) {
-                        Some(name) => crate::ui_icons::lucide(name).map(RowIcon::Symbol),
-                        // An application: ask for its icon, and fall back to
-                        // the generic application glyph when it carries none
-                        // (some prebuilt bundles do not) or it has not been
-                        // extracted yet - a blank slot reads as "broken"
-                        // rather than "no artwork".
-                        None => worker
-                            .and_then(|worker| self.icons.get_or_request(path, &worker.requests))
-                            .or_else(|| self.icons.get(path))
-                            .map(|image| RowIcon::Image(ImageSource::Image(image)))
-                            .or_else(|| crate::ui_icons::lucide("app").map(RowIcon::Symbol)),
+                // 1. the system, when it knows the object better than a glyph
+                //    does - every path on Windows (the shell draws the icon of
+                //    every file type), an app bundle on macOS;
+                // 2. the glyph for the kind, which is what shows until that
+                //    answer arrives (a blank slot reads as "broken" rather
+                //    than "no artwork");
+                // 3. a symbol a plugin named.
+                let Some(path) = item.path.as_deref() else {
+                    return match &item.icon {
+                        flint_protocol::Icon::Symbol { name } => {
+                            crate::ui_icons::lucide(name).map(RowIcon::Symbol)
+                        }
+                        _ => None,
                     };
+                };
+                let path = std::path::Path::new(path);
+                let stand_in = || {
+                    crate::ui_icons::lucide(crate::file_icons::kind_glyph(path))
+                        .map(RowIcon::Symbol)
+                };
+                if !crate::file_icons::wants_system_icon(path) {
+                    return stand_in();
                 }
-                match &item.icon {
-                    flint_protocol::Icon::Symbol { name } => {
-                        crate::ui_icons::lucide(name).map(RowIcon::Symbol)
-                    }
-                    _ => None,
-                }
+                // Cached per file type unless the file carries its own
+                // artwork, so a page of documents does not empty the cache.
+                let key = crate::file_icons::shell_icon_key(path);
+                let image = match worker {
+                    Some(worker) => self.icons.get_or_request(&key, path, &worker.requests),
+                    None => self.icons.get(&key),
+                };
+                image
+                    .map(|image| RowIcon::Image(ImageSource::Image(image)))
+                    .or_else(stand_in)
             })
             .collect();
     }
@@ -2031,10 +2043,10 @@ impl Render for LauncherView {
         let list_column = list_column.child(list);
 
         let detail_pane = self.state.detail.clone().map(|detail| {
-            let icon = detail
-                .path
-                .as_deref()
-                .and_then(|path| self.icons.peek(std::path::Path::new(path)));
+            let icon = detail.path.as_deref().and_then(|path| {
+                let path = std::path::Path::new(path);
+                self.icons.peek(&crate::file_icons::shell_icon_key(path))
+            });
             detail_pane(detail, icon, theme)
         });
 

@@ -30,6 +30,7 @@
 - **内容搜索**：`c invoice` 在文本、代码、Markdown、PDF（文本层）和 DOCX / XLSX / PPTX 的正文里找（`~/Documents` / `~/Desktop` / `~/Downloads`，单文件 ≤1 MB、PDF ≤32 MB，总量 ≤16 MB）。索引缓存在 `content-index.bin`，重启只重新读 `(大小, 修改时间)` 变过的文件；后台每 10 分钟刷新一次。结果带命中片段，「明细」里显示文件开头几行。内容搜索只在 `c ` 作用域里回答，不参与全局列表——一次按键不用为整个文档库买单，也永远不会把名字结果挤出前几行。云盘占位文件直接跳过，不会为了搜索触发下载。
 - **多来源合并**：多个插件的结果按分数合并；来源超过一个时自动加分组标题。
 - **Windows 全盘与系统项**：所有固定盘 + 开始菜单都进索引；控制面板、此电脑、网络、回收站、任务管理器、服务、注册表编辑器等系统自带项按中/英/拼音可搜（按本机实际存在的程序过滤）。
+- **Windows 商店应用**：UWP / 微软商店应用没有可执行文件可索引，改为向 shell 枚举 `shell:AppsFolder`，按开始菜单里显示的名字（含中/英/拼音）搜到，回车交给系统按 AppUserModelId 启动。
 - **名称完全匹配优先**：查询正好是文件名（不含扩展名）时排在仅包含查询的名字之前——搜 `zcode` 时 `Zcode.exe` 在 `zcode-python.exe` 前；同名 `.exe` 优先于 `.lnk`。
 
 ### <img src="packaging/icons/ui-light/window-96.png" width="20" align="center"> 面板
@@ -45,7 +46,7 @@
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
 - 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。macOS 上后两档使用系统 `NSVisualEffectView` 模糊（GPUI 0.3.0 已适配 macOS 27，图层树确认有 `CABackdropLayer`），叠加层只负责液态玻璃的光影线索。
 - 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作。
-- 应用显示真实图标：macOS 直接解析 `.icns`，Windows 经 shell 取 `.exe` / `.lnk` / `.appref-ms` 的图标（后台线程提取并缓存）；其余文件按类型用 Lucide 字形。
+- 应用显示真实图标：macOS 直接解析 `.icns`；Windows 向 shell 要**每一个**文件、文件夹和程序的图标（后台线程提取并缓存，`.exe` / `.lnk` / 应用包按文件缓存，其余按扩展名缓存），取到之前先显示 Lucide 字形。
 
 ### <img src="packaging/icons/ui-light/keyboard-96.png" width="20" align="center"> 唤出
 
@@ -293,7 +294,7 @@ gpui-kit 默认资产只带 101 个组件图标；Flint 额外用到的 Lucide �
 
 | 位置 | 图标 |
 | --- | --- |
-| 结果行 | 按类型取 `folder` / `file` / `doc` / `txt` / `pdf` / `sheet` / `slides` / `image` / `video` / `audio` / `archive` / `code` / `config` / `font` / `link` / `db` / `package` / `executable`；应用包保留系统图标 |
+| 结果行 | 按类型取 `folder` / `file` / `doc` / `txt` / `pdf` / `sheet` / `slides` / `image` / `video` / `audio` / `archive` / `code` / `config` / `font` / `link` / `db` / `package` / `executable`；macOS 的应用包与 Windows 的所有路径改用系统图标，字形只在系统图标到达前顶上 |
 | 设置页 | `power`、`sun` / `moon`、`layers`、`refresh`、`font`、`keyboard` |
 | 页面标签 | `search`、`window` |
 | 通知 | `info`、`check`、`warning`、`error` |

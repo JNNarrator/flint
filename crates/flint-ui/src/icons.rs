@@ -92,15 +92,28 @@ impl IconCache {
 
     /// Icon for a path, asking `worker` for it if it is not in yet.
     ///
+    /// `key` is what the answer is cached under and `probe` is the path the
+    /// shell is asked about; they are the same for a program and differ for a
+    /// document, whose icon depends only on its type (see
+    /// `file_icons::shell_icon_key`).
+    ///
     /// Returns the icon when it is already known, and `None` both for "no
     /// icon" and "still being extracted" - the caller shows a stand-in
     /// either way and asks again when the worker reports back.
-    pub fn get_or_request(&self, path: &Path, worker: &Sender<PathBuf>) -> Option<Arc<Image>> {
-        if let Some(answered) = self.answered(path) {
+    pub fn get_or_request(
+        &self,
+        key: &Path,
+        probe: &Path,
+        worker: &Sender<IconRequest>,
+    ) -> Option<Arc<Image>> {
+        if let Some(answered) = self.answered(key) {
             return answered;
         }
-        self.insert(path, Entry::Pending);
-        let _ = worker.send(path.to_path_buf());
+        self.insert(key, Entry::Pending);
+        let _ = worker.send(IconRequest {
+            key: key.to_path_buf(),
+            probe: probe.to_path_buf(),
+        });
         None
     }
 
@@ -123,10 +136,19 @@ impl IconCache {
     }
 }
 
+/// One icon request: the key to cache the answer under, and the path the
+/// shell is asked about. They differ for a document, whose icon depends only
+/// on its type.
+#[derive(Debug, Clone)]
+pub struct IconRequest {
+    pub key: PathBuf,
+    pub probe: PathBuf,
+}
+
 /// The channel a row's icon is requested through, and the one the worker
 /// wakes the UI on.
 pub struct IconWorker {
-    pub requests: Sender<PathBuf>,
+    pub requests: Sender<IconRequest>,
     pub updates: std::sync::mpsc::Receiver<()>,
 }
 
@@ -134,7 +156,7 @@ pub struct IconWorker {
 /// for it to do, and every icon is read inline).
 #[cfg(target_os = "windows")]
 pub fn start_worker(cache: Arc<IconCache>) -> Option<IconWorker> {
-    let (requests, rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (requests, rx) = std::sync::mpsc::channel::<IconRequest>();
     let (updates, wake) = std::sync::mpsc::channel::<()>();
     let started = std::thread::Builder::new()
         .name("flint-icons".to_string())
@@ -142,10 +164,10 @@ pub fn start_worker(cache: Arc<IconCache>) -> Option<IconWorker> {
             if let Err(error) = flint_platform::init_icon_thread() {
                 tracing::debug!(target: "flint", %error, "icon worker runs without COM");
             }
-            for path in rx {
-                let image = flint_platform::file_icon_png(&path)
+            for request in rx {
+                let image = flint_platform::file_icon_png(&request.probe)
                     .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                cache.resolve(&path, image);
+                cache.resolve(&request.key, image);
                 // Coalesce: the UI re-reads every visible row, one wake-up
                 // per answer is all it needs.
                 let _ = updates.send(());
