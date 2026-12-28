@@ -51,8 +51,9 @@ pub enum Capability {
     StorageKv,
     #[serde(rename = "storage.blob")]
     StorageBlob,
-    #[serde(rename = "ui.detail")]
-    UiDetail,
+    // `ui.detail` was removed: a plugin's detail panel is produced by the
+    // `detail` RPC method, not by a capability. Keeping a second name for the
+    // same thing only invited confusion in manifests and permission prompts.
     #[serde(rename = "ui.form")]
     UiForm,
     /// Open a window of the plugin's own, with its own input area.
@@ -102,7 +103,6 @@ impl Capability {
             Capability::StorageBlob => {
                 "在插件自己的目录里保存较大的文件（有容量上限），其他插件读不到。"
             }
-            Capability::UiDetail => "在结果右侧显示一个详情面板。",
             Capability::UiForm => "在面板里显示一个可以填写的表单。",
             Capability::UiWindow => "打开属于它自己的窗口，里面可以放任何内容。",
             Capability::UiPin => "把插件自己的窗口钉在屏幕最前面，并放到你指定的位置。",
@@ -146,7 +146,6 @@ pub const ALL: &[Capability] = &[
     Capability::ClipboardWatch,
     Capability::StorageKv,
     Capability::StorageBlob,
-    Capability::UiDetail,
     Capability::UiForm,
     Capability::UiWindow,
     Capability::UiPin,
@@ -186,7 +185,6 @@ impl Capability {
             Capability::ClipboardWatch => "clipboard.watch",
             Capability::StorageKv => "storage.kv",
             Capability::StorageBlob => "storage.blob",
-            Capability::UiDetail => "ui.detail",
             Capability::UiForm => "ui.form",
             Capability::UiWindow => "ui.window",
             Capability::UiPin => "ui.pin",
@@ -200,8 +198,8 @@ impl Capability {
         use Capability::*;
         match self {
             FsRead | FsList | FsScan | FsHash | AppList | AppLaunch | ProcessList
-            | ClipboardRead | StorageKv | StorageBlob | UiDetail | UiForm | UiWindow | UiPin
-            | Notify | Hotkey => Risk::Low,
+            | ClipboardRead | StorageKv | StorageBlob | UiForm | UiWindow | UiPin | Notify
+            | Hotkey => Risk::Low,
 
             ProcessKill | ProcessSetPriority | ClipboardWrite | ClipboardWatch | FsQuarantine => {
                 Risk::Medium
@@ -325,7 +323,7 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), ALL.len(), "ALL must not contain duplicates");
-        assert_eq!(seen.len(), 26);
+        assert_eq!(seen.len(), 25);
     }
 
     #[test]

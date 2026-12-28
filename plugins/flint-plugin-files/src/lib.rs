@@ -124,6 +124,14 @@ impl Provider for FilesPlugin {
         // One clock read per query, and one lock: the table is tiny and only
         // read, so a poisoned lock just means "no history".
         let now = unix_now();
+        // The UTC offset is only needed when a `modified:` window is present;
+        // asking for it is a cheap syscall but no reason to pay it every
+        // keystroke.
+        let utc_offset = if filters.modified.is_some() {
+            flint_platform::local_utc_offset_secs()
+        } else {
+            0
+        };
         let frecency = self.frecency.lock().unwrap_or_else(|e| e.into_inner());
         // Filters are applied after ranking, so ask for extra rows when one
         // may discard some. Bounded: a query is still a keystroke.
@@ -147,6 +155,17 @@ impl Provider for FilesPlugin {
                         .unwrap_or_default();
                     if !filters.matches(kind, name, &dir) {
                         return None;
+                    }
+                    // `modified:` / `size:` are answered from a live `stat` of
+                    // this candidate, not from the index: statting every file
+                    // during the full-disk scan measured +83~114% and was
+                    // rejected, so only the handful of rows actually considered
+                    // here (<= 512) pay for it.
+                    if filters.modified.is_some() || !filters.sizes.is_empty() {
+                        let (size, mtime) = metadata_for(&path);
+                        if !filters.matches_metadata(size, mtime, now as u64, utc_offset) {
+                            return None;
+                        }
                     }
                 }
                 let path_text = path.display().to_string();
@@ -244,6 +263,25 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// `(size, mtime)` from one `stat`. A path whose metadata cannot be read reads
+/// as `(0, 0)`; a `modified:` window then does not match it, which is the honest
+/// answer when we cannot confirm when it changed.
+fn metadata_for(path: &std::path::Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(md) => {
+            let size = if md.is_dir() { 0 } else { md.len() };
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (size, mtime)
+        }
+        Err(_) => (0, 0),
+    }
 }
 
 /// Deterministic id from the path, so selection and frecency stay stable across

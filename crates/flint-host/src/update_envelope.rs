@@ -24,11 +24,12 @@
 //!
 //! # Key management
 //!
-//! [`UPDATE_PUBKEY_X963`] is `None` until a release key is generated and
-//! embedded (see `docs/更新签名.md`). A build without a key ignores envelopes
-//! and falls back to `SHA256SUMS`, which is the pre-signing behaviour: this is
-//! a transition, not a silent downgrade - a release that publishes an envelope
-//! to a keyless build is logged.
+//! [`UPDATE_PUBKEY_X963`] embeds the release key (see `docs/更新签名.md`), so a
+//! release that publishes an `update.json` is verified before it is offered. A
+//! build without a key would ignore envelopes and fall back to `SHA256SUMS`
+//! (the pre-signing behaviour); that path is kept for keyless forks and logged
+//! when an envelope reaches a keyless build, but the shipped builds now have a
+//! key.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -44,8 +45,18 @@ pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 
 /// The release signing key, uncompressed X9.63 (65 bytes).
 ///
-/// `None` means this build does not verify signatures yet.
-pub const UPDATE_PUBKEY_X963: Option<[u8; 65]> = None;
+/// Generated 2026-12-28. The matching private key is **not** in this repository
+/// (see `docs/更新签名.md`): it lives in the maintainer's password manager and
+/// in the `UPDATE_SIGNING_KEY` GitHub Actions secret. Losing it means no further
+/// signed releases except a one-time "trust restart"; leaking it means rotating
+/// the key with a new build.
+pub const UPDATE_PUBKEY_X963: Option<[u8; 65]> = Some([
+    0x04, 0x9d, 0x56, 0xc7, 0x64, 0x0e, 0x1d, 0x9b, 0xc2, 0xde, 0xa1, 0xb0, 0x4d, 0x04, 0x9f, 0x57,
+    0x6c, 0xd1, 0xed, 0x7b, 0xad, 0x20, 0x85, 0xcb, 0x44, 0xa2, 0xaf, 0x9a, 0x8d, 0x3d, 0xd5, 0x23,
+    0xb2, 0xa1, 0xfe, 0x48, 0x30, 0xbb, 0xdb, 0xfc, 0x27, 0x7f, 0x51, 0x4c, 0xe8, 0x61, 0xed, 0x1a,
+    0xb6, 0x5e, 0x74, 0x7d, 0xc9, 0x5f, 0xf1, 0xbc, 0x7f, 0x1e, 0xdc, 0xfd, 0x8b, 0x6e, 0x7d, 0x60,
+    0xbc,
+]);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Envelope {

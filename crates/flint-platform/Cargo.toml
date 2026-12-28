@@ -33,6 +33,11 @@ image = { version = "0.25", default-features = false, features = ["png", "tiff"]
 
 [dependencies]
 notify = "8"
+# The one place a wall-clock timezone is needed: `modified:` compares a file's
+# mtime against the user's local calendar day, so the file provider asks the
+# platform for the current UTC offset. `time` is already in the dependency
+# graph; only its local-offset feature is new.
+time = { version = "0.3", features = ["local-offset"] }
 # Chinese app names are transliterated into search aliases at index time
 # (`微信` -> `weixin` / `wx`). `plain` only: the index compares ASCII, so tones
 # and heteronyms are unused data.

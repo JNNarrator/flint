@@ -97,6 +97,48 @@ pub enum View {
     /// renders expand/collapse, a search filter and copy actions; the plugin
     /// only hands over the data.
     Tree { root: TreeNode },
+    /// A small form: a set of fields plus a submit label. The host renders the
+    /// fields and, on submit, sends a `Submit` event whose `values` carry one
+    /// entry per field key. Used by plugins that need a one-shot input (rename,
+    /// new item, parameters) without building their own input handling.
+    Form {
+        fields: Vec<FormField>,
+        /// Label on the submit button, e.g. "保存". Empty means "提交".
+        #[serde(default)]
+        submit: String,
+    },
+}
+
+/// One field of a [`View::Form`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormField {
+    /// Identifier the plugin keys the submitted value by.
+    pub key: String,
+    /// Visible label.
+    pub label: String,
+    #[serde(default)]
+    pub kind: FieldKind,
+    /// Initial value.
+    #[serde(default)]
+    pub value: String,
+    /// Options for [`FieldKind::Select`]; a toggle ignores them.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Placeholder for text / number fields.
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    #[default]
+    Text,
+    Number,
+    /// A yes/no switch. The submitted value is `"true"` or `"false"`.
+    Toggle,
+    /// One of `options`. The submitted value is the chosen option.
+    Select,
 }
 
 /// One node of a [`View::Tree`].
@@ -162,6 +204,7 @@ impl View {
             View::List { items, .. } => format!("{} 项", items.len()),
             View::Notice { message, .. } => message.clone(),
             View::Tree { root } => format!("{} 节点", root.size()),
+            View::Form { fields, .. } => format!("{} 个字段", fields.len()),
         }
     }
 }
@@ -233,6 +276,9 @@ pub struct WindowEvent {
     /// For `Action`: the action or chip id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    /// For `Submit`: the form's field values, keyed by `FormField.key`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub values: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -350,5 +396,48 @@ mod tests {
         assert!(!root.children[1].is_leaf(), "nested is a container");
         assert!(root.children[1].children[0].is_leaf(), "deep is a leaf");
         assert_eq!(view.summary(), "4 节点");
+    }
+
+    #[test]
+    fn a_form_view_round_trips_and_submit_carries_values() {
+        let view = View::Form {
+            submit: "保存".into(),
+            fields: vec![
+                FormField {
+                    key: "name".into(),
+                    label: "名称".into(),
+                    kind: FieldKind::Text,
+                    value: "x".into(),
+                    options: vec![],
+                    placeholder: String::new(),
+                },
+                FormField {
+                    key: "dry".into(),
+                    label: "预览".into(),
+                    kind: FieldKind::Toggle,
+                    value: "true".into(),
+                    options: vec![],
+                    placeholder: String::new(),
+                },
+            ],
+        };
+        let json = serde_json::to_string(&view).unwrap();
+        let back: View = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, view);
+        assert_eq!(view.summary(), "2 个字段");
+
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("name".to_string(), "y".to_string());
+        let event = WindowEvent {
+            window: 1,
+            kind: WindowEventKind::Submit,
+            text: String::new(),
+            item: None,
+            action: None,
+            values,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let back: WindowEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.values.get("name").map(String::as_str), Some("y"));
     }
 }

@@ -98,8 +98,73 @@ jobs:
             dist/*.zip
             dist/*setup.exe
 
-  publish:
+  # Sign the release metadata with the offline release key, so a build that
+  # embeds the matching public key can prove the installers came from the
+  # maintainer and refuse a replayed older release. Runs on macOS because
+  # flint-host's platform crate is only portable to macOS/Windows targets; the
+  # produced `update.json` is handed to `publish` as an artifact.
+  sign:
     needs: [macos, windows]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build signer
+        run: cargo build --release -p flint-host --example sign-release
+
+      # Without the secret (a fork, or before the key is created) skip cleanly:
+      # the release still ships and clients fall back to SHA256SUMS.
+      - name: Generate and sign update.json
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY:-}" ]; then
+            echo "UPDATE_SIGNING_KEY not set; skipping signed metadata (SHA256SUMS only)."
+            exit 0
+          fi
+          mkdir -p staged envelope
+          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' \) \
+            -exec cp {} staged/ \;
+          python3 - "${{ steps.version.outputs.value }}" staged > payload.json <<'PY'
+          import hashlib, json, os, sys
+          version, staged = sys.argv[1], sys.argv[2]
+          assets = []
+          for name in sorted(os.listdir(staged)):
+              path = os.path.join(staged, name)
+              if os.path.isfile(path):
+                  with open(path, "rb") as fh:
+                      digest = hashlib.sha256(fh.read()).hexdigest()
+                  assets.append({"name": name, "sha256": digest})
+          print(json.dumps({"version": version, "assets": assets}))
+          PY
+          SEQ=$(tr -d '[:space:]' < packaging/update-seq.txt)
+          ./target/release/examples/sign-release "$UPDATE_SIGNING_KEY" payload.json "$SEQ" > envelope/update.json
+          cat envelope/update.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-update-envelope
+          path: envelope/update.json
+          if-no-files-found: ignore
+
+  publish:
+    needs: [macos, windows, sign]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -109,7 +174,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' -o -name '*.flintplugin' \) \
+          find artifacts -type f \( -name '*.dmg' -o -name '*.zip' -o -name '*setup.exe' -o -name '*.flintplugin' -o -name 'update.json' \) \
             -exec cp {} release/ \;
           ls -la release
 

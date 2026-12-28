@@ -135,7 +135,7 @@ const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 const SETTINGS_ROWS: usize = 7;
 
 /// What the launcher starts with, read from `config.toml`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct InitialSettings {
     pub appearance: crate::theme::Appearance,
     pub glass: crate::theme::GlassMode,
@@ -145,6 +145,9 @@ pub struct InitialSettings {
     pub editor_font_size: u32,
     /// Font size for the tree pane in plugin tabs.
     pub tree_font_size: u32,
+    /// Extra directories the `c ` content search indexes. Empty keeps the
+    /// default Documents / Desktop / Downloads.
+    pub content_roots: Vec<std::path::PathBuf>,
 }
 /// Source id for the idle "recently opened" rows.
 const RECENTS_SOURCE: &str = "dev.flint.recents";
@@ -218,6 +221,9 @@ pub struct LauncherView {
     /// Queries run on their own thread. The frame thread only submits and
     /// drains; a slow plugin no longer freezes typing.
     query_worker: flint_host::QueryWorker,
+    /// A query has been submitted and its answer has not landed yet. Drives the
+    /// "正在搜索…" hint, so a slow provider does not read as "no results".
+    query_in_flight: bool,
     /// What the user has opened, shared with the files provider: the ranking
     /// table and the record of an open are the same table, so a row can be
     /// nudged up the moment it is chosen.
@@ -639,10 +645,21 @@ impl LauncherView {
         )));
         host.registry()
             .register(Arc::new(FilesPlugin::new(index, frecency.clone())));
-        // Content search reads the usual document folders in the background.
-        // It answers only under `c `, so this does not touch global queries.
+        // Content search reads the usual document folders (plus any the user
+        // configured) in the background. It answers only under `c `, so this
+        // does not touch global queries.
+        let content_roots = if settings.content_roots.is_empty() {
+            ContentPlugin::default_roots()
+        } else {
+            settings
+                .content_roots
+                .iter()
+                .filter(|path| path.is_dir())
+                .cloned()
+                .collect()
+        };
         host.registry().register(Arc::new(ContentPlugin::new(
-            ContentPlugin::default_roots(),
+            content_roots,
             flint_platform::data_dir().join("content-index.bin"),
         )));
         // Store (UWP) apps have no file on disk, so the index cannot see
@@ -678,6 +695,7 @@ impl LauncherView {
         let mut view = Self {
             state,
             query_worker: flint_host::QueryWorker::spawn(engine.clone()),
+            query_in_flight: false,
             frecency,
             panel_positions: crate::panel_store::load(&panel_positions_path),
             panel_positions_path,
@@ -760,8 +778,14 @@ impl LauncherView {
         // for the plugins to answer.
         self.scope = self.engine.scope_for(&self.state.input);
         match self.state.begin_query() {
-            Some(query) => self.query_worker.submit(query),
-            None => self.refresh_idle(),
+            Some(query) => {
+                self.query_worker.submit(query);
+                self.query_in_flight = true;
+            }
+            None => {
+                self.refresh_idle();
+                self.query_in_flight = false;
+            }
         }
         cx.notify();
     }
@@ -782,6 +806,7 @@ impl LauncherView {
         if !self.state.apply_for(outcome.generation, outcome.result) {
             return false;
         }
+        self.query_in_flight = false;
         self.source_count = self.engine.source_count(&self.state.results);
         self.launcher_scroll_to_top = true;
         self.refresh_icons();
@@ -2077,6 +2102,23 @@ impl Render for LauncherView {
                     .text_size(px(10.5))
                     .text_color(color(theme.hint_text))
                     .child(status),
+            );
+        }
+        // A query is out but no answer yet: say so, instead of letting the old
+        // list (or an empty one) read as final.
+        if self.query_in_flight
+            && self.scope_status().is_none()
+            && !self.state.input.trim().is_empty()
+        {
+            list_column = list_column.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(SCOPE_ROW_HEIGHT))
+                    .px(px(INPUT_PADDING_X))
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child("正在搜索…"),
             );
         }
         let list_column = list_column.child(list);
@@ -5293,6 +5335,9 @@ struct LauncherListDelegate {
     /// The active scope's status line, if it has one. When it does, the list
     /// is empty *because* of that status, so the empty state says nothing.
     status: Option<String>,
+    /// A query is in flight: the hint line already says "正在搜索…", so the
+    /// empty state stays silent rather than claiming "没有匹配项".
+    query_in_flight: bool,
     /// Whether any visible row has a caption. When none do, the column is not
     /// reserved at all, so a plain result list keeps the full width for its
     /// title.
@@ -5317,6 +5362,7 @@ impl LauncherListDelegate {
                     positions: Vec::new(),
                     input_empty: true,
                     status: None,
+                    query_in_flight: false,
                     show_caption: false,
                     theme: Theme::dark(),
                 },
@@ -5348,6 +5394,7 @@ impl LauncherListDelegate {
         }
         self.input_empty = view.state.input.is_empty();
         self.status = view.scope_status();
+        self.query_in_flight = view.query_in_flight;
         self.theme = view.state.theme();
         self.selected = self.position_of(view.state.selected);
         self.selected
@@ -5519,9 +5566,9 @@ impl ListDelegate for LauncherListDelegate {
     ) -> impl IntoElement {
         let label = if self.input_empty {
             "输入以开始搜索"
-        } else if self.status.is_some() {
-            // The line above already says why the list is empty; "no matches"
-            // here would contradict it.
+        } else if self.status.is_some() || self.query_in_flight {
+            // The line above already says why the list is empty ("正在搜索…" or
+            // a scope status); "no matches" here would contradict it.
             ""
         } else {
             "没有匹配项"
@@ -5746,6 +5793,16 @@ pub(crate) fn color(packed: u32) -> gpui::Rgba {
     )
 }
 
+/// Expand a leading `~` in a configured path to the user's home directory.
+fn expand_home_path(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix('~')
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return std::path::PathBuf::from(home).join(rest.trim_start_matches('/'));
+    }
+    std::path::PathBuf::from(raw)
+}
+
 /// Open the launcher window. Blocks until the app quits.
 ///
 /// `hidden` is the login launch: everything starts - index, hotkey, tray,
@@ -5775,6 +5832,11 @@ pub fn run(
         check_updates: config.check_updates,
         editor_font_size: config.editor_font_size,
         tree_font_size: config.tree_font_size,
+        content_roots: config
+            .content_roots
+            .iter()
+            .map(|root| expand_home_path(root))
+            .collect(),
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one

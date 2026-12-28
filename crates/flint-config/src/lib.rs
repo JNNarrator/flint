@@ -44,6 +44,10 @@ pub struct Config {
     pub roots: Vec<String>,
     /// Skip directories whose name matches any of these.
     pub exclude: Vec<String>,
+    /// Extra directories the `c ` content search indexes, on top of the default
+    /// Documents / Desktop / Downloads. Empty keeps the defaults; a leading `~`
+    /// expands to the home directory.
+    pub content_roots: Vec<String>,
     /// The raw `[keys]` table, exactly as written in the file.
     pub keys: keymap::RawKeymap,
     /// Deprecated: kept only so existing config files still parse.
@@ -162,6 +166,7 @@ impl Default for Config {
             hotkey: format!("{}+shift+space", keymap::primary_modifier()),
             roots: Vec::new(),
             exclude: Vec::new(),
+            content_roots: Vec::new(),
             keys: keymap::RawKeymap::default(),
             plugin_windows: PluginWindowMode::default(),
             plugin_window_layout: PluginWindowLayout::default(),

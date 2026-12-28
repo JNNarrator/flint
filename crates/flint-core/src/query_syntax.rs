@@ -11,6 +11,8 @@
 //! | `kind:app` / `kind:file` / `kind:folder` | keep one kind; repeatable |
 //! | `path:~/Downloads` | parent directory starts with this prefix |
 //! | `ext:pdf` or `.pdf` | name ends with this extension |
+//! | `modified:today` / `modified:2026-12-01` / `modified:>2026-12-01` | mtime window |
+//! | `size:>10mb` / `size:<500kb` | file size window |
 //! | `"annual report"` | name contains this phrase |
 //! | anything else | free text, searched as before |
 //!
@@ -18,11 +20,11 @@
 //! plugin may legitimately search for a string that contains a colon, and a
 //! launcher should not argue with what was typed.
 //!
-//! `modified:` and `size:` are deliberately **not** here. They are useful, but
-//! the index stores neither mtime nor size (the scan never calls `metadata`,
-//! which is what keeps a full-disk walk cheap). Parsing them without honoring
-//! them would silently return unfiltered results, which is worse than not
-//! offering the syntax at all.
+//! `modified:` and `size:` are honored against real metadata: the index stores
+//! each file's `(mtime, size)` (`FLNTSLB7`). Time windows are interpreted
+//! against the user's **local** calendar day. "Now" and the UTC offset are
+//! injected by the caller, so this module stays a pure, testable function over
+//! strings and numbers - it never reads the system clock itself.
 
 use crate::Kind;
 
@@ -36,8 +38,101 @@ pub struct Filters {
     pub extensions: Vec<String>,
     /// Lowercase phrases, each of which must appear in the name.
     pub phrases: Vec<String>,
+    /// Modification-time window, if `modified:` was given.
+    pub modified: Option<ModifiedFilter>,
+    /// File-size windows. All must hold, so a contradictory pair such as
+    /// `size:>1mb size:<1kb` matches nothing rather than silently widening.
+    pub sizes: Vec<SizeFilter>,
     /// Free text, lowercased and space-joined.
     pub text: String,
+}
+
+/// A `modified:` window. Day-aligned variants are interpreted in local time;
+/// rolling variants count back from "now" in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifiedFilter {
+    /// The current local calendar day.
+    Today,
+    /// The last 7 days, rolling.
+    Week,
+    /// The last 30 days, rolling.
+    Month,
+    /// The last 365 days, rolling.
+    Year,
+    /// Exactly this local calendar day.
+    On { y: i32, m: u32, d: u32 },
+    /// A local calendar day strictly after this one.
+    After { y: i32, m: u32, d: u32 },
+    /// A local calendar day strictly before this one.
+    Before { y: i32, m: u32, d: u32 },
+}
+
+impl ModifiedFilter {
+    /// Does `mtime_secs` fall in this window, given the current time and the
+    /// machine's UTC offset (both in seconds)? Pure: the caller supplies both.
+    pub fn matches(self, mtime_secs: u64, now_secs: u64, utc_offset_secs: i32) -> bool {
+        // A file cannot have been modified in the future by more than clock
+        // skew; treat any future mtime as "now" so `today` still matches it.
+        let mtime = mtime_secs.min(now_secs);
+        match self {
+            ModifiedFilter::Today => {
+                local_day(mtime, utc_offset_secs) == local_day(now_secs, utc_offset_secs)
+            }
+            ModifiedFilter::Week => now_secs.saturating_sub(mtime) <= 7 * 86_400,
+            ModifiedFilter::Month => now_secs.saturating_sub(mtime) <= 30 * 86_400,
+            ModifiedFilter::Year => now_secs.saturating_sub(mtime) <= 365 * 86_400,
+            ModifiedFilter::On { y, m, d } => {
+                local_day(mtime, utc_offset_secs) == days_from_civil(y, m, d)
+            }
+            ModifiedFilter::After { y, m, d } => {
+                local_day(mtime, utc_offset_secs) > days_from_civil(y, m, d)
+            }
+            ModifiedFilter::Before { y, m, d } => {
+                local_day(mtime, utc_offset_secs) < days_from_civil(y, m, d)
+            }
+        }
+    }
+}
+
+/// A `size:` window. `>` and `<` are the only operators - an exact byte match is
+/// not something anyone types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeFilter {
+    pub op: CmpOp,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Greater,
+    Less,
+}
+
+impl SizeFilter {
+    pub fn matches(self, size: u64) -> bool {
+        match self.op {
+            CmpOp::Greater => size > self.bytes,
+            CmpOp::Less => size < self.bytes,
+        }
+    }
+}
+
+/// The local calendar day (days since the Unix epoch) of a Unix timestamp.
+fn local_day(secs: u64, utc_offset_secs: i32) -> i64 {
+    (secs as i64 + utc_offset_secs as i64).div_euclid(86_400)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`, valid for any `y`). Pure integer math, so it is fully
+/// testable and needs no date crate.
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64; // March-based month
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146097 + doe - 719468
 }
 
 impl Filters {
@@ -47,6 +142,27 @@ impl Filters {
             || !self.path_prefixes.is_empty()
             || !self.extensions.is_empty()
             || !self.phrases.is_empty()
+            || self.modified.is_some()
+            || !self.sizes.is_empty()
+    }
+
+    /// Do this entry's `(mtime, size)` satisfy the metadata filters? Called by
+    /// the provider after name/kind/extension filters pass. Both `now` and the
+    /// UTC offset are supplied by the caller so this stays pure.
+    pub fn matches_metadata(
+        &self,
+        size: u64,
+        mtime_secs: u64,
+        now_secs: u64,
+        utc_offset_secs: i32,
+    ) -> bool {
+        if !self.sizes.iter().all(|f| f.matches(size)) {
+            return false;
+        }
+        if let Some(modified) = self.modified {
+            return modified.matches(mtime_secs, now_secs, utc_offset_secs);
+        }
+        true
     }
 
     /// Replace a leading `~` in path prefixes with the user's home directory.
@@ -137,6 +253,14 @@ pub fn parse(input: &str) -> Filters {
                     Some(extension) => filters.extensions.push(extension),
                     None => words.push(text.to_string()),
                 },
+                "modified" => match parse_modified(value) {
+                    Some(window) => filters.modified = Some(window),
+                    None => words.push(text.to_string()),
+                },
+                "size" => match parse_size(value) {
+                    Some(window) => filters.sizes.push(window),
+                    None => words.push(text.to_string()),
+                },
                 _ => words.push(text.to_string()),
             }
             continue;
@@ -223,6 +347,80 @@ fn extension(value: &str) -> Option<String> {
         return None;
     }
     Some(value.to_ascii_lowercase())
+}
+
+/// `today` / `week` / `month` / `year`, or `YYYY-MM-DD` with an optional
+/// leading `>` / `<`. Anything else returns `None`, so the token falls back to
+/// free text instead of being silently dropped.
+fn parse_modified(value: &str) -> Option<ModifiedFilter> {
+    let value = value.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "today" => return Some(ModifiedFilter::Today),
+        "week" => return Some(ModifiedFilter::Week),
+        "month" => return Some(ModifiedFilter::Month),
+        "year" => return Some(ModifiedFilter::Year),
+        _ => {}
+    }
+    let (op, date) = if let Some(rest) = value.strip_prefix('>') {
+        (Some(CmpOp::Greater), rest)
+    } else if let Some(rest) = value.strip_prefix('<') {
+        (Some(CmpOp::Less), rest)
+    } else {
+        (None, value)
+    };
+    let (y, m, d) = parse_date(date.trim())?;
+    Some(match op {
+        None => ModifiedFilter::On { y, m, d },
+        Some(CmpOp::Greater) => ModifiedFilter::After { y, m, d },
+        Some(_) => ModifiedFilter::Before { y, m, d },
+    })
+}
+
+/// `YYYY-MM-DD`, validated into a real calendar day.
+fn parse_date(value: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = value.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// `>10mb` / `<500kb`, with `b` / `kb` / `mb` / `gb` (1024-based) or a bare
+/// byte count. The operator is required: `size:10mb` is ambiguous, so it stays
+/// free text.
+fn parse_size(value: &str) -> Option<SizeFilter> {
+    let value = value.trim();
+    let (op, rest) = if let Some(rest) = value.strip_prefix('>') {
+        (CmpOp::Greater, rest)
+    } else {
+        (CmpOp::Less, value.strip_prefix('<')?)
+    };
+    let rest = rest.trim().to_ascii_lowercase();
+    let split = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    let (number, unit) = rest.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let multiplier: u64 = match unit.trim() {
+        "" | "b" => 1,
+        "k" | "kb" => 1024,
+        "m" | "mb" => 1024 * 1024,
+        "g" | "gb" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    Some(SizeFilter {
+        op,
+        bytes: (number * multiplier as f64) as u64,
+    })
 }
 
 #[cfg(test)]
@@ -328,5 +526,128 @@ mod tests {
     #[test]
     fn empty_input_is_empty() {
         assert_eq!(parse("   "), Filters::default());
+    }
+
+    #[test]
+    fn size_parses_units_and_operators() {
+        assert_eq!(
+            parse("size:>10mb report").sizes,
+            vec![SizeFilter {
+                op: CmpOp::Greater,
+                bytes: 10 * 1024 * 1024
+            }]
+        );
+        assert_eq!(
+            parse("size:<500kb").sizes,
+            vec![SizeFilter {
+                op: CmpOp::Less,
+                bytes: 500 * 1024
+            }]
+        );
+        // Bare bytes.
+        assert_eq!(parse("size:>1000").sizes[0].bytes, 1000);
+        // No operator is ambiguous: stays text.
+        let filters = parse("size:10mb");
+        assert!(filters.sizes.is_empty());
+        assert_eq!(filters.text, "size:10mb");
+        // An unknown unit is not a filter either.
+        assert!(parse("size:>10zb").sizes.is_empty());
+    }
+
+    #[test]
+    fn size_filters_all_must_hold() {
+        // Contradictory windows match nothing rather than widening.
+        let filters = parse("size:>1mb size:<1kb");
+        assert_eq!(filters.sizes.len(), 2);
+        assert!(!filters.matches_metadata(2 * 1024 * 1024, 0, 0, 0));
+        assert!(!filters.matches_metadata(512, 0, 0, 0));
+        // A consistent pair still matches.
+        let filters = parse("size:>1kb size:<1mb");
+        assert!(filters.matches_metadata(2 * 1024, 0, 0, 0));
+        assert!(!filters.matches_metadata(2 * 1024 * 1024, 0, 0, 0));
+    }
+
+    #[test]
+    fn modified_relative_windows() {
+        let now = 1_800_000_000u64; // arbitrary fixed instant
+        // week = last 7 days.
+        assert!(
+            parse("modified:week")
+                .modified
+                .unwrap()
+                .matches(now - 86_400, now, 0)
+        );
+        assert!(
+            !parse("modified:week")
+                .modified
+                .unwrap()
+                .matches(now - 8 * 86_400, now, 0)
+        );
+        // month / year.
+        assert!(
+            parse("modified:month")
+                .modified
+                .unwrap()
+                .matches(now - 29 * 86_400, now, 0)
+        );
+        assert!(
+            parse("modified:year")
+                .modified
+                .unwrap()
+                .matches(now - 300 * 86_400, now, 0)
+        );
+    }
+
+    #[test]
+    fn modified_today_uses_local_calendar_day() {
+        // 2026-12-28 00:30 UTC = 2026-12-28 08:30 at UTC+8: both "today".
+        let now = 1_798_417_800u64; // 2026-12-28T00:30:00Z
+        let offset = 8 * 3600;
+        let earlier_today = now - 3600; // 23:30 UTC prev day = 07:30 local same day
+        let yesterday_local = now - 12 * 3600; // 12:30 local *previous* day
+        let today = parse("modified:today").modified.unwrap();
+        assert!(today.matches(earlier_today, now, offset));
+        assert!(!today.matches(yesterday_local, now, offset));
+    }
+
+    #[test]
+    fn modified_explicit_dates() {
+        // 2026-12-28 is 20_750-ish days after the epoch; just check the three
+        // operators agree on ordering for a fixed mtime on that day.
+        let day = days_from_civil(2026, 12, 28) * 86_400;
+        let mtime = (day + 3600) as u64;
+        let now = mtime + 86_400;
+        assert!(
+            parse("modified:2026-12-28")
+                .modified
+                .unwrap()
+                .matches(mtime, now, 0)
+        );
+        assert!(
+            parse("modified:>2026-12-27")
+                .modified
+                .unwrap()
+                .matches(mtime, now, 0)
+        );
+        assert!(
+            !parse("modified:<2026-12-27")
+                .modified
+                .unwrap()
+                .matches(mtime, now, 0)
+        );
+        assert!(
+            parse("modified:<2026-12-29")
+                .modified
+                .unwrap()
+                .matches(mtime, now, 0)
+        );
+    }
+
+    #[test]
+    fn days_from_civil_known_values() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1970, 1, 2), 1);
+        assert_eq!(days_from_civil(2000, 3, 1), 11017);
+        assert_eq!(days_from_civil(2026, 12, 28), 20_815);
     }
 }

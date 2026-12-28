@@ -17,6 +17,6 @@ pub use query::{Query, QueryResult};
 #[allow(deprecated)]
 pub use window::WindowMode;
 pub use window::{
-    ListFilter, NoticeLevel, Retention, TreeNode, View, WindowEvent, WindowEventKind,
-    WindowRequest, WindowResponse,
+    FieldKind, FormField, ListFilter, NoticeLevel, Retention, TreeNode, View, WindowEvent,
+    WindowEventKind, WindowRequest, WindowResponse,
 };

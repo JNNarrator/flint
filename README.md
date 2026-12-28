@@ -25,7 +25,7 @@
 - **应用优先 + 位置优先**：标准安装位置（`/Applications`、`~/Applications`、Windows 开始菜单 / Program Files）里的应用获得加分，`/Volumes` 挂载卷和 `.cache` / `/Library` 等目录降权——安装盘 DMG 里的同名副本不会挤掉已安装的版本，`~/.cache/puppeteer/chrome` 也不会挤掉 `Google Chrome.app`。
 - **中文名与拼音**：应用的中文显示名和它的全拼 / 首字母都进别名——搜「微信」、`wei`、`weixin`、`wx` 都能把 WeChat.app 排第一。
 - **关键词作用域**：`f chrome` 只在「文件与应用」插件里搜。关键词后必须有空格。
-- **文件查询语法**：`kind:app` / `kind:file` / `kind:folder` 收窄类型，`path:~/Downloads` 限定目录前缀，`ext:pdf` 或 `.pdf` 限定扩展名，`"annual report"` 按短语匹配；可以自由组合（`kind:app chrome`、`report .pdf path:~/Downloads`）。不认识的 `key:value` 当普通文本，不会被吞掉。语法需要一个搜索词，单独的 `kind:app` 不会枚举全盘。
+- **文件查询语法**：`kind:app` / `kind:file` / `kind:folder` 收窄类型，`path:~/Downloads` 限定目录前缀，`ext:pdf` 或 `.pdf` 限定扩展名，`modified:today` / `modified:2026-12-01` / `modified:>2026-12-01` 按修改时间筛，`size:>10mb` / `size:<500kb` 按文件大小筛，`"annual report"` 按短语匹配；可以自由组合（`kind:app chrome`、`report .pdf path:~/Downloads kind:file size:>1mb`）。时间按本地日历日解释。不认识的 `key:value` 当普通文本，不会被吞掉。语法需要一个搜索词，单独的 `kind:app` 不会枚举全盘。`modified:` / `size:` 只对候选结果做一次实时 `stat`（不拖慢全盘索引），因此筛选范围是前若干候选，和 `kind:` / `path:` 一致。
 - **常用项优先**：打开过的文件和应用获得小幅加分（频率 14 天、最近使用 3 天半衰，最多记 512 条）。它只用来打破同分，压不过更准确的名字匹配；历史只存路径的 SHA-256，不存路径本身。
 - **内容搜索**：`c invoice` 在文本、代码、Markdown、PDF（文本层，含 WPS / 福昕导出的中文 CID 编码）和 DOCX / XLSX / PPTX 的正文里找（`~/Documents` / `~/Desktop` / `~/Downloads`，单文件 ≤1 MB、PDF ≤32 MB，总量 ≤64 MB，按最近修改优先装填）。三台目录里可索引的文档约 2,300 份 / 29 MB，实测全部装得下。索引缓存在 `content-index.bin`，重启只重新读 `(大小, 修改时间)` 变过的文件；文件一保存就按事件增量更新（保存后约两秒可搜到），另有 10 分钟一次的全量兜底。结果带命中片段，「明细」里显示文件开头几行。内容搜索只在 `c ` 作用域里回答，不参与全局列表——一次按键不用为整个文档库买单，也永远不会把名字结果挤出前几行。云盘占位文件直接跳过，不会为了搜索触发下载。
 - **多来源合并**：多个插件的结果按分数合并；来源超过一个时自动加分组标题。
@@ -109,7 +109,7 @@ flint plugin install dev.flint.deps
 - 未声明即拒绝；未接线也拒绝——**忘记接线不会变成默认允许**。
 - 每一次请求都进审计日志，**包括被拒绝的**。
 - 高风险能力（删除、执行命令、联网）默认每次都要用户确认，也可以对某个插件选「始终允许」——权限确认以 gpui-kit 对话框弹出，列出具体操作、后果说明与三条回答（允许一次 / 始终允许 / 拒绝）。
-- 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.list`、`fs.hash`、`notify`、`net.http`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
+- 已接线能力：`storage.kv`、`storage.blob`、`ui.window`、`ui.pin`、`hotkey`、`fs.read`、`fs.list`、`fs.hash`、`fs.scan`、`app.list`、`app.launch`、`notify`、`net.http`、`fs.trash`、`app.uninstall`、`process.list`、`process.kill`、`process.set_priority`、`shell.exec`、`clipboard.read`、`clipboard.write`、`clipboard.watch`。完整参数、风险等级与未实现能力见 [docs/插件开发.md](docs/插件开发.md)。
 
 ### <img src="packaging/icons/ui-light/shield-96.png" width="20" align="center"> 高危操作框架
 
@@ -187,6 +187,7 @@ glass      = "frosted"       # solid | frosted | glass
 hotkey     = "cmd+shift+space"   # Windows 默认 "ctrl+shift+space"
 roots      = []              # 空 = 平台默认
 exclude    = []
+content_roots = []           # `c ` 内容搜索额外索引的目录，空 = 只用 Documents/Desktop/Downloads
 check_updates = true         # 每日最多检查一次更新
 editor_font_size = 13
 tree_font_size   = 12
@@ -384,11 +385,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.3.20 target/release dist  # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.3.20     # zip + NSIS 安装器
+./scripts/package-macos.sh 1.3.21 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.3.21     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.3.20 && git push --tags
+git tag v1.3.21 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。

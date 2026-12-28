@@ -10,4 +10,7 @@ repository.workspace = true
 flint-protocol.workspace = true
 flint-core.workspace = true
 flint-host.workspace = true
+# The file provider asks the platform for the local UTC offset so `modified:`
+# windows line up with the user's calendar day.
+flint-platform.workspace = true
 tracing.workspace = true

@@ -349,6 +349,7 @@ mod tests {
             text: "abc".into(),
             item: None,
             action: None,
+            values: Default::default(),
         };
         let response = engine
             .window_event("dev.test.window", 7, &event)

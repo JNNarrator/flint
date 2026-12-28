@@ -390,6 +390,19 @@ pub fn scan_into(
     stats
 }
 
+/// The machine's current UTC offset in seconds (east of UTC positive).
+///
+/// `modified:` filters compare a file's mtime against the user's *local*
+/// calendar day, so the file provider asks for this once per query. Falls back
+/// to 0 (UTC) if the offset cannot be determined; that only skews date windows
+/// by a few hours near the boundary, never turning a clearly-inside file into an
+/// outside one.
+pub fn local_utc_offset_secs() -> i32 {
+    time::UtcOffset::current_local_offset()
+        .map(|offset| offset.whole_seconds())
+        .unwrap_or(0)
+}
+
 /// Everything a launch-worthy file lives under: the whole disk.
 ///
 /// macOS has one filesystem root. Windows has one per drive, and `/` there is
@@ -1023,6 +1036,214 @@ pub fn kill_process(_pid: u32) -> std::io::Result<()> {
     ))
 }
 
+/// One installed application, for `app.list` / `app.launch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppInfo {
+    /// Display name (localized where available on macOS).
+    pub name: String,
+    /// Launchable path: a `.app` bundle on macOS, a `.lnk`/namespace path on
+    /// Windows.
+    pub path: std::path::PathBuf,
+    /// Bundle identifier / AppUserModelId when we know it, so a plugin can
+    /// launch by id without knowing the path.
+    pub id: Option<String>,
+    /// Version string when the platform exposes one.
+    pub version: Option<String>,
+}
+
+/// Installed applications, best effort. Never fails: a directory we cannot read
+/// contributes nothing rather than aborting the list.
+#[cfg(target_os = "macos")]
+pub fn list_apps() -> Vec<AppInfo> {
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        collect_mac_apps(&root, 0, &mut out, 5_000);
+    }
+    out.sort_by_key(|app| app.name.to_lowercase());
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn collect_mac_apps(dir: &Path, depth: usize, out: &mut Vec<AppInfo>, cap: usize) {
+    if depth > 2 || out.len() >= cap {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for child in read.flatten() {
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        let path = child.path();
+        let file_name = child.file_name().to_string_lossy().into_owned();
+        if !file_type.is_dir() {
+            continue;
+        }
+        if file_name.ends_with(".app") {
+            let plist = path.join("Contents/Info.plist");
+            let text = std::fs::read_to_string(&plist).unwrap_or_default();
+            let id = plist_value(&text, "CFBundleIdentifier");
+            let version = plist_value(&text, "CFBundleShortVersionString")
+                .or_else(|| plist_value(&text, "CFBundleVersion"));
+            let name = plist_value(&text, "CFBundleDisplayName")
+                .unwrap_or_else(|| file_name.trim_end_matches(".app").to_string());
+            out.push(AppInfo {
+                name,
+                path,
+                id,
+                version,
+            });
+        } else {
+            // One level of grouping (`/Applications/Utilities`, vendor folders).
+            collect_mac_apps(&path, depth + 1, out, cap);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn list_apps() -> Vec<AppInfo> {
+    let mut roots = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(program_data) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(program_data).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        collect_shortcuts(&root, 0, &mut out, 5_000);
+    }
+    out.sort_by_key(|app| app.name.to_lowercase());
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+#[cfg(windows)]
+fn collect_shortcuts(dir: &Path, depth: usize, out: &mut Vec<AppInfo>, cap: usize) {
+    if depth > 4 || out.len() >= cap {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for child in read.flatten() {
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        let path = child.path();
+        let file_name = child.file_name().to_string_lossy().into_owned();
+        if file_type.is_dir() {
+            collect_shortcuts(&path, depth + 1, out, cap);
+        } else if file_name.ends_with(".lnk") || file_name.ends_with(".url") {
+            let name = file_name
+                .rsplit_once('.')
+                .map(|(stem, _)| stem.to_string())
+                .unwrap_or(file_name);
+            out.push(AppInfo {
+                name,
+                path,
+                id: None,
+                version: None,
+            });
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn list_apps() -> Vec<AppInfo> {
+    Vec::new()
+}
+
+/// A process priority level, from most throttled to most favoured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    Idle,
+    Below,
+    Normal,
+    Above,
+    High,
+}
+
+impl Priority {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "idle" => Some(Priority::Idle),
+            "below" | "below_normal" => Some(Priority::Below),
+            "normal" => Some(Priority::Normal),
+            "above" | "above_normal" => Some(Priority::Above),
+            "high" => Some(Priority::High),
+            _ => None,
+        }
+    }
+}
+
+/// Change a process's CPU priority.
+///
+/// Lowering priority (Idle / Below) needs no privilege for processes you own;
+/// raising it (Above / High) needs privilege the launcher does not have, so the
+/// OS refuses those calls and we surface that rather than pretending.
+#[cfg(unix)]
+pub fn set_process_priority(pid: u32, level: Priority) -> std::io::Result<()> {
+    let nice = match level {
+        Priority::Idle => 19,
+        Priority::Below => 10,
+        Priority::Normal => 0,
+        Priority::Above => -5,
+        Priority::High => -10,
+    };
+    let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub fn set_process_priority(pid: u32, level: Priority) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SET_INFORMATION,
+        SetPriorityClass,
+    };
+    let class = match level {
+        Priority::Idle => IDLE_PRIORITY_CLASS,
+        Priority::Below => BELOW_NORMAL_PRIORITY_CLASS,
+        Priority::Normal => NORMAL_PRIORITY_CLASS,
+        Priority::Above => ABOVE_NORMAL_PRIORITY_CLASS,
+        Priority::High => HIGH_PRIORITY_CLASS,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ok = unsafe { SetPriorityClass(handle, class) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn set_process_priority(_pid: u32, _level: Priority) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "process priority not wired yet",
+    ))
+}
+
 /// The result of running a program once.
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -1184,6 +1405,16 @@ mod tests {
     #[test]
     fn english_names_need_no_pinyin_alias() {
         assert!(pinyin_aliases("WeChat").is_empty());
+    }
+
+    #[test]
+    fn local_utc_offset_is_plausible() {
+        // Guards against a panic or a nonsense offset leaking into `modified:`
+        // windows. A machine that cannot resolve its zone falls back to 0 (UTC),
+        // which is still within range - so this asserts shape, not a value.
+        let offset = super::local_utc_offset_secs();
+        println!("local_utc_offset_secs = {offset}");
+        assert!(offset.abs() <= 14 * 3600, "offset {offset}");
     }
 
     #[cfg(unix)]

@@ -35,6 +35,14 @@ const MAX_READ_BYTES: usize = 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 1000;
 const DEFAULT_LIST_ENTRIES: usize = 500;
 
+/// `fs.scan` ceilings. A disk-usage walk is bounded so one call cannot pin a
+/// core or a plugin's request thread for minutes; past the cap it stops and
+/// says so rather than running away.
+const MAX_SCAN_ENTRIES: usize = 1_000_000;
+const DEFAULT_SCAN_ENTRIES: usize = 200_000;
+const MAX_SCAN_DEPTH: usize = 12;
+const DEFAULT_SCAN_DEPTH: usize = 8;
+
 use crate::gate::CapabilityGate;
 
 /// Called when a permanent permission should be written down.
@@ -338,6 +346,63 @@ impl Dispatcher {
                 };
                 flint_platform::notify::check(title, body).map_err(|error| error.to_string())
             }
+            Capability::FsScan => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("fs.scan needs a \"path\" string")?;
+                if path.trim().is_empty() {
+                    return Err("fs.scan needs a directory path".to_string());
+                }
+                if let Some(depth) = args.get("depth") {
+                    let depth = depth
+                        .as_u64()
+                        .ok_or_else(|| "fs.scan \"depth\" must be a number".to_string())?;
+                    if depth > MAX_SCAN_DEPTH as u64 {
+                        return Err(format!(
+                            "fs.scan \"depth\" must be at most {MAX_SCAN_DEPTH}"
+                        ));
+                    }
+                }
+                if let Some(max) = args.get("max_entries") {
+                    let max = max
+                        .as_u64()
+                        .ok_or_else(|| "fs.scan \"max_entries\" must be a number".to_string())?;
+                    if max == 0 || max > MAX_SCAN_ENTRIES as u64 {
+                        return Err(format!(
+                            "fs.scan \"max_entries\" must be between 1 and {MAX_SCAN_ENTRIES}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Capability::AppLaunch => {
+                let has_path = args.get("path").and_then(Value::as_str).is_some();
+                let has_id = args.get("id").and_then(Value::as_str).is_some();
+                if !has_path && !has_id {
+                    return Err("app.launch needs a \"path\" or \"id\" string".to_string());
+                }
+                Ok(())
+            }
+            Capability::ProcessSetPriority => {
+                let pid = args
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "process.set_priority needs a \"pid\" number".to_string())?;
+                if pid <= 1 {
+                    return Err(format!("refusing to reprioritise pid {pid}"));
+                }
+                let level = args
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "process.set_priority needs a \"level\" string".to_string())?;
+                if flint_platform::Priority::parse(level).is_none() {
+                    return Err(format!(
+                        "unknown priority level {level:?} (idle / below / normal / above / high)"
+                    ));
+                }
+                Ok(())
+            }
             Capability::NetHttp => http_request(args).map(|_| ()),
             _ => Ok(()),
         }
@@ -526,6 +591,20 @@ impl Dispatcher {
             }
             Capability::FsList => self.list_dir(args),
             Capability::FsHash => self.hash_file(args),
+            Capability::FsScan => self.scan_dir(args),
+            Capability::AppList => Ok(serde_json::json!({
+                "apps": flint_platform::list_apps()
+                    .iter()
+                    .map(|app| serde_json::json!({
+                        "name": app.name,
+                        "path": app.path.to_string_lossy(),
+                        "id": app.id,
+                        "version": app.version,
+                    }))
+                    .collect::<Vec<_>>()
+            })),
+            Capability::AppLaunch => self.launch_app(args),
+            Capability::ProcessSetPriority => self.set_priority(args),
             Capability::Notify => self.notify(args),
             Capability::NetHttp => self.http(args),
             _ => Err(format!(
@@ -651,6 +730,162 @@ impl Dispatcher {
             "algorithm": "sha256",
             "size": size,
             "sha256": hasher.hex(),
+        }))
+    }
+
+    /// `fs.scan`: aggregate size / type over a directory tree, bounded.
+    fn scan_dir(&self, args: &Value) -> Result<Value, String> {
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("fs.scan needs a \"path\" string")?;
+        let path = std::path::PathBuf::from(path);
+        let depth = args
+            .get("depth")
+            .and_then(Value::as_u64)
+            .map(|depth| depth as usize)
+            .unwrap_or(DEFAULT_SCAN_DEPTH)
+            .clamp(0, MAX_SCAN_DEPTH);
+        let max_entries = args
+            .get("max_entries")
+            .and_then(Value::as_u64)
+            .map(|max| max as usize)
+            .unwrap_or(DEFAULT_SCAN_ENTRIES)
+            .clamp(1, MAX_SCAN_ENTRIES);
+
+        crate::safety::PathGuard::standard()
+            .check(&path)
+            .map_err(|refusal| refusal.to_string())?;
+        let metadata =
+            std::fs::metadata(&path).map_err(|error| format!("could not inspect: {error}"))?;
+        if !metadata.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+
+        let mut total_bytes = 0u64;
+        let mut files = 0u64;
+        let mut dirs = 0u64;
+        let mut truncated = false;
+        let mut by_ext: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(path.clone(), 0)];
+        'walk: while let Some((dir, level)) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                if files + dirs >= max_entries as u64 {
+                    truncated = true;
+                    break 'walk;
+                }
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let child = entry.path();
+                if file_type.is_dir() {
+                    dirs += 1;
+                    if level < depth {
+                        stack.push((child, level + 1));
+                    }
+                } else if file_type.is_file() {
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    files += 1;
+                    total_bytes += size;
+                    let ext = child
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let slot = by_ext.entry(ext).or_insert((0, 0));
+                    slot.0 += 1;
+                    slot.1 += size;
+                }
+            }
+        }
+
+        let by_extension: Vec<Value> = by_ext
+            .into_iter()
+            .map(|(ext, (count, bytes))| {
+                serde_json::json!({ "ext": ext, "count": count, "bytes": bytes })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "path": path.to_string_lossy(),
+            "files": files,
+            "dirs": dirs,
+            "total_bytes": total_bytes,
+            "by_extension": by_extension,
+            "truncated": truncated,
+        }))
+    }
+
+    /// `app.launch`: open an installed application by path or bundle id.
+    ///
+    /// The target has to look like an application (a `.app` / shortcut / packed
+    /// app), so a plugin cannot turn "launch an app" into "open an arbitrary
+    /// file with whatever handler is registered for it".
+    fn launch_app(&self, args: &Value) -> Result<Value, String> {
+        let path = if let Some(path) = args.get("path").and_then(Value::as_str) {
+            std::path::PathBuf::from(path)
+        } else {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("app.launch needs a \"path\" or \"id\" string")?;
+            flint_platform::list_apps()
+                .into_iter()
+                .find(|app| app.id.as_deref() == Some(id))
+                .map(|app| app.path)
+                .ok_or_else(|| format!("no installed application with id {id:?}"))?
+        };
+
+        let text = path.to_string_lossy();
+        let packed = text.starts_with("shell:AppsFolder\\");
+        let is_app = packed
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("app")
+                        || ext.eq_ignore_ascii_case("lnk")
+                        || ext.eq_ignore_ascii_case("url")
+                });
+        if !is_app {
+            return Err(format!("{} is not an application", path.display()));
+        }
+        if !packed && !path.exists() {
+            return Err(format!("{} does not exist", path.display()));
+        }
+
+        flint_platform::open_path(&path)
+            .map_err(|error| format!("could not launch {}: {error}", path.display()))?;
+        Ok(serde_json::json!({ "launched": text }))
+    }
+
+    /// `process.set_priority`: change a process's CPU priority level.
+    fn set_priority(&self, args: &Value) -> Result<Value, String> {
+        let pid = args
+            .get("pid")
+            .and_then(Value::as_u64)
+            .ok_or("process.set_priority needs a \"pid\" number")?;
+        let pid = u32::try_from(pid).map_err(|_| "pid is out of range".to_string())?;
+        if pid <= 1 {
+            return Err(format!("refusing to reprioritise pid {pid}"));
+        }
+        let level_text = args
+            .get("level")
+            .and_then(Value::as_str)
+            .ok_or("process.set_priority needs a \"level\" string")?;
+        let level = flint_platform::Priority::parse(level_text)
+            .ok_or_else(|| format!("unknown priority level {level_text:?}"))?;
+        flint_platform::set_process_priority(pid, level)
+            .map_err(|error| format!("could not set priority for pid {pid}: {error}"))?;
+        Ok(serde_json::json!({
+            "pid": pid,
+            "level": level_text.to_ascii_lowercase(),
         }))
     }
 
@@ -2244,5 +2479,110 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.contains("safe mode"));
+    }
+
+    #[test]
+    fn fs_scan_aggregates_size_and_types() {
+        let dir = temp("scan");
+        std::fs::write(dir.join("a.txt"), b"1234").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.txt"), b"12").unwrap();
+        let d = dispatcher(&[Capability::FsScan], None);
+
+        let value = d
+            .dispatch(
+                "dev.demo",
+                "fs.scan",
+                &serde_json::json!({ "path": dir.to_string_lossy(), "depth": 4 }),
+            )
+            .unwrap();
+        assert_eq!(value["files"], serde_json::json!(2));
+        assert_eq!(value["total_bytes"], serde_json::json!(6));
+        assert!(value["dirs"].as_u64().unwrap() >= 1);
+        assert_eq!(value["truncated"], serde_json::json!(false));
+        let by_ext = value["by_extension"].as_array().unwrap();
+        let txt = by_ext
+            .iter()
+            .find(|entry| entry["ext"] == serde_json::json!("txt"))
+            .expect("txt bucket");
+        assert_eq!(txt["count"], serde_json::json!(2));
+        assert_eq!(txt["bytes"], serde_json::json!(6));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fs_scan_refuses_the_filesystem_root() {
+        let d = dispatcher(&[Capability::FsScan], None);
+        let here = std::env::current_dir().expect("a working directory");
+        let root = here.ancestors().last().expect("a filesystem root");
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.scan",
+                &serde_json::json!({ "path": root.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("root") || error.contains("protected"),
+            "the guard must refuse a filesystem root, got {error}"
+        );
+    }
+
+    #[test]
+    fn app_list_returns_an_array() {
+        let d = dispatcher(&[Capability::AppList], None);
+        let value = d
+            .dispatch("dev.demo", "app.list", &serde_json::json!({}))
+            .unwrap();
+        assert!(value["apps"].is_array(), "app.list must return an array");
+    }
+
+    #[test]
+    fn app_launch_needs_a_target_and_an_application() {
+        let d = dispatcher(&[Capability::AppLaunch], None);
+        let error = d
+            .dispatch("dev.demo", "app.launch", &serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            error.contains("path") || error.contains("id"),
+            "got {error}"
+        );
+
+        let dir = temp("launch");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "app.launch",
+                &serde_json::json!({ "path": file.to_string_lossy() }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not an application"), "got {error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_priority_rejects_bad_pid_and_level() {
+        let d = dispatcher(&[Capability::ProcessSetPriority], None);
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "process.set_priority",
+                &serde_json::json!({ "pid": 1, "level": "idle" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("pid"), "got {error}");
+
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "process.set_priority",
+                &serde_json::json!({ "pid": 4242, "level": "ludicrous" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("priority level"), "got {error}");
     }
 }

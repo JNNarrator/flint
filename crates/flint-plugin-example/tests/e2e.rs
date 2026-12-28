@@ -148,6 +148,7 @@ fn window_events_round_trip_and_are_counted_per_window() {
         text: text.to_string(),
         item: None,
         action: None,
+        values: Default::default(),
     };
 
     let first = provider

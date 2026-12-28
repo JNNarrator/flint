@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use flint_host::Engine;
 use flint_protocol::{
-    Action, Icon, LauncherItem, ListFilter, NoticeLevel, TreeNode, View, WindowEvent,
-    WindowEventKind,
+    Action, FieldKind, FormField, Icon, LauncherItem, ListFilter, NoticeLevel, TreeNode, View,
+    WindowEvent, WindowEventKind,
 };
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, IntoElement, KeyDownEvent, ParentElement,
@@ -151,6 +151,17 @@ pub struct PluginWindowView {
     search_input: Option<Entity<InputState>>,
     /// Keeps the search input subscription alive as long as the view.
     _search_input_sub: Option<gpui::Subscription>,
+    /// A `View::Form`'s live field values, keyed by `FormField.key`. Text and
+    /// number fields write here through their kit Input subscription; toggles
+    /// and selects through their buttons.
+    form_values: HashMap<String, String>,
+    /// The kit Input per text/number form field. Rebuilt only when the field
+    /// key set changes, so typing does not recreate entities every frame.
+    form_inputs: HashMap<String, Entity<InputState>>,
+    /// Subscriptions keeping `form_values` in sync; dropped with the view.
+    form_subs: Vec<gpui::Subscription>,
+    /// The field-key set the inputs were built for.
+    form_built: Vec<String>,
     /// The gpui-kit editor state for the JSON editor pane (wave 4): the kit
     /// owns text, caret and selection, and its own rendering. Created lazily
     /// on the pane's first render - the view constructor has no `Window`.
@@ -250,6 +261,7 @@ impl PluginWindowView {
                                 text: String::new(),
                                 item: None,
                                 action: None,
+                                values: Default::default(),
                             };
                             if let Some(response) = engine.window_event(&source, window, &event)
                                 && result_tx.send(response.view).is_err()
@@ -361,6 +373,10 @@ impl PluginWindowView {
             list_state: None,
             search_input: None,
             _search_input_sub: None,
+            form_values: HashMap::new(),
+            form_inputs: HashMap::new(),
+            form_subs: Vec::new(),
+            form_built: Vec::new(),
             alive,
             icon,
         };
@@ -408,6 +424,7 @@ impl PluginWindowView {
             text: String::new(),
             item: None,
             action: Some(action_id.to_string()),
+            values: Default::default(),
         });
         cx.notify();
     }
@@ -464,6 +481,7 @@ impl PluginWindowView {
                                 text,
                                 item: None,
                                 action: None,
+                                values: Default::default(),
                             });
                         }
                         while let Ok(next) = view.rx.try_recv() {
@@ -529,7 +547,10 @@ impl PluginWindowView {
         !self.spec_editor
             && matches!(
                 self.view,
-                Some(View::List { .. }) | Some(View::Text { .. }) | Some(View::Notice { .. })
+                Some(View::List { .. })
+                    | Some(View::Text { .. })
+                    | Some(View::Notice { .. })
+                    | Some(View::Form { .. })
             )
     }
 
@@ -614,6 +635,7 @@ impl PluginWindowView {
             text: self.editor.text().to_string(),
             item,
             action,
+            values: Default::default(),
         };
         let _ = self.tx.send(event);
     }
@@ -684,6 +706,13 @@ impl PluginWindowView {
         if self.is_generic_view() {
             if key == "escape" {
                 self.request_close(window, cx);
+                return;
+            }
+            // A form submits on Enter; the kit Input holds the keystroke while
+            // a text field is focused, but a toggle/select button that has
+            // focus still reaches here.
+            if key == "enter" && !command && matches!(self.view, Some(View::Form { .. })) {
+                self.submit_form(cx);
                 return;
             }
             return;
@@ -777,6 +806,198 @@ impl PluginWindowView {
             .pt(px(10.0))
             .pb(px(2.0))
             .child(segments)
+    }
+
+    /// The generic form view: one labeled row per field plus a submit button.
+    ///
+    /// Text and number fields are kit Inputs (so IME / selection / paste all
+    /// work); a toggle is a click-to-flip chip; a select cycles through its
+    /// options. Whatever the fields are, submit hands `values` back to the
+    /// plugin as a `Submit` event.
+    fn form_body(
+        &mut self,
+        fields: &[FormField],
+        submit: &str,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let keys: Vec<String> = fields.iter().map(|field| field.key.clone()).collect();
+        if self.form_built != keys {
+            self.form_inputs.clear();
+            self.form_subs.clear();
+            self.form_values.clear();
+            self.form_built = keys;
+            for field in fields {
+                self.form_values
+                    .insert(field.key.clone(), field.value.clone());
+                if matches!(field.kind, FieldKind::Text | FieldKind::Number) {
+                    let initial = field.value.clone();
+                    let placeholder = field.placeholder.clone();
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder)
+                            .default_value(initial)
+                    });
+                    let key = field.key.clone();
+                    let sub = cx.subscribe(
+                        &input,
+                        move |view: &mut Self, input, event: &InputEvent, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let text = input.read(cx).value().to_string();
+                                view.form_values.insert(key.clone(), text);
+                            }
+                        },
+                    );
+                    self.form_inputs.insert(field.key.clone(), input);
+                    self.form_subs.push(sub);
+                }
+            }
+        }
+
+        let mut column = div().flex().flex_col().gap(px(10.0)).p(px(16.0)).flex_1();
+        for field in fields {
+            let label = div()
+                .w(px(96.0))
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .text_color(color(theme.hint_text))
+                .child(field.label.clone());
+            let mut row = div().flex().items_center().gap(px(8.0)).child(label);
+            match field.kind {
+                FieldKind::Text | FieldKind::Number => {
+                    if let Some(input) = self.form_inputs.get(&field.key).cloned() {
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&input).appearance(true).focus_bordered(true)),
+                        );
+                    }
+                }
+                FieldKind::Toggle => {
+                    let key = field.key.clone();
+                    let on = self
+                        .form_values
+                        .get(&field.key)
+                        .map(|value| value.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                    let weak = cx.weak_entity();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("form-toggle-{}", field.key)))
+                            .flex()
+                            .items_center()
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(color(theme.item_selected_bg))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.item_text))
+                            .child(if on { "开" } else { "关" })
+                            .on_click(move |_event, _window, cx| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.form_values.insert(key.clone(), (!on).to_string());
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+                }
+                FieldKind::Select => {
+                    let key = field.key.clone();
+                    let options = field.options.clone();
+                    let current = self
+                        .form_values
+                        .get(&field.key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let shown = if current.is_empty() {
+                        options.first().cloned().unwrap_or_default()
+                    } else {
+                        current
+                    };
+                    let weak = cx.weak_entity();
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("form-select-{}", field.key)))
+                            .flex()
+                            .items_center()
+                            .h(px(26.0))
+                            .px(px(12.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(color(theme.item_selected_bg))
+                            .text_size(px(12.0))
+                            .text_color(color(theme.item_text))
+                            .child(shown)
+                            .on_click(move |_event, _window, cx| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        if options.is_empty() {
+                                            return;
+                                        }
+                                        let current =
+                                            view.form_values.get(&key).cloned().unwrap_or_default();
+                                        let next = options
+                                            .iter()
+                                            .position(|option| option == &current)
+                                            .map(|index| (index + 1) % options.len())
+                                            .unwrap_or(0);
+                                        view.form_values.insert(key.clone(), options[next].clone());
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+                }
+            }
+            column = column.child(row);
+        }
+
+        let submit_label = if submit.trim().is_empty() {
+            "提交".to_string()
+        } else {
+            submit.to_string()
+        };
+        let weak = cx.weak_entity();
+        column = column.child(
+            div().flex().justify_end().pt(px(4.0)).child(
+                Button::new("form-submit")
+                    .h(px(28.0))
+                    .px(px(16.0))
+                    .text_size(px(12.0))
+                    .bg(color(theme.accent))
+                    .text_color(color(theme.panel))
+                    .label(submit_label)
+                    .on_click(move |_event, _window, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| view.submit_form(cx));
+                        }
+                    }),
+            ),
+        );
+        column
+    }
+
+    /// Send the current form values to the plugin as a `Submit` event.
+    fn submit_form(&mut self, cx: &mut Context<Self>) {
+        let values: std::collections::BTreeMap<String, String> = self
+            .form_values
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let _ = self.tx.send(WindowEvent {
+            window: self.window,
+            kind: WindowEventKind::Submit,
+            text: self.editor.text().to_string(),
+            item: None,
+            action: None,
+            values,
+        });
+        self.awaiting_action = true;
+        cx.notify();
     }
 
     /// The generic list view: filter chips, toolbar actions, and rows that
@@ -1042,6 +1263,7 @@ impl PluginWindowView {
             text: text.to_string(),
             item: None,
             action: None,
+            values: Default::default(),
         });
         let path = std::path::Path::new("/tmp/flint-plugin-input")
             .join(format!("{}.txt", sanitize(&self.source)));
@@ -1765,6 +1987,9 @@ impl Render for PluginWindowView {
                     generic_notice_body(*level, message, theme)
                 }
                 Some(View::Text { content, mono }) => generic_text_body(content, *mono, theme),
+                Some(View::Form { fields, submit }) => {
+                    self.form_body(fields, submit, theme, window, cx)
+                }
                 _ => div().flex_1(),
             };
             let input_row = if matches!(view, Some(View::List { .. })) {
