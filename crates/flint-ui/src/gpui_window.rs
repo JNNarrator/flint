@@ -4536,7 +4536,10 @@ impl LauncherView {
     /// panel was last used on (so a single-screen setup never nudges), or the
     /// mouse position could not be read.
     ///
-    /// The returned corner is in GPUI window space (top-left origin).
+    /// The returned corner is in GPUI window space (top-left origin). Only
+    /// macOS actually moves the panel, so on other platforms this would be dead
+    /// code - gate it rather than let clippy fail the build.
+    #[cfg(target_os = "macos")]
     fn summon_corner(
         &self,
         displays: &[crate::panel_store::DisplayFrame],
