@@ -22,9 +22,9 @@
 //! the main thread, which is where GPUI runs its foreground executor.
 
 use gpui::Window;
-use objc2::msg_send;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowStyleMask};
+use objc2::{MainThreadMarker, msg_send};
+use objc2_app_kit::{NSEvent, NSScreen, NSWindowCollectionBehavior, NSWindowStyleMask};
 use objc2_foundation::{NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -164,6 +164,40 @@ pub fn window_frame(native: NativeWindow) -> Option<(f64, f64, f64, f64)> {
             frame.size.height,
         ))
     }
+}
+
+/// The mouse position in GPUI's window coordinate space: origin at the primary
+/// screen's top-left, y increasing downward, in points. AppKit reports the
+/// mouse from the primary screen's bottom-left with y up, so flip it here.
+pub fn mouse_in_gpui_space() -> Option<(f64, f64)> {
+    let point = NSEvent::mouseLocation();
+    let mtm = MainThreadMarker::new()?;
+    let screen = NSScreen::mainScreen(mtm)?;
+    let main_height = screen.frame().size.height;
+    Some((point.x, main_height - point.y))
+}
+
+/// Move the panel so its top-left sits at GPUI `(x, y)`. GPUI's origin is the
+/// primary screen's top-left with y down; AppKit's is bottom-left with y up, so
+/// convert with the primary screen height and the window height. Main thread
+/// only.
+pub fn move_panel_to_gpui(native: NativeWindow, x: f64, y: f64, window_height: f64) -> bool {
+    if !native.is_valid() {
+        return false;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(screen) = NSScreen::mainScreen(mtm) else {
+        return false;
+    };
+    let main_height = screen.frame().size.height;
+    let origin = NSPoint::new(x, main_height - (y + window_height));
+    unsafe {
+        let window = native.0 as *mut AnyObject;
+        let _: () = msg_send![window, setFrameOrigin: origin];
+    }
+    true
 }
 
 /// Pin (float above normal windows) or unpin a plugin window, optionally

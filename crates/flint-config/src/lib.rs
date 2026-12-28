@@ -48,6 +48,11 @@ pub struct Config {
     /// Documents / Desktop / Downloads. Empty keeps the defaults; a leading `~`
     /// expands to the home directory.
     pub content_roots: Vec<String>,
+    /// OCR scanned PDFs (image-only, no text layer) so their text is
+    /// searchable. Off by default: the first OCR pays a one-time model load and
+    /// scanned pages are slower than reading a text layer. macOS only so far.
+    #[serde(default)]
+    pub ocr_scanned_pdf: bool,
     /// The raw `[keys]` table, exactly as written in the file.
     pub keys: keymap::RawKeymap,
     /// Deprecated: kept only so existing config files still parse.
@@ -167,6 +172,7 @@ impl Default for Config {
             roots: Vec::new(),
             exclude: Vec::new(),
             content_roots: Vec::new(),
+            ocr_scanned_pdf: false,
             keys: keymap::RawKeymap::default(),
             plugin_windows: PluginWindowMode::default(),
             plugin_window_layout: PluginWindowLayout::default(),

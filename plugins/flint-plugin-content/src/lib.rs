@@ -84,6 +84,46 @@ const TEXT_EXTENSIONS: &[&str] = &[
 /// Extensions that need an extractor rather than a plain read.
 const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "docx", "xlsx", "pptx"];
 
+/// OCR scanned PDFs only when the user turned it on (`config.toml`
+/// `ocr_scanned_pdf`). A process-wide switch because extraction is a free
+/// function downstream of the plugin, which owns the config.
+static OCR_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Upper bound on pages OCR'd per document: a scanned book can be hundreds of
+/// pages, and the first pages are what a search usually wants.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_OCR_PAGES: usize = 20;
+
+/// Turn OCR on/off for this process.
+pub fn set_ocr_enabled(enabled: bool) {
+    OCR_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+fn ocr_enabled() -> bool {
+    OCR_ENABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
+mod ocr;
+
+/// Last-ditch text for a PDF with no text layer: OCR it, if enabled and on a
+/// platform that has an OCR implementation.
+fn ocr_fallback(path: &Path, size: u64) -> Option<String> {
+    if !ocr_enabled() || size == 0 || size > MAX_PDF_BYTES {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let text = crate::ocr::ocr_pdf(path, MAX_OCR_PAGES)?;
+        let text = cap(clean(&text));
+        (!text.trim().is_empty()).then_some(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Directory names that never contain a document worth reading, and are big
 /// enough to swamp the budget.
 const NOISE_DIRS: &[&str] = &[
@@ -465,7 +505,10 @@ pub struct ContentPlugin {
 
 impl ContentPlugin {
     /// Start with the cached index, then refresh it in the background.
-    pub fn new(roots: Vec<PathBuf>, cache: PathBuf) -> Self {
+    ///
+    /// `ocr` enables OCR of scanned (text-less) PDFs; see [`set_ocr_enabled`].
+    pub fn new(roots: Vec<PathBuf>, cache: PathBuf, ocr: bool) -> Self {
+        set_ocr_enabled(ocr);
         let index = Arc::new(RwLock::new(ContentIndex::default()));
         // Nothing to walk means nothing to wait for.
         let ready = Arc::new(AtomicBool::new(roots.is_empty()));
@@ -823,6 +866,16 @@ fn extract_pdf(path: &Path, size: u64) -> Option<String> {
                 recovered
             }
             _ => {
+                // No text layer at all: an image-only scan. OCR it if enabled.
+                if let Some(ocr_text) = ocr_fallback(path, size) {
+                    tracing::info!(
+                        target: "flint::content",
+                        file = %path.display(),
+                        chars = ocr_text.chars().count(),
+                        "scanned pdf text recovered by OCR"
+                    );
+                    return Some(ocr_text);
+                }
                 if let Some(reason) = &reason {
                     tracing::warn!(
                         target: "flint::content",
@@ -1791,7 +1844,7 @@ mod tests {
     fn a_plugin_with_no_folders_is_ready_at_once() {
         // Nothing to walk means nothing to wait for; a permanent "building"
         // line on a machine without those folders would be a lie.
-        let plugin = ContentPlugin::new(Vec::new(), temp("ready-none").join("cache.bin"));
+        let plugin = ContentPlugin::new(Vec::new(), temp("ready-none").join("cache.bin"), false);
         assert!(plugin.status().is_none());
     }
 
@@ -1801,7 +1854,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("notes.md"), "status words").unwrap();
-        let plugin = ContentPlugin::new(vec![dir.clone()], dir.join("cache.bin"));
+        let plugin = ContentPlugin::new(vec![dir.clone()], dir.join("cache.bin"), false);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while plugin.status().is_some() && std::time::Instant::now() < deadline {

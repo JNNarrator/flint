@@ -48,6 +48,14 @@ impl DisplayFrame {
     }
 }
 
+/// Which display contains a point (in the window coordinate space), if any.
+pub fn display_at(displays: &[DisplayFrame], x: f32, y: f32) -> Option<u64> {
+    displays
+        .iter()
+        .find(|display| display.contains(x, y))
+        .map(|display| display.id)
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PanelPositions {
     #[serde(default)]
@@ -118,6 +126,34 @@ impl PanelPositions {
         })
     }
 
+    /// The display the panel was last used on, if any.
+    pub fn last(&self) -> Option<u64> {
+        self.last
+    }
+
+    /// The saved corner on a specific display, clamped to keep the panel
+    /// visible. `None` when that display has no saved corner yet.
+    pub fn corner_on(
+        &self,
+        displays: &[DisplayFrame],
+        id: u64,
+        width: f32,
+        height: f32,
+    ) -> Option<Point> {
+        let display = displays.iter().find(|display| display.id == id)?;
+        let saved = self.positions.get(&id)?;
+        Some(Point {
+            x: saved.x.clamp(
+                display.x,
+                (display.x + display.width - width).max(display.x),
+            ),
+            y: saved.y.clamp(
+                display.y,
+                (display.y + display.height - height).max(display.y),
+            ),
+        })
+    }
+
     /// Record where the panel is now. The display is found from the panel's
     /// centre, so a drag that crosses screens is stored on the screen it
     /// actually ended up on.
@@ -174,6 +210,28 @@ mod tests {
                 height: 1080.0,
             },
         ]
+    }
+
+    #[test]
+    fn display_at_finds_the_screen_under_a_point() {
+        let screens = two_screens();
+        assert_eq!(display_at(&screens, 100.0, 100.0), Some(1));
+        assert_eq!(display_at(&screens, 2000.0, 500.0), Some(2));
+        // Outside every screen.
+        assert_eq!(display_at(&screens, 5000.0, 500.0), None);
+    }
+
+    #[test]
+    fn corner_on_clamps_to_the_named_display() {
+        let screens = two_screens();
+        let mut positions = PanelPositions::default();
+        // Saved far to the right on display 2; corner_on must clamp it there.
+        positions.positions.insert(2, Point { x: 99999.0, y: 0.0 });
+        let corner = positions.corner_on(&screens, 2, 720.0, 227.0).unwrap();
+        assert_eq!(corner.x, 1440.0 + 1920.0 - 720.0);
+        assert_eq!(corner.y, 0.0);
+        // No saved corner on display 1.
+        assert!(positions.corner_on(&screens, 1, 720.0, 227.0).is_none());
     }
 
     #[test]

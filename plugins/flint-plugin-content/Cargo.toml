@@ -18,3 +18,12 @@ pdf-extract = "0.12.1"
 # fonts it refuses (see `text_from_cmaps`).
 lopdf = "0.42"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
+
+# OCR for scanned PDFs (no text layer): render pages with CoreGraphics and read
+# them with Vision. macOS-only; other platforms keep the pure-text extractor.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-vision = "0.3"

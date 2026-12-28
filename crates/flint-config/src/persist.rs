@@ -12,24 +12,33 @@ use std::path::Path;
 use crate::{AppearancePref, GlassPref};
 
 /// One value the UI can change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
     Appearance(AppearancePref),
     Glass(GlassPref),
     CheckUpdates(bool),
     EditorFontSize(u32),
     TreeFontSize(u32),
+    /// OCR of scanned (text-less) PDFs, from the settings page.
+    OcrScannedPdf(bool),
+    /// Extra directories the `c ` content search indexes.
+    ContentRoots(Vec<String>),
+    /// Extra search roots for the name index.
+    Roots(Vec<String>),
 }
 
 impl Setting {
     /// The TOML key this setting writes.
-    pub fn key(self) -> &'static str {
+    pub fn key(&self) -> &'static str {
         match self {
             Setting::Appearance(_) => "appearance",
             Setting::Glass(_) => "glass",
             Setting::CheckUpdates(_) => "check_updates",
             Setting::EditorFontSize(_) => "editor_font_size",
             Setting::TreeFontSize(_) => "tree_font_size",
+            Setting::OcrScannedPdf(_) => "ocr_scanned_pdf",
+            Setting::ContentRoots(_) => "content_roots",
+            Setting::Roots(_) => "roots",
         }
     }
 
@@ -39,20 +48,24 @@ impl Setting {
     /// cannot leave the writer emitting a value the reader rejects. Numbers
     /// (the font sizes) render as bare integers, which TOML reads back as
     /// `u32`.
-    pub fn value(self) -> String {
+    pub fn value(&self) -> String {
         let json = match self {
             Setting::Appearance(value) => serde_json::to_value(value),
             Setting::Glass(value) => serde_json::to_value(value),
             Setting::CheckUpdates(value) => serde_json::to_value(value),
             Setting::EditorFontSize(value) => serde_json::to_value(value),
             Setting::TreeFontSize(value) => serde_json::to_value(value),
+            Setting::OcrScannedPdf(value) => serde_json::to_value(value),
+            Setting::ContentRoots(values) | Setting::Roots(values) => {
+                return values.join(",");
+            }
         };
         match json {
             Ok(serde_json::Value::String(text)) => text,
             Ok(serde_json::Value::Number(number)) => number.to_string(),
             // A bare bool serialises as `true`/`false`, not a quoted string -
             // serde_json's Bool arm was missing here, so `check_updates` wrote
-            // `""` and the next launch failed to parse its own config.
+            // `\"\"` and the next launch failed to parse its own config.
             Ok(serde_json::Value::Bool(value)) => value.to_string(),
             _ => String::new(),
         }
@@ -61,13 +74,22 @@ impl Setting {
     /// boolean for the toggle, and a bare integer for the font sizes - the
     /// shape the reader's fields expect, or the file it just wrote would not
     /// parse back.
-    fn toml_item(self) -> toml_edit::Item {
+    fn toml_item(&self) -> toml_edit::Item {
         match self {
             Setting::EditorFontSize(size) | Setting::TreeFontSize(size) => {
-                toml_edit::value(i64::from(size))
+                toml_edit::value(i64::from(*size))
             }
-            Setting::CheckUpdates(value) => toml_edit::value(value),
-            _ => toml_edit::value(self.value()),
+            Setting::CheckUpdates(value) | Setting::OcrScannedPdf(value) => {
+                toml_edit::value(*value)
+            }
+            Setting::ContentRoots(values) | Setting::Roots(values) => {
+                let mut array = toml_edit::Array::default();
+                for value in values {
+                    array.push(value.as_str());
+                }
+                toml_edit::Item::Value(toml_edit::Value::Array(array))
+            }
+            Setting::Appearance(_) | Setting::Glass(_) => toml_edit::value(self.value()),
         }
     }
 }

@@ -132,7 +132,7 @@ const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, updates, font sizes, plugin shortcuts.
-const SETTINGS_ROWS: usize = 7;
+const SETTINGS_ROWS: usize = 10;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone)]
@@ -145,9 +145,14 @@ pub struct InitialSettings {
     pub editor_font_size: u32,
     /// Font size for the tree pane in plugin tabs.
     pub tree_font_size: u32,
-    /// Extra directories the `c ` content search indexes. Empty keeps the
-    /// default Documents / Desktop / Downloads.
-    pub content_roots: Vec<std::path::PathBuf>,
+    /// Extra directories the `c ` content search indexes, as configured
+    /// (raw strings; `~` expands when used). Empty keeps the default
+    /// Documents / Desktop / Downloads.
+    pub content_roots: Vec<String>,
+    /// Extra search roots for the name index (`config.roots`), raw strings.
+    pub index_roots: Vec<String>,
+    /// OCR scanned PDFs (image-only) so their text is searchable.
+    pub ocr_scanned_pdf: bool,
 }
 /// Source id for the idle "recently opened" rows.
 const RECENTS_SOURCE: &str = "dev.flint.recents";
@@ -174,6 +179,22 @@ fn display_frames(cx: &App) -> Vec<crate::panel_store::DisplayFrame> {
             }
         })
         .collect()
+}
+
+/// The display the mouse is on, if it can be determined. macOS only for now:
+/// GPUI 0.3 has no global mouse API, so this asks AppKit; other platforms fall
+/// back to the remembered display.
+fn display_under_mouse(displays: &[crate::panel_store::DisplayFrame]) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_window::mouse_in_gpui_space()
+            .and_then(|(x, y)| crate::panel_store::display_at(displays, x as f32, y as f32))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = displays;
+        None
+    }
 }
 
 /// The font sizes the settings page steps through: the common readable sizes.
@@ -300,6 +321,13 @@ pub struct LauncherView {
     editor_font_size: u32,
     /// Font size for the tree pane in plugin tabs.
     tree_font_size: u32,
+    /// OCR scanned PDFs (settings page toggle).
+    ocr_scanned_pdf: bool,
+    /// Raw `content_roots` and `roots` from config, editable on the settings
+    /// page. `content_roots` is applied on the next launch; `roots` too (the
+    /// name index is built at startup).
+    content_roots: Vec<String>,
+    index_roots: Vec<String>,
     /// Ids for plugin tabs. Separate from page ids so a plugin cannot tell
     /// the two modes apart by looking at the number it is handed.
     next_detached_id: u64,
@@ -339,6 +367,12 @@ pub struct LauncherView {
     /// A font size being typed on the settings page: the row and the digits
     /// so far. Committed by Enter, dropped by anything else that moves on.
     font_edit: Option<(usize, String)>,
+    /// A comma-separated path list being typed on a settings row: the row and
+    /// the text so far. Enter commits, Esc drops it.
+    path_edit: Option<(usize, String)>,
+    /// Cached preview for the open detail: the file path it was built for, and
+    /// what to draw (image / text / nothing).
+    detail_preview: Option<(String, DetailPreview)>,
     /// Plugin windows living as tabs in the shared workspace.
     ///
     /// They are not pages: their content is not rendered here, and the strip
@@ -654,13 +688,14 @@ impl LauncherView {
             settings
                 .content_roots
                 .iter()
+                .map(|root| expand_home_path(root))
                 .filter(|path| path.is_dir())
-                .cloned()
                 .collect()
         };
         host.registry().register(Arc::new(ContentPlugin::new(
             content_roots,
             flint_platform::data_dir().join("content-index.bin"),
+            settings.ocr_scanned_pdf,
         )));
         // Store (UWP) apps have no file on disk, so the index cannot see
         // them; the provider asks the shell for their names in the background.
@@ -723,6 +758,9 @@ impl LauncherView {
             check_updates: settings.check_updates,
             editor_font_size: settings.editor_font_size,
             tree_font_size: settings.tree_font_size,
+            ocr_scanned_pdf: settings.ocr_scanned_pdf,
+            content_roots: settings.content_roots.clone(),
+            index_roots: settings.index_roots.clone(),
             next_detached_id: 1000,
             pending_plugin_open: Vec::new(),
             registry_index: None,
@@ -738,6 +776,8 @@ impl LauncherView {
             update_download_rx: None,
             notice_until: None,
             font_edit: None,
+            path_edit: None,
+            detail_preview: None,
             focus_prompt: false,
             prompts,
             prompt_wake,
@@ -2123,12 +2163,18 @@ impl Render for LauncherView {
         }
         let list_column = list_column.child(list);
 
+        self.ensure_detail_preview();
         let detail_pane = self.state.detail.clone().map(|detail| {
             let icon = detail.path.as_deref().and_then(|path| {
                 let path = std::path::Path::new(path);
                 self.icons.peek(&crate::file_icons::shell_icon_key(path))
             });
-            detail_pane(detail, icon, theme)
+            let preview = self
+                .detail_preview
+                .as_ref()
+                .map(|(_, preview)| preview.clone())
+                .unwrap_or(DetailPreview::Empty);
+            detail_pane(detail, icon, preview, theme)
         });
 
         let body_row = match detail_pane {
@@ -3758,9 +3804,19 @@ fn section_header(label: String, theme: Theme) -> impl IntoElement {
 /// launcher's visual language.
 /// Takes the detail by value: under Rust 2024's `impl Trait` lifetime rules a
 /// borrowed parameter would tie the returned element to a temporary.
+/// A file preview for the detail pane: an image, the first lines of a text
+/// file, or nothing. Built once per path and cached; render never reads disk.
+#[derive(Clone)]
+enum DetailPreview {
+    Image(ImageSource),
+    Text(String),
+    Empty,
+}
+
 fn detail_pane(
     detail: flint_protocol::Detail,
     icon: Option<Arc<Image>>,
+    preview: DetailPreview,
     theme: Theme,
 ) -> impl IntoElement {
     let mut fields = DescriptionList::vertical()
@@ -3842,9 +3898,118 @@ fn detail_pane(
                 ),
         )
         .child(fields)
+        .child(preview_block(preview, theme))
+}
+
+/// Draw a [`DetailPreview`] under the fields: an image, or a few lines of text.
+fn preview_block(preview: DetailPreview, theme: Theme) -> gpui::Div {
+    match preview {
+        DetailPreview::Empty => div(),
+        DetailPreview::Image(image) => div()
+            .mt(px(14.0))
+            .flex()
+            .justify_center()
+            .child(img(image).max_w(px(DETAIL_WIDTH - 40.0)).max_h(px(220.0))),
+        DetailPreview::Text(text) => {
+            let mut column = div().mt(px(14.0)).flex().flex_col().gap(px(1.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(color(theme.hint_text))
+                    .child("预览"),
+            );
+            for line in text.lines().take(16) {
+                column = column.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(color(theme.item_text))
+                        .child(line.to_string()),
+                );
+            }
+            column
+        }
+    }
+}
+
+/// Build the preview for a file: an image for the usual image types, the first
+/// lines for text-ish files, nothing otherwise. Reads are bounded and happen
+/// once per opened detail (cached by the caller).
+fn build_detail_preview(path: &std::path::Path) -> DetailPreview {
+    const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
+    const TEXT_EXT: &[&str] = &[
+        "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "py", "js", "ts", "tsx",
+        "jsx", "sh", "bash", "zsh", "html", "htm", "css", "c", "h", "cpp", "hpp", "go", "java",
+        "kt", "swift", "rb", "php", "sql", "csv", "log", "ini", "cfg", "conf", "xml",
+    ];
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return DetailPreview::Empty;
+    };
+    if !metadata.is_file() {
+        return DetailPreview::Empty;
+    }
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if IMAGE_EXT.contains(&extension.as_str()) {
+        if metadata.len() > 16 * 1024 * 1024 {
+            return DetailPreview::Empty;
+        }
+        return match std::fs::read(path) {
+            Ok(bytes) => crate::icons::image_from_png(&bytes)
+                .map(DetailPreview::Image)
+                .unwrap_or(DetailPreview::Empty),
+            Err(_) => DetailPreview::Empty,
+        };
+    }
+
+    // Text: only for known text and small unknowns, and only if the head has
+    // no NUL bytes (a binary sniff).
+    let known_text = TEXT_EXT.contains(&extension.as_str());
+    if metadata.len() > 256 * 1024 || (!known_text && metadata.len() > 64 * 1024) {
+        return DetailPreview::Empty;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return DetailPreview::Empty;
+    };
+    let head = &bytes[..bytes.len().min(4096)];
+    if head.iter().take(512).any(|byte| *byte == 0) {
+        return DetailPreview::Empty;
+    }
+    let text = String::from_utf8_lossy(head);
+    let preview: String = text.lines().take(16).collect::<Vec<_>>().join("\n");
+    if preview.trim().is_empty() {
+        DetailPreview::Empty
+    } else {
+        DetailPreview::Text(preview)
+    }
 }
 
 impl LauncherView {
+    /// Refresh the cached preview when the open detail's path changes, so
+    /// render never touches disk.
+    fn ensure_detail_preview(&mut self) {
+        let path = self
+            .state
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.path.clone());
+        let Some(path) = path else {
+            self.detail_preview = None;
+            return;
+        };
+        if self
+            .detail_preview
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == path)
+        {
+            return;
+        }
+        let preview = build_detail_preview(std::path::Path::new(&path));
+        self.detail_preview = Some((path, preview));
+    }
+
     /// Is the list currently showing the idle recents rather than results?
     fn showing_recents(&self) -> bool {
         self.state.is_home() && self.state.input.trim().is_empty() && !self.state.results.is_empty()
@@ -4366,6 +4531,39 @@ impl LauncherView {
         self.activate_selected(action.kind, cx);
     }
 
+    /// Where to move the panel on summon so it follows the mouse to another
+    /// display. `None` means "leave it": the mouse is on the same display the
+    /// panel was last used on (so a single-screen setup never nudges), or the
+    /// mouse position could not be read.
+    ///
+    /// The returned corner is in GPUI window space (top-left origin).
+    fn summon_corner(
+        &self,
+        displays: &[crate::panel_store::DisplayFrame],
+        mouse: Option<(f64, f64)>,
+        width: f32,
+        height: f32,
+    ) -> Option<(f32, f32)> {
+        let mouse_display = mouse
+            .and_then(|(x, y)| crate::panel_store::display_at(displays, x as f32, y as f32))?;
+        if self.panel_positions.last() == Some(mouse_display) {
+            return None;
+        }
+        if let Some(corner) = self
+            .panel_positions
+            .corner_on(displays, mouse_display, width, height)
+        {
+            return Some((corner.x, corner.y));
+        }
+        // No saved corner on that display: centre it there.
+        let display = displays
+            .iter()
+            .find(|display| display.id == mouse_display)?;
+        let x = display.x + ((display.width - width) / 2.0).max(0.0);
+        let y = display.y + ((display.height - height) / 2.5).max(0.0);
+        Some((x, y))
+    }
+
     /// Remember the panel's corner once the user has moved it.
     ///
     /// Called from the controller loop rather than from render: `bounds()` is
@@ -4595,7 +4793,65 @@ impl LauncherView {
                 },
                 "keyboard",
             ),
+            SettingRow {
+                label: "OCR 扫描件".to_string(),
+                value: if self.ocr_scanned_pdf { "开" } else { "关" }.to_string(),
+                glyph: "search",
+                toggle: Some(SettingToggle {
+                    checked: self.ocr_scanned_pdf,
+                    note: None,
+                    disabled: false,
+                }),
+            },
+            row("内容搜索目录", self.path_row_value(8, "默认"), "folder"),
+            row("索引目录", self.path_row_value(9, "默认"), "folder"),
         ]
+    }
+
+    /// A path-list row's value: the text being typed (with a caret) while it is
+    /// being edited, the configured count otherwise.
+    fn path_row_value(&self, index: usize, empty: &str) -> String {
+        if let Some((row, text)) = &self.path_edit
+            && *row == index
+        {
+            return format!("{text}▏");
+        }
+        let list = if index == 8 {
+            &self.content_roots
+        } else {
+            &self.index_roots
+        };
+        if list.is_empty() {
+            empty.to_string()
+        } else {
+            format!("{} 个", list.len())
+        }
+    }
+
+    /// Commit a comma-separated path list typed on a settings row.
+    fn commit_path_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((row, text)) = self.path_edit.take() else {
+            return;
+        };
+        let values: Vec<String> = text
+            .split(',')
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        match row {
+            8 => {
+                self.content_roots = values.clone();
+                self.persist(flint_config::persist::Setting::ContentRoots(values));
+                self.notify("内容搜索目录已保存（重启后生效）");
+            }
+            9 => {
+                self.index_roots = values.clone();
+                self.persist(flint_config::persist::Setting::Roots(values));
+                self.notify("索引目录已保存（重启后生效）");
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Enter or a click on a settings row: toggle it, or step it.
@@ -4660,6 +4916,24 @@ impl LauncherView {
                 });
                 self.hotkey_scroll_to_top = true;
             }
+            7 => {
+                self.ocr_scanned_pdf = !self.ocr_scanned_pdf;
+                self.persist(flint_config::persist::Setting::OcrScannedPdf(
+                    self.ocr_scanned_pdf,
+                ));
+                flint_plugin_content::set_ocr_enabled(self.ocr_scanned_pdf);
+                self.notify(if self.ocr_scanned_pdf {
+                    "OCR 已开启：扫描版 PDF 也能搜到"
+                } else {
+                    "OCR 已关闭"
+                });
+            }
+            8 => {
+                self.path_edit = Some((8, self.content_roots.join(", ")));
+            }
+            9 => {
+                self.path_edit = Some((9, self.index_roots.join(", ")));
+            }
             _ => {}
         }
         cx.notify();
@@ -4722,6 +4996,7 @@ impl LauncherView {
         self.state.clear_notice();
         self.notice_until = None;
         self.font_edit = None;
+        self.path_edit = None;
     }
 
     /// Keys the settings page interprets itself.
@@ -4739,6 +5014,42 @@ impl LauncherView {
         // owns the keys, and Escape steps back to the settings rows.
         if self.hotkey_panel.is_some() {
             return self.on_hotkey_panel_key(keystroke, window, cx);
+        }
+        // A path-list row being typed owns the keys: printable chars append,
+        // Backspace pops, Enter commits, Esc drops it.
+        let editing_row = self.state.settings_selection();
+        if self
+            .path_edit
+            .as_ref()
+            .is_some_and(|(row, _)| *row == editing_row)
+        {
+            match keystroke.key.as_str() {
+                "enter" => self.commit_path_edit(cx),
+                "escape" => self.path_edit = None,
+                "up" | "down" => {}
+                "backspace" => {
+                    if let Some((_, text)) = &mut self.path_edit {
+                        text.pop();
+                    }
+                }
+                _ if !keystroke.modifiers.platform
+                    && !keystroke.modifiers.control
+                    && !keystroke.modifiers.alt =>
+                {
+                    match keystroke.key_char.as_deref() {
+                        Some(ch) if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) => {
+                            if let Some((_, text)) = &mut self.path_edit {
+                                text.push_str(ch);
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+            self.sync_window_size(window);
+            cx.notify();
+            return true;
         }
         let rows = self.settings_rows().len();
         let before = self.state.settings_selection();
@@ -4790,6 +5101,13 @@ impl LauncherView {
             .is_some_and(|(row, _)| *row != self.state.settings_selection())
         {
             self.font_edit = None;
+        }
+        if self
+            .path_edit
+            .as_ref()
+            .is_some_and(|(row, _)| *row != self.state.settings_selection())
+        {
+            self.path_edit = None;
         }
         self.sync_window_size(window);
         cx.notify();
@@ -5832,11 +6150,9 @@ pub fn run(
         check_updates: config.check_updates,
         editor_font_size: config.editor_font_size,
         tree_font_size: config.tree_font_size,
-        content_roots: config
-            .content_roots
-            .iter()
-            .map(|root| expand_home_path(root))
-            .collect(),
+        content_roots: config.content_roots.clone(),
+        index_roots: config.roots.clone(),
+        ocr_scanned_pdf: config.ocr_scanned_pdf,
     };
     for problem in &problems {
         // Reported, not fatal: a launcher that refuses to open because one
@@ -5888,16 +6204,16 @@ pub fn run(
             &flint_platform::data_dir(),
         ));
         let displays = display_frames(cx);
+        // Open on the screen the mouse is on, if we can tell; else the last one
+        // used. A launcher should appear under the pointer, not on a monitor the
+        // user has walked away from.
+        let preferred = display_under_mouse(&displays).or_else(|| panel_positions.preferred_display(&displays));
         let panel_size = size(px(PANEL_WIDTH), px(PANEL_HEIGHT));
-        let bounds = match panel_positions.corner(&displays, PANEL_WIDTH, PANEL_HEIGHT) {
+        let corner = preferred
+            .and_then(|id| panel_positions.corner_on(&displays, id, PANEL_WIDTH, PANEL_HEIGHT));
+        let bounds = match corner {
             Some(corner) => Bounds::new(point(px(corner.x), px(corner.y)), panel_size),
-            None => Bounds::centered(
-                panel_positions
-                    .preferred_display(&displays)
-                    .map(gpui::DisplayId::from),
-                panel_size,
-                cx,
-            ),
+            None => Bounds::centered(preferred.map(gpui::DisplayId::from), panel_size, cx),
         };
 
         // The menu bar icon. Created on the main thread, before the window, so a
@@ -6770,6 +7086,26 @@ fn controller_tick(
     }
     if show {
         let detected = std::time::Instant::now();
+        // Follow the mouse to its display before showing: if the pointer is on a
+        // different screen than the panel was last used on, move the (still
+        // hidden) window there first, so it never appears on the wrong monitor.
+        // A single-screen setup never moves, because the display matches.
+        #[cfg(target_os = "macos")]
+        {
+            let displays = display_frames(cx);
+            let mouse = crate::mac_window::mouse_in_gpui_space();
+            let target = state.view.update(cx, |view, _cx| {
+                view.summon_corner(&displays, mouse, PANEL_WIDTH, PANEL_HEIGHT)
+            });
+            if let Some((x, y)) = target {
+                crate::mac_window::move_panel_to_gpui(
+                    state.native_slot.get(),
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(PANEL_HEIGHT),
+                );
+            }
+        }
         // Order the window in first, then activate the app. Activating first
         // makes the still-hidden window report itself inactive, which the
         // blur observer treats as a dismissal and hides it again.

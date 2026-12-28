@@ -36,7 +36,7 @@
 ### <img src="packaging/icons/ui-light/window-96.png" width="20" align="center"> 面板
 
 - 无边框浮层，失焦即隐藏，`Esc` 分层退出（详情 → 查询 → 窗口）。
-- **位置记忆**：拖动过的面板按屏幕记住位置（`launcher.json`），换屏、拔掉显示器或改分辨率后自动收回到可见区，不会开在屏幕外。
+- **位置记忆**：拖动过的面板按屏幕记住位置（`launcher.json`），换屏、拔掉显示器或改分辨率后自动收回到可见区，不会开在屏幕外。召唤时若鼠标在另一块屏，面板会跟到那块屏打开（macOS）。
 - **搜索框**：gpui-kit `Input` 接管选区、撤销/重做、剪贴板与 IME 候选定位；首页 / 插件管理页自动聚焦，点结果行或空白处回焦，`Tab` 明暗、`↑↓`、`Enter`、`Esc` 在输入框内继续生效。
 - **输入光标**：搜索框与插件页输入统一由 kit 绘制并闪烁。
 - **窗口条**：搜索框下方一行，列出所有打开的窗口，可点击切换、`⌘1..9` 切换、`⌘W` 关闭。已打开的插件会在搜索结果里标「已打开」，回车直接切过去。
@@ -45,7 +45,7 @@
 - **跨桌面**：插件窗口和工作台在被创建或聚焦时会跟随到当前桌面，不会被留在别的 Space 里找不到。
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
 - 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。macOS 上后两档使用系统 `NSVisualEffectView` 模糊（GPUI 0.3.0 已适配 macOS 27，图层树确认有 `CABackdropLayer`），叠加层只负责液态玻璃的光影线索。
-- 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作。
+- 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作；图片文件显示缩略图，文本文件显示前几行。
 - 应用显示真实图标：macOS 直接解析 `.icns`；Windows 向 shell 要**每一个**文件、文件夹和程序的图标（后台线程提取并缓存，`.exe` / `.lnk` / 应用包按文件缓存，其余按扩展名缓存），取到之前先显示 Lucide 字形。
 
 ### <img src="packaging/icons/ui-light/keyboard-96.png" width="20" align="center"> 唤出
@@ -137,7 +137,7 @@ flint undo undo-1796348705       # 撤销
 
 ### <img src="packaging/icons/ui-light/config-96.png" width="20" align="center"> 配置
 
-- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）以及插件快捷键（录制/清除覆盖）。
+- **设置页可搜索**：输入「设置」或 settings，回车打开。里面有开机启动（Windows 读取 `StartupApproved`，被任务管理器禁用时显示「被系统禁用」）、明暗主题、玻璃效果、检查更新开关、编辑器字号与树形字号（`−`/`+` 按钮、方向键或直接输入数字）、插件快捷键（录制/清除覆盖），以及 `OCR 扫描件` 开关、`内容搜索目录` 和 `索引目录`（按 `,` 分隔填目录，回车保存，目录改动重启后生效）。
 - **改动会写回 `config.toml`**，且**不重写整个文件**——注释、空行、顺序都保留。
 - 所有按键可改，界面里没有硬编码的键。
 - 缺项自动补默认值，升级后新功能不会因为老配置失效。
@@ -188,6 +188,7 @@ hotkey     = "cmd+shift+space"   # Windows 默认 "ctrl+shift+space"
 roots      = []              # 空 = 平台默认
 exclude    = []
 content_roots = []           # `c ` 内容搜索额外索引的目录，空 = 只用 Documents/Desktop/Downloads
+ocr_scanned_pdf = false      # 实验特性：对无文本层的扫描版 PDF 做 OCR（目前仅 macOS）
 check_updates = true         # 每日最多检查一次更新
 editor_font_size = 13
 tree_font_size   = 12
@@ -385,11 +386,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.3.21 target/release dist  # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.3.21     # zip + NSIS 安装器
+./scripts/package-macos.sh 1.3.22 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.3.22     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.3.21 && git push --tags
+git tag v1.3.22 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。
