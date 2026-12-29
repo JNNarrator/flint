@@ -152,6 +152,50 @@ impl Quarantine {
         serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Every entry currently held, newest first. A slot whose record cannot be
+    /// read (a half-written entry, a stray file) is skipped rather than
+    /// failing the whole listing - one bad slot must not hide the rest.
+    pub fn list(&self) -> Vec<Quarantined> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut held: Vec<Quarantined> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| {
+                let id = entry.file_name();
+                self.load_record(&id.to_string_lossy()).ok()
+            })
+            .collect();
+        held.sort_by_key(|entry| std::cmp::Reverse(entry.quarantined_at));
+        held
+    }
+
+    /// Delete one entry for good. The record goes last, so a partial failure
+    /// leaves the entry visible (and restorable) rather than orphaning bytes
+    /// under a slot nobody can find again.
+    pub fn purge(&self, id: &str) -> io::Result<()> {
+        let slot = self.root.join(id);
+        if !slot.exists() {
+            return Ok(());
+        }
+        let record = slot.join("record.json");
+        for entry in fs::read_dir(&slot)?.flatten() {
+            let path = entry.path();
+            if path == record {
+                continue;
+            }
+            if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        fs::remove_file(&record)?;
+        let _ = fs::remove_dir(&slot);
+        Ok(())
+    }
+
     fn write_record(&self, entry: &Quarantined) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(entry)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -310,6 +354,46 @@ mod tests {
 
         assert_eq!(quarantine.purge_expired().unwrap(), 0);
         assert!(entry.stored.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_returns_held_entries_newest_first() {
+        let base = temp("list");
+        let quarantine = Quarantine::new(base.join("q"));
+        let first = base.join("a.txt");
+        fs::write(&first, b"a").unwrap();
+        let a = quarantine.move_in(&first).unwrap();
+        // Distinct timestamps so the ordering assertion is meaningful.
+        std::thread::sleep(Duration::from_millis(1100));
+        let second = base.join("b.txt");
+        fs::write(&second, b"b").unwrap();
+        let b = quarantine.move_in(&second).unwrap();
+
+        let held = quarantine.list();
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].id, b.id, "newest entry first");
+        assert_eq!(held[1].id, a.id);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn purge_deletes_one_entry_for_good() {
+        let base = temp("purge-one");
+        let quarantine = Quarantine::new(base.join("q"));
+        let file = base.join("gone.txt");
+        fs::write(&file, b"bye").unwrap();
+        let entry = quarantine.move_in(&file).unwrap();
+
+        quarantine.purge(&entry.id).unwrap();
+        assert!(!entry.stored.exists());
+        assert!(quarantine.load_record(&entry.id).is_err());
+        assert!(quarantine.list().is_empty());
+
+        // A missing id is a no-op, not an error.
+        quarantine.purge("does-not-exist").unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

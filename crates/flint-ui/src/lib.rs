@@ -17,6 +17,9 @@ pub mod plugin_window;
 #[cfg(feature = "gui")]
 pub mod plugin_windows;
 pub mod plugins_provider;
+pub mod query_history;
+#[cfg(feature = "gui")]
+pub mod quicklook;
 pub mod recents;
 pub mod settings_provider;
 pub mod state;

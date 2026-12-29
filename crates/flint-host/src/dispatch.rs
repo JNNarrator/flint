@@ -214,6 +214,19 @@ impl Dispatcher {
                 }
                 Ok(())
             }
+            Capability::FsQuarantine => {
+                let has_path = args.get("path").and_then(Value::as_str).is_some();
+                let has_paths = args
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .is_some_and(|paths| !paths.is_empty());
+                if !has_path && !has_paths {
+                    return Err(
+                        "fs.quarantine needs a \"path\" or a non-empty \"paths\" array".to_string(),
+                    );
+                }
+                Ok(())
+            }
             Capability::FsRead => {
                 if args.get("path").and_then(Value::as_str).is_none() {
                     return Err("fs.read needs a \"path\" string".to_string());
@@ -506,6 +519,7 @@ impl Dispatcher {
         match capability {
             Capability::StorageKv => self.storage(plugin, args),
             Capability::FsTrash => self.trash(plugin, args),
+            Capability::FsQuarantine => self.fs_quarantine(plugin, args),
             Capability::AppUninstall => self.uninstall(plugin, args),
             Capability::ProcessList => flint_platform::list_processes()
                 .map(|processes| {
@@ -973,6 +987,49 @@ impl Dispatcher {
         Ok(serde_json::json!({
             "plan": plan.id,
             "trashed": outcome.applied.len(),
+            "skipped": outcome.skipped.len(),
+            "bytes": outcome.bytes,
+            "undo": outcome.record_id,
+        }))
+    }
+
+    /// `fs.quarantine`: move a path into the quarantine so it can be restored
+    /// from the 隔离区 page. Medium risk (granted at install), so there is no
+    /// per-call prompt - but it reuses the same Plan → quarantine → undo path
+    /// as `fs.trash`, so a plugin gets no shortcut around the guard or journal.
+    fn fs_quarantine(&self, plugin: &str, args: &Value) -> Result<Value, String> {
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(path) = args.get("path").and_then(Value::as_str) {
+            paths.push(std::path::PathBuf::from(path));
+        }
+        if let Some(items) = args.get("paths").and_then(Value::as_array) {
+            paths.extend(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(std::path::PathBuf::from),
+            );
+        }
+        if paths.is_empty() {
+            return Err(
+                "fs.quarantine needs a \"path\" or a non-empty \"paths\" array".to_string(),
+            );
+        }
+
+        let Some(executor) = &self.executor else {
+            return Err("quarantine is not available in this host".to_string());
+        };
+        let operation = crate::plan::Operation::Trash { paths };
+        let plan =
+            crate::plan::Plan::build(plugin, operation, &crate::safety::PathGuard::standard())
+                .map_err(|error| error.to_string())?;
+
+        let mut executor = executor.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = executor.apply(&plan).map_err(|error| error.to_string())?;
+
+        Ok(serde_json::json!({
+            "plan": plan.id,
+            "quarantined": outcome.applied.len(),
             "skipped": outcome.skipped.len(),
             "bytes": outcome.bytes,
             "undo": outcome.record_id,
@@ -1541,6 +1598,28 @@ mod tests {
         let records = d.audit.lock().unwrap();
         assert_eq!(records.len(), 1, "a refusal must be recorded");
         assert_eq!(records.records()[0].capability, Capability::StorageKv);
+    }
+
+    #[test]
+    fn fs_quarantine_is_medium_and_needs_no_prompt() {
+        assert_eq!(Capability::FsQuarantine.risk(), Risk::Medium);
+        let d = dispatcher(&[Capability::FsQuarantine], None);
+        // No executor in the test host: reaching "not available" proves the
+        // gate let the medium-risk call through without a confirmation prompt.
+        let error = d
+            .dispatch(
+                "dev.demo",
+                "fs.quarantine",
+                &serde_json::json!({ "path": "/tmp/flint-probe" }),
+            )
+            .unwrap_err();
+        assert!(error.contains("not available"), "got {error}");
+
+        // A missing path is rejected before anything else happens.
+        let error = d
+            .dispatch("dev.demo", "fs.quarantine", &serde_json::json!({}))
+            .unwrap_err();
+        assert!(error.contains("path"), "got {error}");
     }
 
     #[test]

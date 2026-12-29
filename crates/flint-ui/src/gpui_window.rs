@@ -123,6 +123,8 @@ const PLUGIN_ROW_HEIGHT: f32 = 58.0;
 const MAX_PLUGIN_VISIBLE_ROWS: usize = 9;
 /// Most plugin-shortcut rows the settings sub-page shows at once.
 const MAX_HOTKEY_VISIBLE_ROWS: usize = 9;
+/// How many quarantine rows the panel shows before scrolling.
+const MAX_QUARANTINE_VISIBLE_ROWS: usize = 6;
 /// How long a registry refresh is considered fresh. Opening the plugin page
 /// triggers a fetch, but flipping between pages should not hammer GitHub.
 const REGISTRY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -132,7 +134,7 @@ const INSTALL_PROMPT_LINE_HEIGHT: f32 = 34.0;
 /// How long a notice stays before the controller loop clears it.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Autostart, appearance, glass, updates, font sizes, plugin shortcuts.
-const SETTINGS_ROWS: usize = 10;
+const SETTINGS_ROWS: usize = 11;
 
 /// What the launcher starts with, read from `config.toml`.
 #[derive(Debug, Clone)]
@@ -156,6 +158,8 @@ pub struct InitialSettings {
 }
 /// Source id for the idle "recently opened" rows.
 const RECENTS_SOURCE: &str = "dev.flint.recents";
+/// Source id for the idle "recently searched" rows.
+const HISTORY_SOURCE: &str = "dev.flint.history";
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -309,6 +313,8 @@ pub struct LauncherView {
     autostart: flint_platform::autostart::AutostartState,
     /// Recently opened pages, shown when the query is empty.
     recents: crate::recents::Recents,
+    /// Recently acted-on queries, shown below the pages when the query is empty.
+    query_history: crate::query_history::QueryHistory,
     /// Where open pages are saved.
     pages_path: std::path::PathBuf,
     /// Caret blink phase. Toggled by the controller loop; there is no real text
@@ -391,6 +397,14 @@ pub struct LauncherView {
     /// Set when the shortcut sub-page opens, so the next render scrolls the
     /// kit List back to the top.
     hotkey_scroll_to_top: bool,
+    /// The quarantine manager opened from a settings row; same swap-in-place
+    /// pattern as the shortcut list.
+    quarantine_panel: Option<QuarantinePanel>,
+    /// Entries held in the quarantine, snapshotted when the page opens or after
+    /// a restore/purge so render never reads disk.
+    quarantine_entries: Vec<flint_host::quarantine::Quarantined>,
+    /// The quarantine list as a gpui-kit List.
+    quarantine_list: Option<Entity<ListState<QuarantineDelegate>>>,
     /// The settings rows as a gpui-kit List (wave 2b): selection highlight
     /// and keyboard navigation come from the component; clicking a row
     /// triggers the setting directly. Created lazily on the page's first
@@ -415,6 +429,21 @@ pub struct LauncherView {
     /// delegate writes the row here; the launcher reads it for ⌘⌫ without
     /// updating its own entity from inside a list callback.
     switcher_selection: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    /// When a native Quick Look panel is showing (opened via Space). Toggles
+    /// off when Space or Esc closes it; we also poll the FFI function so a
+    /// system-wide dismissal via Esc is caught.
+    quicklook_open: bool,
+    /// When the last open was requested. The panel appears on the next
+    /// foreground turn (the FFI call is spawned out of the key handler), so
+    /// the tick's visibility sync waits this grace period before concluding
+    /// the panel failed to open.
+    quicklook_opened_at: Option<std::time::Instant>,
+    /// True once the user has moved the selection with ↑/↓ since the last
+    /// text edit. It separates "browsing results: Space previews" from
+    /// "still typing: Space types": with a Chinese input method active GPUI
+    /// hands Space to the IME and `on_key` never sees it, so the input-change
+    /// path needs the same distinction.
+    selection_browsed: bool,
     /// The launcher search box, rendered with the kit Input (wave 6): the kit
     /// engine owns caret, selection, undo and IME. Created lazily on the first
     /// render of an editable search surface (`InputState::new` needs a window).
@@ -581,6 +610,17 @@ struct HotkeyPanel {
     capturing: bool,
     /// Capture prompt, conflict, or confirmation line under the list.
     message: Option<String>,
+}
+
+/// The quarantine list opened from a settings row: files that were deleted or
+/// uninstalled and can still be put back. Swaps in place of the settings rows,
+/// like the shortcut list.
+struct QuarantinePanel {
+    selected: usize,
+    /// Status line under the list (restored, purged, or a failure reason).
+    message: Option<String>,
+    /// Id awaiting a second Delete press before being purged for good.
+    pending_purge: Option<String>,
 }
 
 /// The result of a background install or update.
@@ -753,6 +793,9 @@ impl LauncherView {
             recents: crate::recents::Recents::load(crate::recents::path_in(
                 &flint_platform::data_dir(),
             )),
+            query_history: crate::query_history::QueryHistory::load(crate::query_history::path_in(
+                &flint_platform::data_dir(),
+            )),
             pages_path: crate::page_store::path_in(&flint_platform::data_dir()),
             caret_on: true,
             check_updates: settings.check_updates,
@@ -786,12 +829,21 @@ impl LauncherView {
             hotkey_panel: None,
             hotkey_list: None,
             hotkey_scroll_to_top: false,
+            quarantine_panel: None,
+            quarantine_entries: flint_host::quarantine::Quarantine::new(
+                flint_host::executor::executor_paths(&flint_platform::data_dir()).0,
+            )
+            .list(),
+            quarantine_list: None,
             settings_list: None,
             plugins_list: None,
             launcher_list: None,
             launcher_scroll_to_top: false,
             switcher_list: None,
             switcher_selection: std::rc::Rc::new(std::cell::Cell::new(None)),
+            quicklook_open: false,
+            quicklook_opened_at: None,
+            selection_browsed: false,
             search_input: None,
             _search_input_sub: None,
             search_placeholder: None,
@@ -873,6 +925,9 @@ impl LauncherView {
         // Input swallowed ↑↓/Enter, so the switcher looked keyboard-dead.
         !self.state.switcher_open()
             && (self.state.is_home() || self.state.active_body() == &crate::page::PageBody::Plugins)
+            // When a Quick Look preview is open, steal focus away from the Input
+            // so Space goes to the launcher, not the text cursor.
+            && !self.quicklook_open
     }
 
     fn search_placeholder(&self) -> &'static str {
@@ -972,11 +1027,50 @@ impl LauncherView {
         if self.state.input == text {
             return;
         }
+        // With a Chinese input method active GPUI hands printable keys
+        // (Space included) to the IME before the key handler, so a Space
+        // pressed while browsing results arrives here as a typed character
+        // instead of reaching `on_key`. Treat one trailing space on a
+        // browsed list as the Quick Look trigger: leave `state.input`
+        // unchanged so the next render's sync puts the un-spaced query back.
+        let appended_space =
+            self.selection_browsed && text.strip_suffix(' ') == Some(self.state.input.as_str());
+        if appended_space && self.preview_selected_path(cx) {
+            return;
+        }
+        self.selection_browsed = false;
         self.state.input = text;
         if !self.reset_plugin_filter() {
             self.run_query(cx);
         }
         cx.notify();
+    }
+
+    /// Open the Quick Look panel for the currently selected result, when it
+    /// has a path (files; folders and pathless plugin rows are skipped).
+    /// Returns whether a preview was requested. The panel call is spawned
+    /// out of the current event handler: driving AppKit inside GPUI's input
+    /// dispatch re-enters the frame loop while the App borrow is held.
+    fn preview_selected_path(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.is_home() {
+            return false;
+        }
+        let Some(path_str) = self
+            .state
+            .results
+            .get(self.state.selected)
+            .and_then(|item| item.path.clone())
+        else {
+            return false;
+        };
+        let path = std::path::PathBuf::from(path_str);
+        self.quicklook_open = true;
+        self.quicklook_opened_at = Some(std::time::Instant::now());
+        cx.foreground_executor()
+            .spawn(async move { crate::quicklook::open(&path) })
+            .detach();
+        cx.notify();
+        true
     }
 
     /// Put focus back in the search box. Clicking result rows or the kit List
@@ -1428,6 +1522,9 @@ impl LauncherView {
             if self.hotkey_panel.is_some() {
                 return self.hotkey_panel_height();
             }
+            if self.quarantine_panel.is_some() {
+                return self.quarantine_panel_height();
+            }
             return self.settings_height(SETTINGS_ROWS);
         }
         if self.state.active_body() == &crate::page::PageBody::Plugins {
@@ -1621,6 +1718,8 @@ impl Render for LauncherView {
                             if self.state.active_body() == &crate::page::PageBody::Settings {
                                 if self.hotkey_panel.is_some() {
                                     "插件快捷键".to_string()
+                                } else if self.quarantine_panel.is_some() {
+                                    "隔离区".to_string()
                                 } else {
                                     "设置".to_string()
                                 }
@@ -2009,6 +2108,80 @@ impl Render for LauncherView {
                     ))
                     .into_any_element();
             }
+            // The quarantine list: the same swap-in-place chrome as the
+            // shortcut list, with the rows replaced by what is being held.
+            if self.quarantine_panel.is_some() {
+                let message = self
+                    .quarantine_panel
+                    .as_ref()
+                    .and_then(|panel| panel.message.clone());
+                if self.quarantine_list.is_none() {
+                    let state = QuarantineDelegate::new(cx.weak_entity(), window, cx);
+                    self.quarantine_list = Some(state);
+                }
+                let state = self
+                    .quarantine_list
+                    .as_ref()
+                    .expect("quarantine list just created")
+                    .clone();
+                state.update(cx, |list, cx| {
+                    let selected = list.delegate_mut().refresh(self);
+                    list.set_selected_index(selected, window, cx);
+                });
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .py(px(6.0))
+                    .child(div().flex_1().min_h(px(0.0)).child(List::new(&state)));
+                return div()
+                    .id("settings-quarantine")
+                    .key_context("Launcher")
+                    .on_action(cx.listener(Self::on_toggle_theme))
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(
+                        |view: &mut Self, event: &KeyDownEvent, window, cx| {
+                            view.on_key(&event.keystroke, window, cx);
+                        },
+                    ))
+                    .flex()
+                    .flex_col()
+                    .w(px(PANEL_WIDTH))
+                    .h(px(self.quarantine_panel_height()))
+                    .bg(color(theme.panel))
+                    .rounded(px(PANEL_RADIUS))
+                    .panel_edge(theme)
+                    .border_color(color(theme.panel_border))
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .child(input)
+                    .child(div().h(px(1.0)).bg(color(theme.separator)))
+                    .child(page_strip(
+                        &self.strip_entries(),
+                        self.state.active_strip_slot(),
+                        theme,
+                        cx,
+                    ))
+                    .child(body)
+                    .child({
+                        let mut column = div().flex().flex_col();
+                        if let Some(message) = &message {
+                            column = column.child(notice_row(message, theme));
+                        }
+                        column
+                    })
+                    .child(footer(
+                        theme,
+                        &self.keymap,
+                        true,
+                        false,
+                        false,
+                        false,
+                        false,
+                    ))
+                    .into_any_element();
+            }
             // The settings rows render through gpui-kit's List (wave 2b):
             // selection highlight and keyboard navigation come from the
             // component; clicking a row triggers the setting directly. The
@@ -2369,7 +2542,23 @@ fn launcher_section_groups(
     showing_recents: bool,
 ) -> Vec<(Option<&str>, Vec<usize>)> {
     if showing_recents {
-        return vec![(Some(RECENTS_SOURCE), (0..results.len()).collect())];
+        // Idle rows are pages ("最近") then past queries ("最近搜索"); each run
+        // carries its own header, so the two kinds never blend into one list.
+        let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
+        let mut current: Option<Option<&str>> = None;
+        for (index, item) in results.iter().enumerate() {
+            let source = item.source.as_deref();
+            if current != Some(source) {
+                groups.push((source, Vec::new()));
+                current = Some(source);
+            }
+            groups
+                .last_mut()
+                .expect("a group was just pushed")
+                .1
+                .push(index);
+        }
+        return groups;
     }
     if source_count <= 1 {
         return vec![(None, (0..results.len()).collect())];
@@ -3170,6 +3359,229 @@ impl ListDelegate for HotkeyListDelegate {
     }
 }
 
+/// The quarantine list as a gpui-kit List. Clicking a row restores it; Delete
+/// (handled in `on_quarantine_key`) purges after a second-press confirmation.
+struct QuarantineDelegate {
+    view: WeakEntity<LauncherView>,
+    selected: Option<gpui_component::IndexPath>,
+    rows: Vec<flint_host::quarantine::Quarantined>,
+    theme: Theme,
+}
+
+impl QuarantineDelegate {
+    pub fn new(
+        view: WeakEntity<LauncherView>,
+        window: &mut Window,
+        cx: &mut Context<LauncherView>,
+    ) -> Entity<ListState<Self>> {
+        cx.new(|cx| {
+            ListState::new(
+                Self {
+                    view,
+                    selected: None,
+                    rows: Vec::new(),
+                    theme: Theme::dark(),
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
+    pub fn refresh(&mut self, view: &LauncherView) -> Option<gpui_component::IndexPath> {
+        self.theme = view.state.theme();
+        self.rows = view.quarantine_entries.clone();
+        let selected = view
+            .quarantine_panel
+            .as_ref()
+            .map(|panel| panel.selected)
+            .unwrap_or(0);
+        self.selected =
+            (selected < self.rows.len()).then(|| gpui_component::IndexPath::new(selected));
+        self.selected
+    }
+}
+
+impl ListDelegate for QuarantineDelegate {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: gpui_component::IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<ListItem> {
+        let row = self.rows.get(ix.row)?;
+        let theme = self.theme;
+        let selected = self.selected == Some(ix);
+        let name = quarantine_name(row);
+        let parent = row
+            .original
+            .parent()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let value = format!(
+            "{} · {}",
+            human_size(row.bytes),
+            crate::recents::relative_time(row.quarantined_at as i64 * 1000, now_ms())
+        );
+        let index = ix.row;
+        let view = self.view.clone();
+        let icon = div()
+            .flex_none()
+            .w(px(UI_ICON_SIZE))
+            .h(px(UI_ICON_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_some(
+                crate::ui_icons::icon("archive", color(theme.item_text)),
+                |el, icon| el.child(icon.with_size(px(UI_ICON_SIZE))),
+            );
+        let content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(icon)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(color(if selected {
+                                theme.item_selected_text
+                            } else {
+                                theme.item_text
+                            }))
+                            .text_ellipsis()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(color(theme.hint_text))
+                            .text_ellipsis()
+                            .child(parent),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(200.0))
+                    .overflow_hidden()
+                    .text_size(px(12.0))
+                    .text_color(color(if selected {
+                        theme.accent
+                    } else {
+                        theme.item_subtitle
+                    }))
+                    .text_ellipsis()
+                    .child(value),
+            );
+        Some(
+            ListItem::new(format!("quarantine-{}", index))
+                .min_w(px(0.0))
+                .h(px(ROW_HEIGHT))
+                .px(px(INPUT_PADDING_X))
+                .py(px(0.0))
+                .when(selected, |el| el.bg(color(theme.item_selected_bg)))
+                .on_click(move |_event, _window, cx| {
+                    view.update(cx, |view, cx| view.restore_quarantine(index, cx))
+                        .ok();
+                })
+                .child(content),
+        )
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(color(self.theme.hint_text))
+            .child("隔离区是空的".to_string())
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<gpui_component::IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+    }
+
+    /// Enter on the selected row restores it (the same as a click).
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let index = ix.row;
+        let view = self.view.clone();
+        window.defer(cx, move |window, cx| {
+            view.update(cx, |view, cx| {
+                view.restore_quarantine(index, cx);
+                view.sync_window_size(window);
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+}
+
+/// The file name an entry shows: the original basename, or its id if the
+/// original path had none.
+fn quarantine_name(entry: &flint_host::quarantine::Quarantined) -> String {
+    entry
+        .original
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.id.clone())
+}
+
+/// A byte count in the shortest human unit: "512 B", "3.4 MB", "1.2 GB".
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 /// One row of the window switcher, snapshotted for the kit List.
 struct SwitcherRow {
     title: String,
@@ -3808,10 +4220,19 @@ fn section_header(label: String, theme: Theme) -> impl IntoElement {
 /// file, or nothing. Built once per path and cached; render never reads disk.
 #[derive(Clone)]
 enum DetailPreview {
-    Image(ImageSource),
+    /// An image, with a caption like "1024 × 768 · PNG" when the dimensions
+    /// could be read from its header.
+    Image {
+        source: ImageSource,
+        caption: Option<String>,
+    },
     Text(String),
     Empty,
 }
+
+/// How many lines of a text file the detail pane shows. Enough to see the shape
+/// of a source file or config without turning the pane into a viewer.
+const DETAIL_TEXT_LINES: usize = 40;
 
 fn detail_pane(
     detail: flint_protocol::Detail,
@@ -3905,11 +4326,21 @@ fn detail_pane(
 fn preview_block(preview: DetailPreview, theme: Theme) -> gpui::Div {
     match preview {
         DetailPreview::Empty => div(),
-        DetailPreview::Image(image) => div()
+        DetailPreview::Image { source, caption } => div()
             .mt(px(14.0))
             .flex()
-            .justify_center()
-            .child(img(image).max_w(px(DETAIL_WIDTH - 40.0)).max_h(px(220.0))),
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .child(img(source).max_w(px(DETAIL_WIDTH - 40.0)).max_h(px(220.0)))
+            .when_some(caption, |el, caption| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(color(theme.hint_text))
+                        .child(caption),
+                )
+            }),
         DetailPreview::Text(text) => {
             let mut column = div().mt(px(14.0)).flex().flex_col().gap(px(1.0)).child(
                 div()
@@ -3917,7 +4348,7 @@ fn preview_block(preview: DetailPreview, theme: Theme) -> gpui::Div {
                     .text_color(color(theme.hint_text))
                     .child("预览"),
             );
-            for line in text.lines().take(16) {
+            for line in text.lines().take(DETAIL_TEXT_LINES) {
                 column = column.child(
                     div()
                         .text_size(px(11.0))
@@ -3957,9 +4388,15 @@ fn build_detail_preview(path: &std::path::Path) -> DetailPreview {
             return DetailPreview::Empty;
         }
         return match std::fs::read(path) {
-            Ok(bytes) => crate::icons::image_from_png(&bytes)
-                .map(DetailPreview::Image)
-                .unwrap_or(DetailPreview::Empty),
+            Ok(bytes) => match crate::icons::image_from_png(&bytes) {
+                Some(source) => {
+                    let caption = image::image_dimensions(path).ok().map(|(width, height)| {
+                        format!("{width} × {height} · {}", extension.to_ascii_uppercase())
+                    });
+                    DetailPreview::Image { source, caption }
+                }
+                None => DetailPreview::Empty,
+            },
             Err(_) => DetailPreview::Empty,
         };
     }
@@ -3978,7 +4415,11 @@ fn build_detail_preview(path: &std::path::Path) -> DetailPreview {
         return DetailPreview::Empty;
     }
     let text = String::from_utf8_lossy(head);
-    let preview: String = text.lines().take(16).collect::<Vec<_>>().join("\n");
+    let preview: String = text
+        .lines()
+        .take(DETAIL_TEXT_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
     if preview.trim().is_empty() {
         DetailPreview::Empty
     } else {
@@ -4039,7 +4480,11 @@ impl LauncherView {
             .map(|(header_source, indices)| LauncherSection {
                 header: header_source.map(|source| {
                     if showing_recents {
-                        "最近".to_string()
+                        if source == HISTORY_SOURCE {
+                            "最近搜索".to_string()
+                        } else {
+                            "最近".to_string()
+                        }
                     } else {
                         self.source_label(source)
                     }
@@ -4096,11 +4541,22 @@ impl LauncherView {
         // answer still in flight belongs to text that is no longer here.
         self.state.invalidate();
         if self.state.is_home() && self.state.input.trim().is_empty() {
-            self.state.results = self.recent_items();
-            // One synthetic source, so no section header is drawn. Leaving the
-            // previous count in place rendered a "dev.flint.recents" header and
-            // squeezed the single row it was meant to introduce.
-            self.source_count = 1;
+            let mut results = self.recent_items();
+            // Pages first, then freshly searched queries: "what I opened" is a
+            // stronger cue than "what I typed", but both beat a blank box.
+            results.extend(self.history_items());
+            self.state.results = results;
+            // Distinct sources decide whether section headers are drawn: pages
+            // and past queries each open their own labelled run ("最近" /
+            // "最近搜索"). One source stays a single headerless section.
+            self.source_count = self
+                .state
+                .results
+                .iter()
+                .filter_map(|item| item.source.as_deref())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                .max(1);
         } else {
             self.state.results.clear();
             self.source_count = 0;
@@ -4191,6 +4647,11 @@ impl LauncherView {
     fn refresh_active_page_metadata(&mut self) {
         if self.state.active_body() == &crate::page::PageBody::Settings {
             self.autostart = flint_platform::autostart::state();
+            // The 隔离区 row's count is read from disk: refresh it when the
+            // settings page becomes active so a deletion elsewhere shows up.
+            if self.quarantine_panel.is_none() {
+                self.reload_quarantine();
+            }
         }
     }
 
@@ -4474,6 +4935,35 @@ impl LauncherView {
             .collect()
     }
 
+    /// The idle "最近搜索" rows: past queries that led somewhere, newest first.
+    /// Selecting one drops the query back into the box and runs it again.
+    fn history_items(&self) -> Vec<flint_protocol::LauncherItem> {
+        let now = now_ms();
+        self.query_history
+            .list()
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut item = flint_protocol::LauncherItem::new(index as u64, entry.text.clone())
+                    .subtitle(format!(
+                        "搜索 · {}",
+                        crate::recents::relative_time(entry.at_ms, now)
+                    ))
+                    .source(HISTORY_SOURCE);
+                item = item.icon(flint_protocol::Icon::Symbol {
+                    name: "magnifyingglass".into(),
+                });
+                item.score = 0.0;
+                item.actions.push(flint_protocol::Action::primary(
+                    "search",
+                    "搜索",
+                    flint_protocol::ActionKind::Custom,
+                ));
+                item
+            })
+            .collect()
+    }
+
     /// Turn the plugin on or off. Shared by the keyboard and the pointer so
     /// the two can never drift apart.
     fn toggle_plugin(&mut self, id: &str) {
@@ -4630,6 +5120,24 @@ impl LauncherView {
         let Some(item) = self.state.selected_item().cloned() else {
             return;
         };
+
+        // Remember a query that led somewhere, so the idle list can offer it
+        // again. Recents and history rows are not searches themselves.
+        let typed = self.state.input.trim().to_string();
+        if !typed.is_empty()
+            && item.source.as_deref() != Some(RECENTS_SOURCE)
+            && item.source.as_deref() != Some(HISTORY_SOURCE)
+        {
+            self.query_history.record(&typed, now_ms());
+        }
+
+        // A past query re-runs itself: put it back in the box and search again.
+        if item.source.as_deref() == Some(HISTORY_SOURCE) {
+            self.state.input = item.title.clone();
+            self.run_query(cx);
+            cx.notify();
+            return;
+        }
 
         // A settings entry opens a page rather than a file. Once the protocol
         // grows an `OpenPage` action this branch becomes generic; today there
@@ -4808,6 +5316,14 @@ impl LauncherView {
             },
             row("内容搜索目录", self.path_row_value(8, "默认"), "folder"),
             row("索引目录", self.path_row_value(9, "默认"), "folder"),
+            row(
+                "隔离区",
+                match self.quarantine_entries.len() {
+                    0 => "空".to_string(),
+                    count => format!("{count} 项"),
+                },
+                "archive",
+            ),
         ]
     }
 
@@ -4937,9 +5453,148 @@ impl LauncherView {
             9 => {
                 self.path_edit = Some((9, self.index_roots.join(", ")));
             }
+            10 => {
+                self.open_quarantine();
+            }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// The on-disk quarantine the executor writes to and this page reads from.
+    fn quarantine_store() -> flint_host::quarantine::Quarantine {
+        flint_host::quarantine::Quarantine::new(
+            flint_host::executor::executor_paths(&flint_platform::data_dir()).0,
+        )
+    }
+
+    fn reload_quarantine(&mut self) {
+        self.quarantine_entries = Self::quarantine_store().list();
+    }
+
+    fn quarantine_panel_height(&self) -> f32 {
+        let rows = self
+            .quarantine_entries
+            .len()
+            .clamp(1, MAX_QUARANTINE_VISIBLE_ROWS);
+        self.settings_height(rows)
+    }
+
+    /// Open the quarantine list from its settings row, reading the current
+    /// holdings off disk first so the count and rows are live.
+    fn open_quarantine(&mut self) {
+        self.reload_quarantine();
+        self.quarantine_panel = Some(QuarantinePanel {
+            selected: 0,
+            message: None,
+            pending_purge: None,
+        });
+    }
+
+    fn on_quarantine_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = self.quarantine_panel.as_ref() else {
+            return false;
+        };
+        let count = self.quarantine_entries.len();
+        let selected = panel.selected.min(count.saturating_sub(1));
+        match keystroke.key.as_str() {
+            "up" => {
+                if let Some(panel) = self.quarantine_panel.as_mut() {
+                    panel.selected = selected.saturating_sub(1);
+                    panel.pending_purge = None;
+                }
+            }
+            "down" => {
+                if let Some(panel) = self.quarantine_panel.as_mut() {
+                    panel.selected = (selected + 1).min(count.saturating_sub(1));
+                    panel.pending_purge = None;
+                }
+            }
+            "enter" => self.restore_quarantine(selected, cx),
+            "escape" => {
+                self.quarantine_panel = None;
+                self.reload_quarantine();
+                self.sync_window_size(window);
+                cx.notify();
+                return true;
+            }
+            "delete" => self.purge_quarantine(selected, cx),
+            "backspace" if keystroke.modifiers.platform || keystroke.modifiers.control => {
+                self.purge_quarantine(selected, cx)
+            }
+            _ => return false,
+        }
+        self.sync_window_size(window);
+        cx.notify();
+        true
+    }
+
+    /// Put a held entry back where it came from.
+    fn restore_quarantine(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.quarantine_entries.get(index).cloned() else {
+            return;
+        };
+        let name = quarantine_name(&entry);
+        match Self::quarantine_store().restore(&entry) {
+            Ok(()) => {
+                self.reload_quarantine();
+                self.clamp_quarantine_selection();
+                self.set_quarantine_message(format!("已恢复：{name}"));
+            }
+            Err(error) => self.set_quarantine_message(format!("恢复失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    /// Delete one entry for good. Requires a second press on the same row, so a
+    /// stray key cannot destroy the only copy of a file.
+    fn purge_quarantine(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.quarantine_entries.get(index).cloned() else {
+            return;
+        };
+        let name = quarantine_name(&entry);
+        let confirmed = self
+            .quarantine_panel
+            .as_ref()
+            .is_some_and(|panel| panel.pending_purge.as_deref() == Some(entry.id.as_str()));
+        if !confirmed {
+            if let Some(panel) = self.quarantine_panel.as_mut() {
+                panel.pending_purge = Some(entry.id.clone());
+                panel.message = Some(format!("再按一次删除，永久删除「{name}」"));
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(panel) = self.quarantine_panel.as_mut() {
+            panel.pending_purge = None;
+        }
+        match Self::quarantine_store().purge(&entry.id) {
+            Ok(()) => {
+                self.reload_quarantine();
+                self.clamp_quarantine_selection();
+                self.set_quarantine_message(format!("已永久删除：{name}"));
+            }
+            Err(error) => self.set_quarantine_message(format!("删除失败：{error}")),
+        }
+        cx.notify();
+    }
+
+    fn clamp_quarantine_selection(&mut self) {
+        let count = self.quarantine_entries.len();
+        if let Some(panel) = self.quarantine_panel.as_mut() {
+            panel.selected = panel.selected.min(count.saturating_sub(1));
+        }
+    }
+
+    fn set_quarantine_message(&mut self, message: String) {
+        if let Some(panel) = self.quarantine_panel.as_mut() {
+            panel.message = Some(message);
+        }
     }
 
     fn font_size(&self, index: usize) -> u32 {
@@ -5017,6 +5672,10 @@ impl LauncherView {
         // owns the keys, and Escape steps back to the settings rows.
         if self.hotkey_panel.is_some() {
             return self.on_hotkey_panel_key(keystroke, window, cx);
+        }
+        // The quarantine list is a sub-page too: it owns the keys while open.
+        if self.quarantine_panel.is_some() {
+            return self.on_quarantine_key(keystroke, window, cx);
         }
         // A path-list row being typed owns the keys: printable chars append,
         // Backspace pops, Enter commits, Esc drops it.
@@ -5459,6 +6118,32 @@ impl LauncherView {
             }
         }
 
+        // Quick Look: toggles the native preview panel on the selected row.
+        // The panel calls are deferred out of the key handler: driving AppKit
+        // (makeKeyAndOrderFront) inside GPUI's input dispatch re-enters the
+        // frame loop while the App borrow is still held ("RefCell already
+        // borrowed"), which kills the controller tick and with it focus
+        // restoration and click-away dismissal.
+        if self.quicklook_open {
+            if keystroke.key == "escape" || keystroke.key == "space" {
+                self.quicklook_open = false;
+                self.quicklook_opened_at = None;
+                cx.foreground_executor()
+                    .spawn(async move { crate::quicklook::close() })
+                    .detach();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        } else if keystroke.key == "space"
+            && self.selection_browsed
+            && self.state.is_home()
+            && self.preview_selected_path(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         // Settings interprets a few keys itself; the rest still go through the
         // keymap so ⌘W, ⌘Q and page switching keep working.
         if self.state.active_body() == &crate::page::PageBody::Settings
@@ -5496,6 +6181,7 @@ impl LauncherView {
         match self.keymap.resolve(&keystroke.key, modifiers) {
             Some(Action::MoveUp) => {
                 self.state.move_selection(-1);
+                self.selection_browsed = true;
                 // Moving past the bottom of the window scrolls, and the rows
                 // that come into view have no icon resolved yet: they would
                 // draw blank while the first screenful stayed populated.
@@ -5504,6 +6190,7 @@ impl LauncherView {
             }
             Some(Action::MoveDown) => {
                 self.state.move_selection(1);
+                self.selection_browsed = true;
                 self.refresh_icons();
                 self.sync_launcher_selection(window, cx);
             }
@@ -6682,6 +7369,29 @@ fn controller_tick(
         state.view.read(cx).sync_window_size(window);
     }
 
+    // The Quick Look panel can dismiss itself (Esc in the panel, the app
+    // resigning active). Keep the view's flag in step with what is actually
+    // on screen: a stale `true` left the search box non-editable and made the
+    // next Space press a no-op "close".
+    state.view.update(cx, |view, cx| {
+        if view.quicklook_open && !crate::quicklook::is_open() {
+            // The open call is spawned out of the key handler and the panel
+            // appears a turn later. Until the grace period passes, "not
+            // visible yet" is not "closed".
+            let settled = view
+                .quicklook_opened_at
+                .is_none_or(|at| at.elapsed() > std::time::Duration::from_millis(600));
+            if settled {
+                view.quicklook_open = false;
+                view.quicklook_opened_at = None;
+                cx.notify();
+            }
+        } else if view.quicklook_open {
+            // Visible: nothing left to wait for.
+            view.quicklook_opened_at = None;
+        }
+    });
+
     // Move keyboard focus between the kit search box and the launcher root
     // when the live surface changed (page switch, first frame after the
     // search Input was created). Happens here rather than in render: calling
@@ -7085,6 +7795,14 @@ fn controller_tick(
             view.observe_panel_corner(window, cx);
         });
         crate::mac_window::discard_marked_text(state.native_slot.get());
+        // A preview panel is a separate window: hiding the launcher must take
+        // it down too, otherwise it lingers over the desktop after dismissal.
+        if state
+            .view
+            .update(cx, |view, _cx| std::mem::take(&mut view.quicklook_open))
+        {
+            crate::quicklook::close();
+        }
         native_hide(state.native_slot.get(), cx);
     }
     if show {
@@ -7675,18 +8393,32 @@ mod tests {
         assert_eq!(groups[0].0, None);
         assert_eq!(groups[0].1, vec![0, 1]);
 
-        // Idle recents are one labelled section.
-        let groups = launcher_section_groups(&rows, 1, true);
+        // Idle sections: pages ("最近"), then past queries ("最近搜索"), each a
+        // labelled run. A recents-only list stays one section.
+        let idle = vec![
+            item(1, RECENTS_SOURCE),
+            item(2, RECENTS_SOURCE),
+            item(3, HISTORY_SOURCE),
+        ];
+        let groups = launcher_section_groups(&idle, 2, true);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, Some(RECENTS_SOURCE));
+        assert_eq!(groups[0].1, vec![0, 1]);
+        assert_eq!(groups[1].0, Some(HISTORY_SOURCE));
+        assert_eq!(groups[1].1, vec![2]);
+
+        let groups = launcher_section_groups(&idle[..2], 1, true);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].0, Some(RECENTS_SOURCE));
-        assert_eq!(groups[0].1, vec![0, 1, 2]);
+        assert_eq!(groups[0].1, vec![0, 1]);
 
         // The panel reserves headers only for groups inside the top window.
         assert_eq!(launcher_header_count(&rows, 2, false, 3), 2);
         assert_eq!(launcher_header_count(&rows, 2, false, 2), 1);
         assert_eq!(launcher_header_count(&rows, 2, false, 0), 0);
         assert_eq!(launcher_header_count(&rows, 1, false, 3), 0);
-        assert_eq!(launcher_header_count(&rows, 1, true, 3), 1);
+        assert_eq!(launcher_header_count(&idle, 2, true, 3), 2);
+        assert_eq!(launcher_header_count(&idle[..2], 1, true, 2), 1);
     }
     #[test]
     fn plugin_updates_only_go_forward_in_version_order() {
@@ -7763,5 +8495,25 @@ mod tests {
         assert!(ime_needs_settle(true, false, false));
         // Nothing to settle without a composition.
         assert!(!ime_needs_settle(false, true, false));
+    }
+
+    #[test]
+    fn human_sizes_read_well() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(human_size(200 * 1024 * 1024), "200 MB");
+    }
+
+    #[test]
+    fn quarantine_name_shows_the_original_basename() {
+        let entry = flint_host::quarantine::Quarantined {
+            id: "abc".into(),
+            original: std::path::PathBuf::from("/Users/me/notes.txt"),
+            stored: std::path::PathBuf::from("/q/abc/notes.txt"),
+            bytes: 5,
+            quarantined_at: 0,
+        };
+        assert_eq!(quarantine_name(&entry), "notes.txt");
     }
 }

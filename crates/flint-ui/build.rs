@@ -21,6 +21,13 @@ fn main() {
             .file("src/touchbar_guard.m")
             .flag_if_supported("-fobjc-exceptions")
             .compile("flint_touchbar_guard");
+        // Quick Look bridge: Objective-C wrapper around QLPreviewPanel.
+        println!("cargo:rerun-if-changed=src/quicklook_bridge.m");
+        cc::Build::new()
+            .file("src/quicklook_bridge.m")
+            .flag_if_supported("-fobjc-exceptions")
+            .compile("flint_quicklook_bridge");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=QuickLookUI");
     }
 }
