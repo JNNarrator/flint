@@ -535,7 +535,11 @@ mod tests {
 
     #[test]
     fn providers_answer_concurrently() {
-        let delay = std::time::Duration::from_millis(120);
+        // 300 ms, not 120: the assertion below allows 2×delay, and on a busy CI
+        // runner thread spawn + scheduling jitter ate most of a 120 ms window
+        // (a one-off flake). With 300 ms, serial would be 900 ms - still caught
+        // - while overlap is ~300 ms with 300 ms of slack.
+        let delay = std::time::Duration::from_millis(300);
         let engine = engine_with(vec![
             Arc::new(Slow("a", delay)),
             Arc::new(Slow("b", delay)),
