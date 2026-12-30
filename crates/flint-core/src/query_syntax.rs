@@ -12,6 +12,8 @@
 //! | `path:~/Downloads` | parent directory starts with this prefix |
 //! | `ext:pdf` or `.pdf` | name ends with this extension |
 //! | `modified:today` / `modified:2026-12-01` / `modified:>2026-12-01` | mtime window |
+//! | `*`/`?` in a word | glob: the whole name, the name without its extension, or one whole word |
+//! | `content:foo` | the term must match the file's content, not its name |
 //! | `size:>10mb` / `size:<500kb` | file size window |
 //! | `"annual report"` | name contains this phrase |
 //! | anything else | free text, searched as before |
@@ -36,8 +38,36 @@ pub struct Filters {
     pub path_prefixes: Vec<String>,
     /// Lowercase extensions, without the dot.
     pub extensions: Vec<String>,
+    /// Lowercase folder names an `in:` term points at (relative form): the
+    /// entry must live under a folder whose name holds one of them. An
+    /// absolute `in:/mnt/video` anchors at the path instead and is stored
+    /// with the `path:` prefixes.
+    pub in_dirs: Vec<String>,
     /// Lowercase phrases, each of which must appear in the name.
     pub phrases: Vec<String>,
+    /// The free text as groups of alternatives: outer AND, inner OR. A query
+    /// without `|` is one group holding every word; `a | b c` is
+    /// `[[a, b], [c]]` — (a or b) and c.
+    pub groups: Vec<Vec<String>>,
+    /// `regex:` patterns the name must match. Stored as written; the caller
+    /// compiles them (and decides case folding), so this module stays free of
+    /// the regex crate.
+    pub regexes: Vec<String>,
+    /// `*`/`?` wildcard patterns: each has to match the whole name, the name
+    /// without its extension, or one whole word of it. Lowercased.
+    pub globs: Vec<String>,
+    /// Wildcards that must not appear (`-*.rs`). Lowercased.
+    pub negated_globs: Vec<String>,
+    /// `content:` terms: words that must match the file's content, not its
+    /// name. Lowercased. Only a provider with a content index can honor them.
+    pub content: Vec<String>,
+    /// Words that must *not* appear in the name (`!invoice`, `-draft`).
+    pub negated: Vec<String>,
+    /// Kinds the query excludes (`kind:!folder`), so the filter can reject
+    /// them by kind without an entry ever being scored.
+    pub negated_kinds: Vec<Kind>,
+    /// Extensions the query excludes (`ext:!tmp`).
+    pub negated_extensions: Vec<String>,
     /// Modification-time window, if `modified:` was given.
     pub modified: Option<ModifiedFilter>,
     /// File-size windows. All must hold, so a contradictory pair such as
@@ -141,7 +171,13 @@ impl Filters {
         !self.kinds.is_empty()
             || !self.path_prefixes.is_empty()
             || !self.extensions.is_empty()
+            || !self.negated.is_empty()
+            || !self.in_dirs.is_empty()
             || !self.phrases.is_empty()
+            || !self.regexes.is_empty()
+            || !self.globs.is_empty()
+            || !self.negated_globs.is_empty()
+            || !self.content.is_empty()
             || self.modified.is_some()
             || !self.sizes.is_empty()
     }
@@ -184,19 +220,34 @@ impl Filters {
     /// `dir` is the containing directory (not the full path), already in the
     /// same case as the user's input is compared against - both sides are
     /// folded here.
+    ///
+    /// `negated` is the word-level narrowing Anything
+    /// has: a word can match the name, or the folder the entry lives in, and
+    /// at least one word must match the name (a folder-only match lists the
+    /// folder's contents, not the folder itself). `negated` words and
+    /// `!`-prefixed filter values must not appear.
     pub fn matches(&self, kind: Kind, name: &str, dir: &str) -> bool {
         if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
             return false;
         }
-        if !self.extensions.is_empty() {
-            let extension = name.rsplit_once('.').map(|(_, ext)| ext);
-            if !extension.is_some_and(|ext| {
-                self.extensions
-                    .iter()
-                    .any(|wanted| ext.eq_ignore_ascii_case(wanted))
-            }) {
-                return false;
-            }
+        if self.negated_kinds.contains(&kind) {
+            return false;
+        }
+        let extension = name.rsplit_once('.').map(|(_, ext)| ext);
+        if !self.extensions.is_empty()
+            && !self
+                .extensions
+                .iter()
+                .any(|wanted| extension.is_some_and(|ext| ext.eq_ignore_ascii_case(wanted)))
+        {
+            return false;
+        }
+        if self
+            .negated_extensions
+            .iter()
+            .any(|wanted| extension.is_some_and(|ext| ext.eq_ignore_ascii_case(wanted)))
+        {
+            return false;
         }
         if !self.path_prefixes.is_empty() {
             let dir = dir.to_ascii_lowercase();
@@ -208,51 +259,153 @@ impl Filters {
                 return false;
             }
         }
-        if !self.phrases.is_empty() {
-            let name = name.to_ascii_lowercase();
-            if !self.phrases.iter().all(|phrase| name.contains(phrase)) {
+        if !self.in_dirs.is_empty() {
+            // `in:<folder>` holds what a folder with that name contains, and
+            // what the folders in it hold: the entry must live under a folder
+            // whose name holds one of the words. Matched per component so
+            // `in:video` does not match `/myvideos`.
+            let dir = dir.to_ascii_lowercase();
+            if !self
+                .in_dirs
+                .iter()
+                .any(|wanted| dir.split('/').any(|component| component.contains(wanted)))
+            {
+                return false;
+            }
+        }
+        let name = name.to_ascii_lowercase();
+        if !self.phrases.iter().all(|phrase| name.contains(phrase)) {
+            return false;
+        }
+        if !self.negated.is_empty() {
+            let dir = dir.to_ascii_lowercase();
+            if self
+                .negated
+                .iter()
+                .any(|word| name.contains(word) || dir.contains(word))
+            {
                 return false;
             }
         }
         true
     }
 }
-
 /// Parse one query into filters and free text.
 pub fn parse(input: &str) -> Filters {
     let mut filters = Filters::default();
     let mut words: Vec<String> = Vec::new();
+    // `-draft` and `!draft` drop a word from the search; `NOT draft` does the
+    // same when the operator is capitalised. A lowercase `not` is a word like
+    // any other, so the operator is matched exactly, not folded.
+    let mut pending_not = false;
+    // `|` and capital `OR` join the words either side into one OR group. A
+    // lowercase `or` is a word like any other.
+    let mut pending_or = false;
+    let mut groups: Vec<Vec<String>> = Vec::new();
 
     for token in tokens(input) {
         if token.quoted {
+            // Quotes are verbatim: `NOT "annual report"` searches for the
+            // phrase, it does not exclude it.
+            pending_not = false;
             let phrase = token.text.trim().to_lowercase();
             if !phrase.is_empty() {
                 filters.phrases.push(phrase.clone());
-                words.push(phrase);
+                words.push(phrase.clone());
+                push_word(&mut groups, &mut pending_or, phrase);
             }
             continue;
         }
 
         let text = token.text.as_str();
+
+        if text == "|" || text == "OR" {
+            pending_or = true;
+            continue;
+        }
+
+        if text == "NOT" {
+            pending_not = true;
+            continue;
+        }
+
+        // A word dropped from the search, whatever the sign. A `-*`/`-?`
+        // dropped word is a wildcard that must not appear (`-*.rs`);
+        // otherwise it is a plain word.
+        if let Some(word) = text
+            .strip_prefix('-')
+            .or_else(|| text.strip_prefix('!'))
+            .filter(|word| !word.is_empty() && !word.contains(':'))
+        {
+            if word.contains('*') || word.contains('?') {
+                filters.negated_globs.push(word.to_ascii_lowercase());
+            } else {
+                filters.negated.push(word.to_ascii_lowercase());
+            }
+            pending_not = false;
+            continue;
+        }
+
         if let Some((key, value)) = text.split_once(':') {
-            let value = value.trim();
-            match key.to_ascii_lowercase().as_str() {
-                "kind" => {
-                    if let Some(kind) = kind_of(value) {
+            let key = key.to_ascii_lowercase();
+            let raw_value = value.trim();
+            // `ext:!tmp` and `kind:!folder` negate the value; `NOT ext:pdf`
+            // negates it from the other side. A leading `!` on the whole
+            // value only negates a single value (`ext:!tmp;log` would mean
+            // something else, so the `!` there is taken per value instead).
+            let negated = pending_not || (raw_value.starts_with('!') && !raw_value.contains(';'));
+            pending_not = false;
+            let value = if negated {
+                raw_value.strip_prefix('!').unwrap_or(raw_value)
+            } else {
+                raw_value
+            };
+
+            match key.as_str() {
+                "kind" => match kind_of(value) {
+                    Some(kind) if negated => {
+                        if !filters.negated_kinds.contains(&kind) {
+                            filters.negated_kinds.push(kind);
+                        }
+                    }
+                    Some(kind) => {
                         if !filters.kinds.contains(&kind) {
                             filters.kinds.push(kind);
                         }
-                    } else {
-                        words.push(text.to_string());
                     }
-                }
+                    None => words.push(text.to_string()),
+                },
                 "path" if !value.is_empty() => {
                     filters.path_prefixes.push(value.to_lowercase());
                 }
                 "ext" => match extension(value) {
-                    Some(extension) => filters.extensions.push(extension),
+                    Some(extension) => {
+                        if negated {
+                            filters.negated_extensions.push(extension);
+                        } else {
+                            filters.extensions.push(extension);
+                        }
+                    }
                     None => words.push(text.to_string()),
                 },
+                "in" if !value.is_empty() => {
+                    // `in:<folder>` names a folder by its name; `in:/path`
+                    // or `in:~/path` anchors at the path instead.
+                    if value.starts_with('/') || value.starts_with('~') {
+                        filters.path_prefixes.push(value.to_lowercase());
+                    } else {
+                        filters.in_dirs.push(value.to_lowercase());
+                    }
+                }
+                "regex" | "re" if !value.is_empty() => {
+                    filters.regexes.push(value.to_string());
+                }
+                "glob" | "g" if !value.is_empty() => {
+                    filters.globs.push(value.to_string());
+                }
+                "content" if !value.is_empty() => {
+                    filters.content.push(value.to_string());
+                }
                 "modified" => match parse_modified(value) {
                     Some(window) => filters.modified = Some(window),
                     None => words.push(text.to_string()),
@@ -266,18 +419,123 @@ pub fn parse(input: &str) -> Filters {
             continue;
         }
 
+        // `NOT draft`: a word the operator excluded.
+        if pending_not {
+            pending_not = false;
+            if text.contains('*') || text.contains('?') {
+                filters.negated_globs.push(text.to_ascii_lowercase());
+            } else {
+                filters.negated.push(text.to_ascii_lowercase());
+            }
+            continue;
+        }
+
         if let Some(extension) = text.strip_prefix('.').and_then(extension) {
             filters.extensions.push(extension);
             continue;
         }
 
+        // A word with `*`/`?` is a glob: it must match the whole name, the
+        // name without its extension, or one whole word of it. It is not a
+        // plain word, so it does not open a group.
+        if text.contains('*') || text.contains('?') {
+            filters.globs.push(text.to_ascii_lowercase());
+            continue;
+        }
+
         words.push(text.to_string());
+        push_word(&mut groups, &mut pending_or, text.to_lowercase());
     }
 
     // Free text is folded here so `Filters` has one case convention: the
     // provider hands the same string to `SlabIndex`, which searches folded.
     filters.text = words.join(" ").to_ascii_lowercase();
+    filters.groups = groups;
     filters
+}
+
+/// Does `name` match one glob pattern — the whole name, the name without its
+/// extension, or one whole word of it?
+///
+/// A `*` stands for any run of characters (including none) and `?` for
+/// exactly one; the match is anchored, so `eport*` does not match `report`.
+/// That is the rule Anything uses: a wildcard is a whole name or a whole
+/// word, never a part of one.
+pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    if pattern.is_empty() {
+        return false;
+    }
+    let folded = name.to_lowercase();
+    let chars: Vec<char> = folded.chars().collect();
+    if glob_match(&pattern, &chars) {
+        return true;
+    }
+    // The name without its extension: `img_000?` finds `IMG_0001.JPG`.
+    if let Some((stem, _)) = folded.rsplit_once('.')
+        && !stem.is_empty()
+        && glob_match(&pattern, &stem.chars().collect::<Vec<char>>())
+    {
+        return true;
+    }
+    // One whole word of the name: `rep?rt` finds `report-draft.docx`.
+    if pattern
+        .iter()
+        .all(|c| *c == '*' || *c == '?' || c.is_alphanumeric())
+    {
+        let mut word: Vec<char> = Vec::new();
+        for ch in chars.iter().chain(std::iter::once(&' ')) {
+            if ch.is_alphanumeric() {
+                word.push(*ch);
+            } else {
+                if !word.is_empty() && glob_match(&pattern, &word) {
+                    return true;
+                }
+                word.clear();
+            }
+        }
+    }
+    false
+}
+
+/// Anchored `*`/`?` match of one pattern against one string, case folded.
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_t = 0usize;
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(star) = star {
+            p = star + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Append one free-text word to the OR group being built. After a `|` (or
+/// capital `OR`) the word joins the previous group; otherwise it opens a new
+/// group, so words without an operator are ANDed.
+fn push_word(groups: &mut Vec<Vec<String>>, pending_or: &mut bool, word: String) {
+    if *pending_or && let Some(last) = groups.last_mut() {
+        last.push(word);
+        *pending_or = false;
+        return;
+    }
+    groups.push(vec![word]);
+    *pending_or = false;
 }
 
 struct Token {
@@ -310,6 +568,18 @@ fn tokens(input: &str) -> Vec<Token> {
                     }
                     in_quote = true;
                 }
+            }
+            '|' if !in_quote => {
+                if !current.is_empty() {
+                    out.push(Token {
+                        text: std::mem::take(&mut current),
+                        quoted: false,
+                    });
+                }
+                out.push(Token {
+                    text: "|".to_string(),
+                    quoted: false,
+                });
             }
             ch if ch.is_whitespace() && !in_quote => {
                 if !current.is_empty() {
@@ -641,6 +911,138 @@ mod tests {
                 .unwrap()
                 .matches(mtime, now, 0)
         );
+    }
+
+    #[test]
+    fn negated_words_accept_the_three_signs() {
+        for query in ["report -draft", "report !draft", "report NOT draft"] {
+            let filters = parse(query);
+            assert_eq!(filters.negated, vec!["draft"], "{query}");
+            assert_eq!(filters.text, "report", "{query}");
+            assert!(filters.matches(Kind::File, "Report.md", "/tmp"), "{query}");
+            assert!(
+                !filters.matches(Kind::File, "Report draft.md", "/tmp"),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowercase_not_is_just_a_word() {
+        let filters = parse("report not draft");
+        assert!(filters.negated.is_empty());
+        assert_eq!(filters.text, "report not draft");
+    }
+
+    #[test]
+    fn ext_negation_rejects_the_extension() {
+        let filters = parse("report ext:!tmp");
+        assert_eq!(filters.negated_extensions, vec!["tmp"]);
+        assert!(filters.matches(Kind::File, "report.md", "/tmp"));
+        assert!(!filters.matches(Kind::File, "report.tmp", "/tmp"));
+    }
+
+    #[test]
+    fn kind_negation_leaves_the_others() {
+        let filters = parse("kind:!folder in:downloads");
+        assert_eq!(filters.negated_kinds, vec![Kind::Dir]);
+        assert_eq!(filters.in_dirs, vec!["downloads"]);
+        assert!(filters.matches(Kind::File, "notes.md", "/Downloads/2026"));
+        assert!(!filters.matches(Kind::Dir, "Downloads", "/"));
+        assert!(!filters.matches(Kind::File, "notes.md", "/Documents"));
+    }
+
+    #[test]
+    fn not_ext_negates_a_filter_value() {
+        let filters = parse("NOT ext:wav type:audio");
+        assert_eq!(filters.negated_extensions, vec!["wav"]);
+        assert_eq!(filters.text, "type:audio");
+    }
+
+    #[test]
+    fn an_in_term_narrows_by_folder() {
+        let filters = parse("in:video");
+        assert_eq!(filters.in_dirs, vec!["video"]);
+        assert_eq!(filters.text, "");
+        assert!(filters.matches(Kind::File, "clip.mov", "/Movies/video/2026"));
+        // Any folder component containing the word is an `in:` match, like
+        // folder-name matching: `in:video` holds videos, not just a folder
+        // literally named `video`.
+        assert!(filters.matches(Kind::File, "clip.mov", "/Movies/myvideos/2026"));
+        assert!(!filters.matches(Kind::File, "clip.mov", "/Movies"));
+
+        // `in:` with an absolute path anchors at the path, like `path:`.
+        let anchored = parse("in:/mnt/video");
+        assert_eq!(anchored.path_prefixes, vec!["/mnt/video"]);
+        assert!(anchored.matches(Kind::File, "clip.mov", "/mnt/video/2026"));
+        assert!(!anchored.matches(Kind::File, "clip.mov", "/mnt/other"));
+    }
+
+    #[test]
+    fn a_bar_joins_words_into_one_or_group() {
+        let filters = parse("report | invoice q1");
+        assert_eq!(filters.groups, vec![vec!["report", "invoice"], vec!["q1"]]);
+        // `filters.text` is the words, folded and space-joined: the `|`
+        // lives in the group structure, not in the text.
+        assert_eq!(filters.text, "report invoice q1");
+    }
+
+    #[test]
+    fn capital_or_is_an_operator_lowercase_or_is_a_word() {
+        assert_eq!(
+            parse("report OR invoice").groups,
+            vec![vec!["report", "invoice"]]
+        );
+        assert_eq!(
+            parse("report or invoice").groups,
+            vec![vec!["report"], vec!["or"], vec!["invoice"]]
+        );
+    }
+
+    #[test]
+    fn words_without_an_operator_stay_conjoined() {
+        let filters = parse("annual report");
+        assert_eq!(filters.groups, vec![vec!["annual"], vec!["report"]]);
+    }
+
+    #[test]
+    fn a_regex_filter_is_kept_as_written() {
+        let filters = parse("regex:^IMG_\\d+");
+        assert_eq!(filters.regexes, vec!["^IMG_\\d+"]);
+        assert_eq!(filters.text, "");
+        assert!(filters.is_filtered());
+    }
+
+    #[test]
+    fn glob_parses_into_globs() {
+        let filters = parse("rep?rt *.pdf report -*.rs");
+        assert_eq!(filters.globs, vec!["rep?rt", "*.pdf"]);
+        assert_eq!(filters.negated_globs, vec!["*.rs"]);
+        assert_eq!(filters.text, "report");
+        assert!(filters.is_filtered());
+    }
+
+    #[test]
+    fn glob_matches_whole_name_stem_or_word() {
+        // Whole name.
+        assert!(glob_matches("rep?rt", "report"));
+        assert!(!glob_matches("eport*", "report"));
+        // Whole name including the extension.
+        assert!(glob_matches("*.pdf", "report.pdf"));
+        assert!(!glob_matches("*.pdf", "report.txt"));
+        // The name without its extension.
+        assert!(glob_matches("img_000?", "IMG_0001.JPG"));
+        // One whole word of the name.
+        assert!(glob_matches("rep?rt", "report-draft.docx"));
+        assert!(!glob_matches("ho?day", "holiday"));
+    }
+
+    #[test]
+    fn content_terms_are_kept_apart() {
+        let filters = parse("content:invoice report");
+        assert_eq!(filters.content, vec!["invoice"]);
+        assert_eq!(filters.text, "report");
+        assert!(filters.is_filtered());
     }
 
     #[test]

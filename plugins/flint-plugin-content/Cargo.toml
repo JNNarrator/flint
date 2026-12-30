@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 flint-protocol.workspace = true
 flint-host.workspace = true
+flint-core.workspace = true
 memchr.workspace = true
 # The document folders say when to re-index; the same crate the name index uses.
 notify = "8"

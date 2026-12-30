@@ -14,3 +14,6 @@ flint-host.workspace = true
 # windows line up with the user's calendar day.
 flint-platform.workspace = true
 tracing.workspace = true
+# `regex:` narrows by a name pattern; the crate is already in the lock (flint-ui
+# uses it), so this is a new edge, not a new package.
+regex.workspace = true

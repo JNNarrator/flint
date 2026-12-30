@@ -1774,6 +1774,7 @@ dependencies = [
 name = "flint-plugin-content"
 version = "1.3.22"
 dependencies = [
+ "flint-core",
  "flint-host",
  "flint-protocol",
  "lopdf",
@@ -1807,6 +1808,7 @@ dependencies = [
  "flint-host",
  "flint-platform",
  "flint-protocol",
+ "regex",
  "tracing",
 ]
 

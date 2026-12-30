@@ -42,6 +42,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustc-hash = "2"
 memchr = "2"
+regex = "1"
 clap = { version = "4", features = ["derive"] }
 global-hotkey = "0.8"
 toml = "0.8"

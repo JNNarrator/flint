@@ -51,6 +51,16 @@ pub trait Provider: Send + Sync {
         true
     }
 
+    /// Whether this provider wants to answer this query, when no keyword
+    /// narrows it.
+    ///
+    /// Defaults to [`unscoped`](Provider::unscoped). A content search does not
+    /// join every keystroke - scanning a library costs milliseconds - but a
+    /// query that names `content:` is asking for it, so it answers those.
+    fn wants(&self, _query: &Query) -> bool {
+        self.unscoped()
+    }
+
     /// A line to show under the search box while this provider is the active
     /// scope, when it has something to explain about its own answer.
     ///

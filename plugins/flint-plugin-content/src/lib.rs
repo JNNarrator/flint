@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flint_core::query_syntax::{Filters, glob_matches};
 use flint_host::Provider;
 use flint_protocol::{Action, ActionKind, Detail, Icon, LauncherItem, Query};
 
@@ -488,6 +489,119 @@ impl ContentIndex {
         hits
     }
 
+    /// Rank documents for a parsed query.
+    ///
+    /// This is the content side of the shared query syntax: `content:` terms
+    /// must appear in the text (never the name), plain words may match the
+    /// name or the text, and a `-`/`!`/`NOT` word must match neither. The
+    /// name-side filters (`glob`s, `regex:`es) narrow the same way they do in
+    /// the files provider - a `*.pdf` is a name pattern there too.
+    pub fn search_scoped(&self, needle: &str, filters: &Filters, limit: usize) -> Vec<SearchHit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for (index, doc) in self.docs.iter().enumerate() {
+            // Globs narrow the name first, the same rule the files provider
+            // uses: the whole name, the name without its extension, or one
+            // whole word of it.
+            if !filters.globs.is_empty()
+                && !filters
+                    .globs
+                    .iter()
+                    .all(|glob| glob_matches(glob, &doc.name))
+            {
+                continue;
+            }
+            if !filters.negated_globs.is_empty()
+                && filters
+                    .negated_globs
+                    .iter()
+                    .any(|glob| glob_matches(glob, &doc.name))
+            {
+                continue;
+            }
+
+            let mut score = 0.0f32;
+            let mut ok = true;
+
+            // `content:` terms only look at the text.
+            for term in &filters.content {
+                let matches = count_ci(doc.text.as_bytes(), term.as_bytes(), 4);
+                if matches == 0 {
+                    ok = false;
+                    break;
+                }
+                score += 20.0 + matches as f32 * 4.0;
+            }
+            if !ok {
+                continue;
+            }
+
+            // Plain words: the name or the text, as a conjunction of OR
+            // groups (the same shape the files provider uses).
+            for group in &filters.groups {
+                let mut group_score = 0.0f32;
+                let mut group_hit = false;
+                for term in group {
+                    let name_hit = doc.lower_name.contains(term.as_str());
+                    let matches = count_ci(doc.text.as_bytes(), term.as_bytes(), 4);
+                    if matches == 0 && !name_hit {
+                        continue;
+                    }
+                    group_hit = true;
+                    let base = if name_hit { 60.0 } else { 20.0 };
+                    group_score = group_score.max(base + matches as f32 * 4.0);
+                }
+                if !group_hit {
+                    ok = false;
+                    break;
+                }
+                score += group_score;
+            }
+            if !ok {
+                continue;
+            }
+
+            // `-`/`!`/`NOT` words must match neither the name nor the text.
+            for word in &filters.negated {
+                if doc.lower_name.contains(word.as_str())
+                    || count_ci(doc.text.as_bytes(), word.as_bytes(), 1) > 0
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+
+            if filters.content.is_empty() && filters.groups.is_empty() {
+                continue;
+            }
+
+            let snippet_needle = filters
+                .content
+                .first()
+                .map(String::as_str)
+                .or_else(|| needle.split_whitespace().next())
+                .unwrap_or_default();
+            hits.push(SearchHit {
+                score,
+                snippet: snippet(&doc.text, snippet_needle),
+                index,
+            });
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.index.cmp(&b.index))
+        });
+        hits.truncate(limit);
+        hits
+    }
+
     fn doc(&self, path: &Path) -> Option<&Doc> {
         self.docs.iter().find(|doc| doc.path == path)
     }
@@ -591,12 +705,26 @@ impl Provider for ContentPlugin {
         false
     }
 
+    fn wants(&self, query: &Query) -> bool {
+        // `content:` names the content side explicitly, so a query carrying it
+        // is asking for this provider even when no keyword scopes the search.
+        self.unscoped() || query.text.contains("content:")
+    }
+
     fn query(&self, query: &Query, limit: usize) -> Vec<LauncherItem> {
         let needle = query.normalized();
         let index = self.index.read().unwrap_or_else(|error| error.into_inner());
-        index
-            .search(&needle, limit)
-            .into_iter()
+        let filters = flint_core::query_syntax::parse(&needle);
+        let hits = if filters.content.is_empty()
+            && filters.globs.is_empty()
+            && filters.negated_globs.is_empty()
+            && filters.negated.is_empty()
+        {
+            index.search(&needle, limit)
+        } else {
+            index.search_scoped(&needle, &filters, limit)
+        };
+        hits.into_iter()
             .map(|hit| {
                 let doc = &index.docs[hit.index];
                 let path_text = doc.path.display().to_string();
@@ -1779,6 +1907,60 @@ mod tests {
         assert_eq!(find_ci(b"aaaa", b"aa", 0), Some(0));
         assert_eq!(count_ci(b"aaXaA", b"aa", 4), 2);
         assert_eq!(count_ci(b"aaXaA", b"aa", 1), 1);
+    }
+
+    #[test]
+    fn content_only_terms_ignore_the_name() {
+        // The word is in the name but not the text: `content:` must not match.
+        let index = index_with("content-only", &[("invoice-notes.md", "the total due")]);
+        let filters = flint_core::query_syntax::parse("content:invoice");
+        assert!(
+            index.search_scoped("", &filters, 10).is_empty(),
+            "a name-only hit must not match `content:`"
+        );
+        // The word is in the text: it matches.
+        let index = index_with("content-only", &[("notes.md", "invoice attached")]);
+        let filters = flint_core::query_syntax::parse("content:invoice");
+        assert_eq!(index.search_scoped("", &filters, 10).len(), 1);
+    }
+
+    #[test]
+    fn plain_words_still_match_the_name_or_the_text() {
+        let index = index_with("plain-words", &[("budget.md", "quarterly figures")]);
+        let filters = flint_core::query_syntax::parse("budget");
+        assert_eq!(index.search_scoped("", &filters, 10).len(), 1);
+        let filters = flint_core::query_syntax::parse("quarterly");
+        assert_eq!(index.search_scoped("", &filters, 10).len(), 1);
+        let filters = flint_core::query_syntax::parse("absent");
+        assert!(index.search_scoped("", &filters, 10).is_empty());
+    }
+
+    #[test]
+    fn globs_narrow_the_content_name() {
+        let index = index_with(
+            "content-glob",
+            &[("report.pdf", "the report"), ("notes.txt", "the notes")],
+        );
+        let filters = flint_core::query_syntax::parse("*.pdf report");
+        let hits = index.search_scoped("", &filters, 10);
+        assert_eq!(hits.len(), 1, "only the .pdf document matches");
+        assert_eq!(index.docs[hits[0].index].name, "report.pdf");
+
+        // A negated glob excludes.
+        let filters = flint_core::query_syntax::parse("report -*.pdf");
+        assert!(index.search_scoped("", &filters, 10).is_empty());
+    }
+
+    #[test]
+    fn negated_words_match_neither_name_nor_text() {
+        let index = index_with(
+            "negated-words",
+            &[("invoice.md", "the invoice"), ("draft.md", "the invoice")],
+        );
+        let filters = flint_core::query_syntax::parse("invoice -draft");
+        let hits = index.search_scoped("", &filters, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(index.docs[hits[0].index].name, "invoice.md");
     }
 
     #[test]

@@ -139,18 +139,20 @@ impl Engine {
         // A keyword narrows the search to one provider and strips itself from
         // the text, so the provider never has to know about keywords.
         let scope = self.scope_for(raw);
-        let (needle, providers): (String, Vec<Arc<dyn Provider>>) = match &scope {
-            Some(scope) => (
-                scope.text.trim().to_lowercase(),
-                snapshot
-                    .into_iter()
-                    .filter(|p| p.id() == scope.provider)
-                    .collect(),
-            ),
-            None => (
-                raw.to_lowercase(),
-                snapshot.into_iter().filter(|p| p.unscoped()).collect(),
-            ),
+        let needle = match &scope {
+            Some(scope) => scope.text.trim().to_lowercase(),
+            None => raw.to_lowercase(),
+        };
+        let probe = Query {
+            text: needle.clone(),
+            generation: query.generation,
+        };
+        let providers: Vec<Arc<dyn Provider>> = match &scope {
+            Some(scope) => snapshot
+                .into_iter()
+                .filter(|p| p.id() == scope.provider)
+                .collect(),
+            None => snapshot.into_iter().filter(|p| p.wants(&probe)).collect(),
         };
 
         if needle.is_empty() {

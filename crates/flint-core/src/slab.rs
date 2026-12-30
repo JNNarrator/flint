@@ -110,6 +110,99 @@ fn has_extension(name: &str, ext: &str) -> bool {
         && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
 }
 
+/// `hay` holds `needle` ignoring ASCII case. `needle` arrives lower-case from
+/// the parser; `hay` is a directory path as the index stored it.
+fn contains_folded(hay: &str, needle: &str) -> bool {
+    let hay = hay.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Score a word of the query where it was actually found in a name.
+///
+/// `fuzzy_score_ci` is built for loose subsequences and refuses a match far
+/// from the start of a long name; a substring found by the scan is not that,
+/// so a far one is scored from its own position, without the prefix credit.
+fn word_score(name: &str, term: &str, at: usize) -> i32 {
+    if let Some(score) = crate::ranking::fuzzy_score_ci(name, term) {
+        return score;
+    }
+    let Some(rest) = name.get(at..) else {
+        return 0;
+    };
+    crate::ranking::fuzzy_score_ci(rest, term).unwrap_or(0) - 60
+}
+
+/// The words of a multi-word search joined and folded, for the ASCII fast
+/// path of the phrase check; `None` when a word is not ASCII.
+fn ascii_phrase_needle(terms: &[&str]) -> Option<Vec<u8>> {
+    let mut needle = Vec::new();
+    for term in terms {
+        if !term.is_ascii() {
+            return None;
+        }
+        needle.extend(
+            term.bytes()
+                .filter(|b| b.is_ascii_alphanumeric())
+                .map(|b| b.to_ascii_lowercase()),
+        );
+    }
+    (!needle.is_empty()).then_some(needle)
+}
+
+/// Do the words of a multi-word search run together in `name`, in typed order?
+/// ASCII fast path - no allocation, one pass per starting byte.
+fn ascii_phrase_in_name(name: &str, needle: &[u8]) -> bool {
+    let bytes = name.as_bytes();
+    for start in 0..bytes.len() {
+        let mut matched = 0usize;
+        for &b in &bytes[start..] {
+            if !b.is_ascii_alphanumeric() {
+                continue;
+            }
+            if b.to_ascii_lowercase() != needle[matched] {
+                break;
+            }
+            matched += 1;
+            if matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The phrase check, with the fast path for ASCII names and words.
+fn phrase_matches(name: &str, terms: &[&str], ascii_needle: Option<&[u8]>) -> bool {
+    match ascii_needle {
+        Some(needle) if name.is_ascii() => ascii_phrase_in_name(name, needle),
+        _ => phrase_in_name(name, terms),
+    }
+}
+
+/// Do `terms` appear in `name` one after the other, in the order typed, with
+/// nothing but separators (or nothing) between them? `Bits and Bobs`,
+/// `bits_and_bobs` and `BitsAndBobs` all count for `bits and bobs`.
+fn phrase_in_name(name: &str, terms: &[&str]) -> bool {
+    fn words(text: &str) -> Vec<char> {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+    let name = words(name);
+    let needle: Vec<char> = terms.iter().flat_map(|term| words(term)).collect();
+    if needle.is_empty() || needle.len() > name.len() {
+        return false;
+    }
+    name.windows(needle.len())
+        .any(|window| window == needle.as_slice())
+}
+
 /// How much to distrust a match purely because of where it lives.
 ///
 /// Indexing the whole disk is the right default - people keep things in
@@ -241,6 +334,9 @@ pub struct SlabIndex {
     /// its prefix range instead of scanning the whole buffer. Empty until
     /// `finalize` is called.
     sorted_nodes: Vec<u32>,
+    /// Bumped on every mutation, so a caller that caches anything derived from
+    /// the names (a typo-correction vocabulary) can tell when it went stale.
+    revision: u64,
     /// Ceiling on how many candidates a substring query will score. A two-letter
     /// query matches a large fraction of the disk; scoring all of it is what
     /// made p95 exceed a frame. The cap trades an exact ranking of the tail for
@@ -301,6 +397,16 @@ fn hash_path(path: &Path) -> u64 {
 /// to scoring the ones that match at a word boundary first.
 const DEFAULT_CANDIDATE_CAP: usize = 40_000;
 
+/// What all the words of a multi-word search running together in a name adds
+/// (`bits and bobs` on `Bits and Bobs`). About half a step of the single-word
+/// score - a prefix is worth 60 - so it decides between names that match
+/// about equally well and never overrules a better single-word match.
+const PHRASE_BONUS: f32 = 30.0;
+
+/// What each further word found in the name adds on top of the best word's
+/// score. Four words still add less than one step of `fuzzy_score`.
+const EXTRA_TERM_BONUS: f32 = 10.0;
+
 impl SlabIndex {
     pub fn new() -> Self {
         Self {
@@ -312,6 +418,7 @@ impl SlabIndex {
     /// Build the lookup structures that depend on the full node set. Must be
     /// called after scanning and before querying or saving.
     pub fn finalize(&mut self) {
+        self.revision += 1;
         let mut order: Vec<u32> = (0..self.kind_at.len() as u32).collect();
         order.sort_unstable_by(|&a, &b| self.name_lower_bytes(a).cmp(self.name_lower_bytes(b)));
         self.sorted_nodes = order;
@@ -342,7 +449,16 @@ impl SlabIndex {
     }
 
     #[inline]
+    /// Which mutation the index is at. A caller that caches anything derived
+    /// from the names (a typo-correction vocabulary) compares this with the
+    /// value it cached, and rebuilds when they differ - the vocabulary is a
+    /// scan of every name, so it is not rebuilt per query.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     fn set_deleted(&mut self, node: u32, deleted: bool) {
+        self.revision += 1;
         self.nodes[node as usize * NODE_LEN + NODE_DELETED] = deleted as u8;
     }
 
@@ -366,6 +482,7 @@ impl SlabIndex {
     pub fn upsert_path(&mut self, path: &Path, kind: Kind) -> bool {
         if let Some(node) = self.find_path(path) {
             self.kind_at[node as usize] = kind;
+            self.revision += 1;
             return false;
         }
         let Some(parent) = path.parent() else {
@@ -419,6 +536,22 @@ impl SlabIndex {
         self.kind_at.is_empty()
     }
 
+    /// Every file name in the index, in node order.
+    ///
+    /// Only the typo correction path uses this: it builds a word
+    /// vocabulary from the whole corpus, which is why it runs only when a
+    /// search finds nothing - not on the hot, every-keystroke path.
+    pub fn all_names(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.kind_at.len());
+        for node in 0..self.kind_at.len() as u32 {
+            if self.is_deleted(node) {
+                continue;
+            }
+            out.push(self.name(node).to_string());
+        }
+        out
+    }
+
     /// Intern a directory path, returning its id. Parents are memory-cheap
     /// because the same directory is stored once no matter how many files it
     /// holds.
@@ -438,6 +571,7 @@ impl SlabIndex {
     }
 
     pub fn push(&mut self, dir: u32, kind: Kind, name: &str) {
+        self.revision += 1;
         let name_offset = self.names.len() as u32;
         self.names.extend_from_slice(name.as_bytes());
         let rec = [
@@ -484,9 +618,9 @@ impl SlabIndex {
     /// Score the alias names against the query and append any hits. Apps are a
     /// few hundred, so this is a linear pass rather than a scan; it is what
     /// makes typing 「微信」 find WeChat.
-    fn alias_hits(&self, needle: &str, hits: &mut Vec<Hit>) {
+    fn alias_hits<F: Fn(u32) -> bool>(&self, needle: &str, hits: &mut Vec<Hit>, accept: &F) {
         for (alias, &node) in self.alias_lower.iter().zip(self.alias_node.iter()) {
-            if self.is_deleted(node) {
+            if self.is_deleted(node) || !accept(node) {
                 continue;
             }
             let name = match std::str::from_utf8(alias) {
@@ -543,6 +677,13 @@ impl SlabIndex {
         Path::new(self.dir_str(self.parent(node))).join(self.name(node))
     }
 
+    /// The directory an entry lives in, as stored. The same text
+    /// `path(node).parent()` would give, without building the path - filters
+    /// ask for it on every candidate of a scan.
+    pub fn dir(&self, node: u32) -> &str {
+        self.dir_str(self.parent(node))
+    }
+
     pub fn size(&self, _node: u32) -> u64 {
         0
     }
@@ -551,7 +692,7 @@ impl SlabIndex {
     /// itself costs separately from thread spawn and merge.
     pub fn scan_only(&self, needle: &str, limit: usize) -> Vec<Hit> {
         let mut hits = Vec::with_capacity(limit * 2);
-        self.collect(needle, 0, &mut hits, limit);
+        self.collect(needle, 0, &mut hits, limit, &|_| true);
         hits
     }
 
@@ -562,7 +703,19 @@ impl SlabIndex {
     /// second), and only the entries that actually contain the query reach the
     /// fuzzy scorer. Scoring every entry individually was 29 ms; this is a
     /// fraction of it because most names never contain the letters at all.
-    fn collect(&self, needle: &str, from_bytes: usize, hits: &mut Vec<Hit>, limit: usize) {
+    ///
+    /// `accept` is the caller's filter. It runs on every node the text scan
+    /// reaches, *before* the hit is scored or kept, so a filter cannot be
+    /// starved of results by earlier matches that merely fill the candidate
+    /// list and the limit.
+    fn collect<F: Fn(u32) -> bool>(
+        &self,
+        needle: &str,
+        from_bytes: usize,
+        hits: &mut Vec<Hit>,
+        limit: usize,
+        accept: &F,
+    ) {
         let haystack = &self.names_lower;
         if from_bytes >= haystack.len() {
             return;
@@ -578,7 +731,7 @@ impl SlabIndex {
             let Some(node) = self.node_at(pos) else {
                 continue;
             };
-            if self.is_deleted(node) {
+            if self.is_deleted(node) || !accept(node) {
                 continue;
             }
             let (off, len) = self.name_span(node);
@@ -679,18 +832,33 @@ impl SlabIndex {
     /// start with `needle`. For one- and two-letter queries this visits tens of
     /// entries instead of 1.5M, and it is also the better *product* answer -
     /// typing "ch" should surface Chrome, not "hardware-config".
-    fn search_prefix(&self, needle: &str, limit: usize) -> Vec<Hit> {
+    fn search_prefix<F: Fn(u32) -> bool>(
+        &self,
+        needle: &str,
+        limit: usize,
+        accept: &F,
+    ) -> Vec<Hit> {
         if self.sorted_nodes.is_empty() {
             return Vec::new();
         }
         let range = self.prefix_range(needle.as_bytes());
         let mut hits: Vec<Hit> = Vec::with_capacity(limit * 2);
-        for &node in self.sorted_nodes[range].iter().take(self.candidate_cap) {
+        let mut scored = 0usize;
+        for &node in &self.sorted_nodes[range] {
+            // The cap counts the entries actually scored, so a selective
+            // filter does not spend it on entries it would have discarded.
+            if scored >= self.candidate_cap {
+                break;
+            }
+            if !accept(node) {
+                continue;
+            }
+            scored += 1;
             if let Some(score) = self.score_node(node, needle) {
                 hits.push(Hit { node, score });
             }
         }
-        self.alias_hits(needle, &mut hits);
+        self.alias_hits(needle, &mut hits, accept);
         rank(&mut hits);
         hits.truncate(limit);
         hits
@@ -703,6 +871,27 @@ impl SlabIndex {
     /// table: splitting by node range would break the contiguous scan that
     /// makes this fast.
     pub fn search(&self, needle: &str, limit: usize) -> Vec<Hit> {
+        self.search_where(needle, limit, &|_| true)
+    }
+
+    /// Query the index, keeping only entries `accept` approves of.
+    ///
+    /// The filter runs while the scan is under way - on every candidate before
+    /// it is scored, ranked or truncated - so a narrow filter over a common
+    /// word still returns its results: asking the index for a fixed multiple
+    /// of `limit` and filtering afterwards drops them behind the matches the
+    /// filter was going to reject.
+    ///
+    /// `accept` is called from every worker thread and for every node the
+    /// scan reaches, so it must be cheap (a metadata lookup that touches the
+    /// file system is not: stat a candidate only after the name and kind
+    /// checks have passed).
+    pub fn search_where<F: Fn(u32) -> bool + Sync>(
+        &self,
+        needle: &str,
+        limit: usize,
+        accept: &F,
+    ) -> Vec<Hit> {
         if needle.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -711,63 +900,19 @@ impl SlabIndex {
         // bytes and would land in the wrong range, so multi-byte queries use
         // the substring path.
         if needle.is_ascii() && needle.len() <= 2 && !self.sorted_nodes.is_empty() {
-            return self.search_prefix(needle, limit);
+            return self.search_prefix(needle, limit, accept);
         }
-        let total_bytes = self.names_lower.len();
         let first_char = needle.as_bytes()[0];
-        let chunks = if self.kind_at.len() < 200_000 {
-            1
-        } else {
-            std::env::var("FLINT_THREADS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or_else(|| {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8)
-                })
-                .clamp(1, 32)
-        };
-
-        let mut hits: Vec<Hit> = if chunks == 1 {
+        let mut hits: Vec<Hit> = self.threaded_chunks(first_char, |from| {
             let mut v = Vec::with_capacity(limit * 2);
-            self.collect(needle, 0, &mut v, limit);
+            self.collect(needle, from, &mut v, limit, accept);
             v
-        } else {
-            let span = total_bytes.div_ceil(chunks);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(chunks);
-                for i in 0..chunks {
-                    let start = i * span;
-                    if start >= total_bytes {
-                        break;
-                    }
-                    // Start each worker at the last occurrence of the first
-                    // character before its window, so a name straddling a
-                    // chunk boundary is still found.
-                    let aligned = self
-                        .names_lower
-                        .get(..start)
-                        .and_then(|prefix| memchr::memrchr(first_char.to_ascii_lowercase(), prefix))
-                        .unwrap_or(start);
-                    handles.push(scope.spawn(move || {
-                        let mut v = Vec::with_capacity(limit * 2);
-                        self.collect(needle, aligned, &mut v, limit);
-                        v
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
+        });
 
         // Localized names match on their own, so a query in Chinese finds the
         // app whose bundle name is English. Merged before ranking so one app
         // cannot appear twice for matching both its names.
-        self.alias_hits(needle, &mut hits);
+        self.alias_hits(needle, &mut hits, accept);
 
         // Chunked scanning deliberately overlaps its windows so a name that
         // straddles a boundary is still found, which means two workers can
@@ -778,6 +923,347 @@ impl SlabIndex {
         rank(&mut hits);
         hits.truncate(limit);
         hits
+    }
+
+    /// How many workers an arena scan uses. A small index finishes in one
+    /// worker before a second one could be started.
+    fn scan_threads(&self) -> usize {
+        if self.kind_at.len() < 200_000 {
+            return 1;
+        }
+        std::env::var("FLINT_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+            })
+            .clamp(1, 32)
+    }
+
+    /// Run `scan` over the name arena, split across workers.
+    ///
+    /// `scan` receives the byte offset to start at and returns what it found.
+    /// Each worker is aligned back to the start of the name that straddles its
+    /// window, so a match on a boundary is seen by both neighbours - callers
+    /// deduplicate the merged answer.
+    fn threaded_chunks<T: Send>(
+        &self,
+        first_char: u8,
+        scan: impl Fn(usize) -> Vec<T> + Sync,
+    ) -> Vec<T> {
+        let total_bytes = self.names_lower.len();
+        let chunks = self.scan_threads();
+        if chunks <= 1 {
+            return scan(0);
+        }
+        let span = total_bytes.div_ceil(chunks);
+        let first = first_char.to_ascii_lowercase();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunks);
+            for i in 0..chunks {
+                let start = i * span;
+                if start >= total_bytes {
+                    break;
+                }
+                let aligned = self
+                    .names_lower
+                    .get(..start)
+                    .and_then(|prefix| memchr::memrchr(first, prefix))
+                    .unwrap_or(start);
+                let scan = &scan;
+                handles.push(scope.spawn(move || scan(aligned)));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    }
+
+    /// Query the index with the words of a search.
+    ///
+    /// One word is [`search_where`](Self::search_where). Two or more are a
+    /// conjunction: every word must match the entry - its name, or the folder
+    /// it lives in, so `taxes 2023` finds `…/Taxes/return-2023.pdf` - and at
+    /// least one word must match the name itself, so a search never degrades
+    /// into "everything below a folder whose name happens to fit".
+    ///
+    /// A score is built from the best word found in the name: further words
+    /// there add a little, and all of them running together in the order
+    /// typed (`bits and bobs` on `Bits and Bobs`) adds a little more. Words
+    /// found only in the folder decide membership, not rank.
+    pub fn search_terms<F: Fn(u32) -> bool + Sync>(
+        &self,
+        terms: &[&str],
+        limit: usize,
+        accept: &F,
+    ) -> Vec<Hit> {
+        let groups: Vec<&[&str]> = terms
+            .iter()
+            .filter(|term| !term.is_empty())
+            .map(std::slice::from_ref)
+            .collect();
+        self.search_groups(&groups, limit, accept)
+    }
+
+    /// Keep every live entry that `accept` approves of, ranked.
+    ///
+    /// For queries with no needle at all - a `regex:` on its own - there is
+    /// nothing to substring-scan for, so this is a walk of the node table and
+    /// the accept closure is the only judge. The score is a flat base plus
+    /// the kind and location bonuses, so one regex hit is separated from
+    /// another the way any other row is.
+    ///
+    /// A broad pattern walks the whole index once; the cap bounds what the
+    /// walk is allowed to keep, and a narrow one stops early only because the
+    /// accept closure said no. Either way this is not a keystroke path.
+    pub fn scan_all<F: Fn(u32) -> bool + Sync>(&self, limit: usize, accept: &F) -> Vec<Hit> {
+        let mut hits: Vec<Hit> = Vec::new();
+        for node in 0..self.kind_at.len() as u32 {
+            if self.is_deleted(node) || !accept(node) {
+                continue;
+            }
+            hits.push(Hit {
+                node,
+                score: self.score_scan(node),
+            });
+            if hits.len() >= self.candidate_cap {
+                break;
+            }
+        }
+        rank(&mut hits);
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Score one `scan_all` hit. No needle to measure against: kind and
+    /// location are what is left.
+    fn score_scan(&self, node: u32) -> f32 {
+        let mut score = 40.0;
+        match self.kind(node) {
+            Kind::App => {
+                score += 120.0;
+                score += self.dir_app_bonus[self.parent(node) as usize] as f32;
+            }
+            Kind::Dir => score += 4.0,
+            Kind::File => {}
+        }
+        score -= self.dir_penalty[self.parent(node) as usize] as f32;
+        score
+    }
+
+    /// Query the index with the words of a search grouped into alternatives.
+    ///
+    /// The outer slice is a conjunction (every group must match); a group is
+    /// a disjunction (any alternative in it may match). One word is one group
+    /// of one alternative, which is [`search_terms`](Self::search_terms).
+    /// `a | b c` is two groups - `[a, b]` and `[c]` - so (a or b) and c.
+    ///
+    /// A group matches an entry when one of its alternatives is in the name
+    /// or in the folder the entry lives in. At least one group must match the
+    /// name itself, so a search never degrades into "everything below a
+    /// folder whose name happens to fit".
+    pub fn search_groups<F: Fn(u32) -> bool + Sync>(
+        &self,
+        groups: &[&[&str]],
+        limit: usize,
+        accept: &F,
+    ) -> Vec<Hit> {
+        let groups: Vec<Vec<&str>> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .copied()
+                    .filter(|term| !term.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|group| !group.is_empty())
+            .collect();
+        match groups.len() {
+            0 => Vec::new(),
+            1 if groups[0].len() == 1 => self.search_where(groups[0][0], limit, accept),
+            _ => {
+                let groups: Vec<&[&str]> = groups.iter().map(Vec::as_slice).collect();
+                self.search_multi(&groups, limit, accept)
+            }
+        }
+    }
+
+    fn search_multi<F: Fn(u32) -> bool + Sync>(
+        &self,
+        groups: &[&[&str]],
+        limit: usize,
+        accept: &F,
+    ) -> Vec<Hit> {
+        // Every entry whose name holds at least one word is a candidate; the
+        // remaining words are checked per entry. A word that matches half the
+        // disk stops at the cap, as a single-word scan does.
+        let mut candidates: Vec<u32> = Vec::new();
+        let mut terms: Vec<&str> = Vec::new();
+        for group in groups {
+            for term in group.iter() {
+                terms.push(term);
+                let needle: Vec<u8> = term.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                let mut found = self.threaded_chunks(needle[0], |from| {
+                    let mut v = Vec::new();
+                    self.collect_nodes(&needle, from, &mut v, accept);
+                    v
+                });
+                candidates.append(&mut found);
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        // Several broad words union past what one word is allowed to
+        // examine; the cap keeps a two-letter query a keystroke, not a wait.
+        candidates.truncate(self.candidate_cap);
+
+        // Whether a directory's path holds a word is asked once per directory
+        // per word: 0 = not asked yet, 1 = no, 2 = yes.
+        let mut in_dir: Vec<Vec<u8>> = terms
+            .iter()
+            .map(|_| vec![0u8; self.dir_spans.len()])
+            .collect();
+
+        // The phrase bonus belongs to a query with no alternatives: only then
+        // do the words have one order to be found in.
+        let single: Vec<&str> = if groups.iter().all(|group| group.len() == 1) {
+            groups.iter().map(|group| group[0]).collect()
+        } else {
+            Vec::new()
+        };
+        let phrase = ascii_phrase_needle(&single);
+
+        let mut hits: Vec<Hit> = Vec::new();
+        for node in candidates {
+            let name = self.name(node);
+            if let Some(score) = self.score_groups(
+                node,
+                name,
+                self.name_lower_bytes(node),
+                groups,
+                &single,
+                phrase.as_deref(),
+                &mut in_dir,
+            ) {
+                hits.push(Hit { node, score });
+            }
+        }
+        // Localized app names are judged like names, word by word.
+        for (alias, &node) in self.alias_lower.iter().zip(self.alias_node.iter()) {
+            if self.is_deleted(node) || !accept(node) {
+                continue;
+            }
+            let Ok(alias_name) = std::str::from_utf8(alias) else {
+                continue;
+            };
+            if let Some(score) = self.score_groups(
+                node,
+                alias_name,
+                alias,
+                groups,
+                &single,
+                phrase.as_deref(),
+                &mut in_dir,
+            ) {
+                hits.push(Hit { node, score });
+            }
+        }
+        rank(&mut hits);
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Decide one entry for a grouped search and score it, or `None` when
+    /// some group is matched by nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn score_groups(
+        &self,
+        node: u32,
+        name: &str,
+        name_folded: &[u8],
+        groups: &[&[&str]],
+        single: &[&str],
+        phrase: Option<&[u8]>,
+        in_dir: &mut [Vec<u8>],
+    ) -> Option<f32> {
+        let dir = self.parent(node) as usize;
+        let mut name_hits = 0usize;
+        let mut best: Option<(&str, i32)> = None;
+        let mut term_index = 0usize;
+        for group in groups {
+            let mut by_entry = false;
+            let mut by_folder = false;
+            for term in group.iter() {
+                if let Some(pos) = memchr::memmem::find(name_folded, term.as_bytes()) {
+                    let score = word_score(name, term, pos);
+                    name_hits += 1;
+                    by_entry = true;
+                    if best.is_none_or(|(_, top)| score > top) {
+                        best = Some((term, score));
+                    }
+                } else {
+                    let flag = &mut in_dir[term_index][dir];
+                    if *flag == 0 {
+                        *flag = if contains_folded(self.dir_str(dir as u32), term) {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    if *flag == 2 {
+                        by_folder = true;
+                    }
+                }
+                term_index += 1;
+            }
+            if !by_entry && !by_folder {
+                return None;
+            }
+        }
+        // Only the folder matched: the search asks what the entry is called.
+        let (term, base) = best?;
+        let mut score = self.score_match(node, name, term, base);
+        score += EXTRA_TERM_BONUS * (name_hits - 1) as f32;
+        if !single.is_empty() && name_hits == single.len() && phrase_matches(name, single, phrase) {
+            score += PHRASE_BONUS;
+        }
+        Some(score)
+    }
+
+    /// Append the node of every name holding `needle` found at or after
+    /// `from_bytes`. Not deduplicated: overlapping chunks report a name that
+    /// straddles their boundary twice.
+    fn collect_nodes<F: Fn(u32) -> bool>(
+        &self,
+        needle: &[u8],
+        from_bytes: usize,
+        out: &mut Vec<u32>,
+        accept: &F,
+    ) {
+        let haystack = &self.names_lower;
+        if from_bytes >= haystack.len() {
+            return;
+        }
+        let mut cursor = from_bytes;
+        while let Some(found) = memchr::memmem::find(&haystack[cursor..], needle) {
+            let pos = cursor + found;
+            cursor = pos + 1;
+            let Some(node) = self.node_at(pos) else {
+                continue;
+            };
+            if self.is_deleted(node) || !accept(node) {
+                continue;
+            }
+            out.push(node);
+            if out.len() >= self.candidate_cap {
+                break;
+            }
+        }
     }
 
     // ---- persistence -------------------------------------------------
@@ -905,6 +1391,7 @@ impl SlabIndex {
             by_path: rustc_hash::FxHashMap::default(),
             alias_lower,
             alias_node,
+            revision: 0,
         })
     }
 
@@ -1009,6 +1496,143 @@ mod tests {
         let index = index_with(&[("README.md", Kind::File)]);
         assert_eq!(index.search("readme", 5).len(), 1);
         assert_eq!(index.search("ReAdMe", 5).len(), 1);
+    }
+
+    #[test]
+    fn a_multi_word_search_may_match_the_folder_for_one_word() {
+        let mut index = SlabIndex::new();
+        let taxes = index.intern_dir(Path::new("/Users/me/Taxes"));
+        let docs = index.intern_dir(Path::new("/Users/me/Docs"));
+        index.push(taxes, Kind::File, "return-2023.pdf");
+        index.push(taxes, Kind::File, "budget.xlsx");
+        index.push(docs, Kind::File, "taxes guide.md");
+        index.push(docs, Kind::File, "2023 plan.md");
+        index.finalize();
+
+        // "2023" is in the name, "taxes" in the folder (case-insensitively).
+        let hits = index.search_terms(&["taxes", "2023"], 10, &|_| true);
+        let names: Vec<&str> = hits.iter().map(|hit| index.name(hit.node)).collect();
+        assert_eq!(names, ["return-2023.pdf"]);
+
+        // Both words must match: "taxes guide.md" is in Docs, without 2023.
+        assert_eq!(
+            index.search_terms(&["taxes", "guide"], 10, &|_| true).len(),
+            1
+        );
+        assert!(
+            index
+                .search_terms(&["taxes", "nothing"], 10, &|_| true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_folder_match_alone_lists_nothing() {
+        // Both words are in the folder path, none in the name: the search
+        // asks what the entry is called, not only where it is.
+        let mut index = SlabIndex::new();
+        let nested = index.intern_dir(Path::new("/Users/me/Taxes/2023"));
+        index.push(nested, Kind::File, "notes.md");
+        index.finalize();
+        assert!(
+            index
+                .search_terms(&["taxes", "2023"], 10, &|_| true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn words_running_together_rank_above_words_scattered() {
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/tmp"));
+        index.push(root, Kind::File, "annual budget and report.xlsx");
+        index.push(root, Kind::File, "annual_report_v2.docx");
+        index.finalize();
+
+        let hits = index.search_terms(&["annual", "report"], 10, &|_| true);
+        let names: Vec<&str> = hits.iter().map(|hit| index.name(hit.node)).collect();
+        assert_eq!(
+            names,
+            ["annual_report_v2.docx", "annual budget and report.xlsx"]
+        );
+    }
+
+    #[test]
+    fn a_multi_word_search_needs_every_word() {
+        let index = index_with(&[("alpha-beta.txt", Kind::File)]);
+        assert_eq!(
+            index.search_terms(&["alpha", "beta"], 10, &|_| true).len(),
+            1
+        );
+        assert!(
+            index
+                .search_terms(&["alpha", "gamma"], 10, &|_| true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_group_is_a_disjunction_and_groups_are_conjoined() {
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/tmp"));
+        index.push(root, Kind::File, "report-2024.txt");
+        index.push(root, Kind::File, "invoice-2024.txt");
+        index.push(root, Kind::File, "report-2023.txt");
+        index.push(root, Kind::File, "invoice-2023.txt");
+        index.finalize();
+
+        // `report | invoice 2024` is (report or invoice) and 2024.
+        let groups: Vec<&[&str]> = vec![&["report", "invoice"], &["2024"]];
+        let hits = index.search_groups(&groups, 10, &|_| true);
+        let names: Vec<&str> = hits.iter().map(|hit| index.name(hit.node)).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"report-2024.txt"));
+        assert!(names.contains(&"invoice-2024.txt"));
+        assert!(!names.contains(&"report-2023.txt"));
+    }
+
+    #[test]
+    fn a_group_needs_at_least_one_word_in_the_name() {
+        // `2023` alone (the only group) has to be in the name: a folder that
+        // merely holds it is not enough, or the query lists the folder.
+        let mut index = SlabIndex::new();
+        let nested = index.intern_dir(Path::new("/tmp/2023"));
+        index.push(nested, Kind::File, "notes.md");
+        index.finalize();
+        let groups: Vec<&[&str]> = vec![&["2023"]];
+        assert!(index.search_groups(&groups, 10, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_single_word_still_goes_through_the_plain_search() {
+        let index = index_with(&[("report.md", Kind::File)]);
+        let one = index.search_terms(&["rep"], 10, &|_| true);
+        let direct = index.search("rep", 10);
+        assert_eq!(one.len(), direct.len());
+        assert_eq!(one[0].node, direct[0].node);
+    }
+
+    #[test]
+    fn search_where_filters_before_the_limit() {
+        let mut index = SlabIndex::new();
+        let root = index.intern_dir(Path::new("/tmp"));
+        for i in 0..200 {
+            index.push(root, Kind::File, &format!("notes-{i:03}.txt"));
+        }
+        index.push(root, Kind::File, "notes-last.pdf");
+        index.finalize();
+
+        // Unfiltered, the .pdf is far past the cut.
+        assert!(
+            index
+                .search("notes", 5)
+                .iter()
+                .all(|hit| index.name(hit.node) != "notes-last.pdf")
+        );
+        // With the filter in the scan, it is the result.
+        let pdfs = index.search_where("notes", 5, &|node| index.name(node).ends_with(".pdf"));
+        assert_eq!(pdfs.len(), 1);
+        assert_eq!(index.name(pdfs[0].node), "notes-last.pdf");
     }
 
     #[test]
