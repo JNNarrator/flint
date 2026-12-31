@@ -26,6 +26,7 @@
 - **中文名与拼音**：应用的中文显示名和它的全拼 / 首字母都进别名——搜「微信」、`wei`、`weixin`、`wx` 都能把 WeChat.app 排第一。
 - **关键词作用域**：`f chrome` 只在「文件与应用」插件里搜。关键词后必须有空格。
 - **文件查询语法**：`kind:app` / `kind:file` / `kind:folder` 收窄类型，`path:~/Downloads` 限定目录前缀，`ext:pdf` 或 `.pdf` 限定扩展名，`modified:today` / `modified:2026-12-01` / `modified:>2026-12-01` 按修改时间筛，`size:>10mb` / `size:<500kb` 按文件大小筛，`"annual report"` 按短语匹配；可以自由组合（`kind:app chrome`、`report .pdf path:~/Downloads kind:file size:>1mb`）。时间按本地日历日解释。不认识的 `key:value` 当普通文本，不会被吞掉。语法需要一个搜索词，单独的 `kind:app` 不会枚举全盘。`modified:` / `size:` 只对候选结果做一次实时 `stat`（不拖慢全盘索引），因此筛选范围是前若干候选，和 `kind:` / `path:` 一致。
+- **查询语法（进阶）**：多词按词合取（每个词可命中文件名或所在目录，至少一个词命中文件名）；否定 `-word` / `!word` / 大写 `NOT` / `ext:!tmp` / `kind:!folder` / `-*.rs`；`in:video` 目录组件、`in:/mnt/video` 绝对路径；`a | b` 或大写 `OR` 组内或；`regex:^IMG_\d+` 正则（无效模式返回空）；`*.pdf` / `rep?rt` 通配（匹配整名、去扩展名的整名或单个完整词）；`content:invoice` 只查正文（路由到内容插件，不匹配文件名）。拼写容错只在零结果时触发：把打错的词换成词表里最近的词再搜一次，结果行标注「你是不是想搜 X」。
 - **常用项优先**：打开过的文件和应用获得小幅加分（频率 14 天、最近使用 3 天半衰，最多记 512 条）。它只用来打破同分，压不过更准确的名字匹配；历史只存路径的 SHA-256，不存路径本身。
 - **内容搜索**：`c invoice` 在文本、代码、Markdown、PDF（文本层，含 WPS / 福昕导出的中文 CID 编码）和 DOCX / XLSX / PPTX 的正文里找（`~/Documents` / `~/Desktop` / `~/Downloads`，单文件 ≤1 MB、PDF ≤32 MB，总量 ≤64 MB，按最近修改优先装填）。三台目录里可索引的文档约 2,300 份 / 29 MB，实测全部装得下。索引缓存在 `content-index.bin`，重启只重新读 `(大小, 修改时间)` 变过的文件；文件一保存就按事件增量更新（保存后约两秒可搜到），另有 10 分钟一次的全量兜底。结果带命中片段，「明细」里显示文件开头几行。内容搜索只在 `c ` 作用域里回答，不参与全局列表——一次按键不用为整个文档库买单，也永远不会把名字结果挤出前几行。云盘占位文件直接跳过，不会为了搜索触发下载。
 - **多来源合并**：多个插件的结果按分数合并；来源超过一个时自动加分组标题。
@@ -44,6 +45,8 @@
 - **窗口切换器** `⌘⇧P`：一个列表看全所有窗口（宿主页面与插件工作台标签），`⌘⌫` 关闭选中、`⌘⇧⌫` 关闭其他。
 - **跨桌面**：插件窗口和工作台在被创建或聚焦时会跟随到当前桌面，不会被留在别的 Space 里找不到。
 - **最近打开**：空输入时列出最近用过的窗口，回车直接回去。
+- **空格 Quick Look 预览（macOS）**：列表里选中带路径的行按 `Space` 打开系统原生预览，`Esc` 或再按 `Space` 关闭。只在空输入时触发，`foo bar` 里的空格仍是空格；中文输入法把空格交给 IME 时会被拦下。
+- **最近搜索记忆**：打开过某条结果的查询会记下来，空输入时并入最近列表，回车直接重搜。
 - 明暗主题 `Tab` 切换；三档玻璃：纯色 / 毛玻璃 / 液态玻璃。macOS 上后两档使用系统 `NSVisualEffectView` 模糊（GPUI 0.3.0 已适配 macOS 27，图层树确认有 `CABackdropLayer`），叠加层只负责液态玻璃的光影线索。
 - 右侧详情面板由插件驱动：类型、大小、修改时间、路径、可用动作；图片文件显示缩略图，文本文件显示前几行。
 - 应用显示真实图标：macOS 直接解析 `.icns`；Windows 向 shell 要**每一个**文件、文件夹和程序的图标（后台线程提取并缓存，`.exe` / `.lnk` / 应用包按文件缓存，其余按扩展名缓存），取到之前先显示 Lucide 字形。
@@ -121,6 +124,7 @@ flint plugin install dev.flint.deps
 
 - `safety.rs`：系统目录和用户文档目录**硬编码**保护，符号链接解析后再判断，`..` 一律拒绝。
 - `quarantine.rs`：删除不是 unlink，是先移进隔离区，保留 14 天，记录原始路径。
+- **隔离区页面**：设置页入口（「隔离区（N 项）」），子页列出隔离的文件/应用（原名、原路径、大小、隔离时间、剩余保留天数），可恢复、彻底删除（二次确认），页脚清空已过期项。
 - `executor.rs`：唯一动磁盘的模块，执行前**再查一遍**路径防护——计划是之前建的，不能假设它还有效。
 - `Journal`：撤销日志持久化，重启后仍可撤销。
 
@@ -386,11 +390,11 @@ RUSTUP_TOOLCHAIN=1.100.0 cargo test --workspace --features flint-app/gui
 RUSTUP_TOOLCHAIN=1.100.0 cargo clippy --workspace --all-targets --features flint-app/gui -- -D warnings
 
 # 本地打包
-./scripts/package-macos.sh 1.3.22 target/release dist  # .app + .dmg
-pwsh ./scripts/package-windows.ps1 -Version 1.3.22     # zip + NSIS 安装器
+./scripts/package-macos.sh 1.4.0 target/release dist  # .app + .dmg
+pwsh ./scripts/package-windows.ps1 -Version 1.4.0     # zip + NSIS 安装器
 
 # 发布：打 tag 触发 release workflow
-git tag v1.3.22 && git push --tags
+git tag v1.4.0 && git push --tags
 ```
 
 release workflow 产出 macOS universal 二进制（arm64 + x86_64 用 `lipo` 合并）、DMG、Windows 便携 zip 与 NSIS 安装器。
